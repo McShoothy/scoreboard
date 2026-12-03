@@ -5,6 +5,7 @@ A single stray bracket in an inline script stops the whole block from running
 (this once disabled every control on the iPad page), and nothing on the
 server side notices. Skipped when node is not installed.
 """
+import json
 import re
 import shutil
 import subprocess
@@ -18,7 +19,8 @@ from app.models import Match, Team, Tournament
 NODE = shutil.which('node')
 pytestmark = pytest.mark.skipif(not NODE, reason='node not installed')
 
-SCRIPT_RE = re.compile(r'<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>', re.S | re.I)
+SCRIPT_RE = re.compile(r'<script(?![^>]*\b(?:src=|type="application/json"))[^>]*>(.*?)</script>', re.S | re.I)
+JSON_BLOCK_RE = re.compile(r'<script[^>]*\btype="application/json"[^>]*>(.*?)</script>', re.S | re.I)
 
 
 @pytest.fixture
@@ -52,7 +54,13 @@ def test_inline_scripts_parse(authenticated_client, pages, tmp_path):
     for url in pages:
         resp = authenticated_client.get(url)
         assert resp.status_code == 200, url
-        for i, script in enumerate(SCRIPT_RE.findall(resp.get_data(as_text=True))):
+        html = resp.get_data(as_text=True)
+        for block in JSON_BLOCK_RE.findall(html):
+            try:
+                json.loads(block)
+            except ValueError as e:
+                failures.append(f'{url} page-config is not valid JSON: {e}')
+        for i, script in enumerate(SCRIPT_RE.findall(html)):
             if not script.strip():
                 continue
             f = tmp_path / f'script_{len(failures)}_{i}.js'
@@ -88,3 +96,17 @@ def test_referenced_static_assets_exist(authenticated_client, pages):
             if authenticated_client.get(asset).status_code != 200:
                 missing.add(f'{url} -> {asset}')
     assert not missing, '\n'.join(sorted(missing))
+
+
+def test_no_space_mangled_selectors():
+    """A formatter once turned `.mode-btn[data-mode=...]` into `.mode - btn[data - mode=...]`,
+    which throws at runtime (invalid selector). Catch that in any page's JavaScript."""
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent / 'app'
+    bad = re.compile(r'''(?:querySelector(?:All)?|closest|matches)\(\s*[`'"][^`'"]*?\w \- \w''')
+    hits = []
+    for f in list(root.rglob('*.js')) + list(root.rglob('*.html')):
+        for n, line in enumerate(f.read_text().splitlines(), 1):
+            if bad.search(line):
+                hits.append(f'{f.relative_to(root)}:{n}: {line.strip()}')
+    assert not hits, '\n'.join(hits)

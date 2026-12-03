@@ -1,3 +1,4 @@
+import itertools
 """
 Play whole tournaments, in every format and for every team count from 2 to 33,
 picking random winners, and check the invariants an event depends on:
@@ -196,29 +197,48 @@ def test_playoffs_cannot_be_reseeded_after_starting(ctx):
     assert not ok
 
 
+def _has_perfect_matching(nodes, allowed):
+    """Can `nodes` be split into pairs using only `allowed` pairings?"""
+    if not nodes:
+        return True
+    a, rest = nodes[0], nodes[1:]
+    return any(frozenset((a, b)) in allowed and
+               _has_perfect_matching([x for x in rest if x != b], allowed) for b in rest)
+
+
+@pytest.mark.parametrize('seed', range(5))
 @pytest.mark.parametrize('n', [2, 3, 4, 5, 7, 8, 9, 16, 17])
-def test_swiss_many_rounds(ctx, n):
-    rng = random.Random(n)
+def test_swiss_many_rounds(ctx, n, seed):
+    random.seed(seed)  # first-round shuffle
+    rng = random.Random(n * 100 + seed)
     tid, ids = make_teams(n, 'swiss')
     create_swiss_round(tid, ids)
     rounds = min(n - 1 if n % 2 == 0 else n, 6)
-    seen_pairs = Counter()
+    played = set()
     byes = Counter()
     for r in range(1, rounds + 1):
+        fresh_round_possible = True
         if r > 1:
+            if n % 2 == 0 and n <= 10:
+                remaining = {frozenset(p) for p in itertools.combinations(ids, 2)} - played
+                # Earlier results can leave no rematch-free round at all, e.g. with
+                # 8 teams after 5 rounds the unplayed pairings may form a 3-cycle
+                # and a 5-cycle. Rematches are only wrong when avoidable.
+                fresh_round_possible = _has_perfect_matching(list(ids), remaining)
             ok, msg = create_next_swiss_round(tid)
             assert ok, msg
         rnd = Match.query.filter_by(tournament_id=tid, round_number=r).all()
         teams_this_round = [t for m in rnd for t in (m.team1_id, m.team2_id) if t]
         assert sorted(teams_this_round) == sorted(ids), f'round {r}: not every team scheduled once'
+        pairs = [frozenset((m.team1_id, m.team2_id)) for m in rnd if m.team2_id]
+        if fresh_round_possible and n % 2 == 0:
+            assert not any(p in played for p in pairs), f'round {r}: avoidable rematch'
+        played |= set(pairs)
         for m in rnd:
-            if m.team2_id:
-                seen_pairs[frozenset((m.team1_id, m.team2_id))] += 1
-            else:
+            if not m.team2_id:
                 byes[m.team1_id] += 1
         play_out(tid, rng)
-    # With fewer rounds than opponents, no rematches are needed
-    assert all(c == 1 for c in seen_pairs.values()), 'rematch while fresh pairings existed'
+    assert len(played) >= len(ids) // 2 * rounds - rounds, 'too many rematches'
     assert all(c == 1 for c in byes.values()), 'a team got a second bye too early'
 
 
