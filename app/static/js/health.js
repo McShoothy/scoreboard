@@ -14,12 +14,14 @@ let pollTimer = null;
 let connection = 'connecting';   // connecting | live | lost | logged-out
 
 const STATUS_LABELS = { green: 'OK', amber: 'Check', red: 'Problem', done: 'Finished', idle: 'Not started' };
+// A break between stages that waits for an admin: the pill says which step
+const PHASE_LABELS = { between_rounds: 'Next round?', between_phases: 'Seed playoffs' };
 const STATUS_CLASSES = { green: 'status-green', amber: 'status-amber', red: 'status-red',
                          done: 'status-done', idle: 'status-idle' };
 const BANNER_CLASSES = { green: 'alert-success', amber: 'alert-warning', red: 'alert-danger' };
 const MODE_LABELS = {
     waiting: 'Waiting / next match', scoreboard: 'Scoreboard', bracket: 'Bracket',
-    winner: 'Winner', message: 'Message',
+    winner: 'Winner', message: 'Message', countdown: '3-2-1 countdown',
 };
 
 function $(id) { return document.getElementById(id); }
@@ -64,6 +66,26 @@ function fmtSince(iso) {
     return 'since ' + fmtAgo((Date.now() - t) / 1000).replace(' ago', '');
 }
 
+// The browser's local time (the venue's), e.g. "14:05:09" today or
+// "3 Dec, 14:05" on another day; the server sends UTC ISO times
+function fmtLocal(iso) {
+    const t = new Date(iso || '');
+    if (isNaN(t.getTime())) return '';
+    const sameDay = t.toDateString() === new Date().toDateString();
+    try {
+        return sameDay
+            ? t.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+            : t.toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    } catch (e) {
+        return t.toString();
+    }
+}
+
+function tvText(tv) {
+    return tv.tv_code + (tv.device === 'phone' ? ' (phone, not a TV?)' : '')
+        + ' (' + fmtSince(tv.connected_since) + ')';
+}
+
 function setStatusClass(node, status, classes) {
     Object.keys(classes).forEach(function (k) { node.classList.remove(classes[k]); });
     if (classes[status]) node.classList.add(classes[status]);
@@ -88,10 +110,15 @@ function renderServer(server) {
     server = server || {};
     $('srv-realtime').textContent = (server.realtime_ok ? 'OK' : 'FALLBACK') + ' (' + (server.async_mode || '?') + ')';
     setStatusClass($('srv-realtime'), server.realtime_ok ? 'green' : 'red', STATUS_CLASSES);
-    $('srv-db').textContent = server.db_ok
-        ? 'OK (' + server.db_latency_ms + ' ms)'
-        : 'FAILED';
-    setStatusClass($('srv-db'), server.db_ok ? 'green' : 'red', STATUS_CLASSES);
+    const backend = server.db_backend ? server.db_backend + ', ' : '';
+    if (!server.db_ok) {
+        $('srv-db').textContent = 'FAILED';
+    } else if (server.db_ephemeral) {
+        $('srv-db').textContent = 'TEMPORARY (' + backend + 'lost on restart)';
+    } else {
+        $('srv-db').textContent = 'OK (' + backend + server.db_latency_ms + ' ms)';
+    }
+    setStatusClass($('srv-db'), server.db_ok && !server.db_ephemeral ? 'green' : 'red', STATUS_CLASSES);
     $('srv-uptime').textContent = fmtUptime(server.uptime_s);
     $('srv-version').textContent = server.version || 'unknown';
     $('srv-pid').textContent = server.pid === undefined ? '' : String(server.pid);
@@ -125,7 +152,8 @@ function tournamentCard(t) {
     const card = el('div', 'hc-card ' + (STATUS_CLASSES[t.status] || ''));
     const head = el('div', 'hc-head');
     head.appendChild(el('span', 'hc-name', t.name));
-    head.appendChild(el('span', 'hc-pill ' + (STATUS_CLASSES[t.status] || ''), STATUS_LABELS[t.status] || t.status));
+    const pill = (t.status !== 'red' && PHASE_LABELS[t.phase]) || STATUS_LABELS[t.status] || t.status;
+    head.appendChild(el('span', 'hc-pill ' + (STATUS_CLASSES[t.status] || ''), pill));
     card.appendChild(head);
 
     const m = t.current_match;
@@ -138,7 +166,7 @@ function tournamentCard(t) {
     card.appendChild(row('Clock', clockText(t.clock)));
     const monitors = t.monitors || [];
     card.appendChild(row('TVs', monitors.length
-        ? monitors.map(function (tv) { return tv.tv_code + ' (' + fmtSince(tv.connected_since) + ')'; }).join(', ')
+        ? monitors.map(tvText).join(', ')
         : 'none connected', monitors.length ? '' : 'text-bad'));
     card.appendChild(row('Controllers', String(t.controllers || 0), t.controllers ? '' : 'text-warn'));
     card.appendChild(row('Last activity', fmtAgo(t.last_activity_age_s)));
@@ -182,8 +210,10 @@ function renderTvList(id, tvs, emptyText) {
         return;
     }
     tvs.forEach(function (tv) {
-        let text = tv.tv_code + ' (' + fmtSince(tv.connected_since) + ')';
-        if (tv.tournament_id) text += ' following tournament #' + tv.tournament_id;
+        let text = tvText(tv);
+        if (tv.tournament_id) {
+            text += ' showing ' + (tv.tournament_name || 'a deleted tournament');
+        }
         box.appendChild(el('li', null, text));
     });
 }
@@ -202,7 +232,7 @@ function renderAudit(rows) {
     rows.forEach(function (r) {
         const tr = el('tr');
         const when = el('td', 'text-nowrap', fmtAgo(r.age_s));
-        when.title = r.created_at || '';
+        when.title = fmtLocal(r.created_at);
         tr.appendChild(when);
         tr.appendChild(el('td', null, r.actor || ''));
         tr.appendChild(el('td', null, r.action || ''));

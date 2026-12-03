@@ -443,7 +443,11 @@ def _ago(dt):
 @login_required
 def audit_log():
     """Who changed what: newest first, 100 per page (keyset on id), with
-    filters for tournament, action, match and actor."""
+    filters for tournament, action, match and actor.
+
+    Score taps (match.score, one row per +/- tap) are hidden unless asked
+    for (scores=show), or the filter is about scores or one match: they
+    would bury every other change."""
     filters = {
         'tournament_id': parse_id(request.args.get('tournament_id')),
         'action': (request.args.get('action') or '').strip()[:50],
@@ -451,8 +455,13 @@ def audit_log():
         'actor': (request.args.get('actor') or '').strip()[:100],
     }
     before = parse_id(request.args.get('before'))
+    scores_requested = request.args.get('scores') == 'show'
+    scores_shown = (scores_requested or filters['action'] == 'match.score'
+                    or filters['match_id'] is not None)
 
     query = AuditLog.query
+    if not scores_shown:
+        query = query.filter(AuditLog.action != 'match.score')
     if filters['tournament_id'] is not None:
         query = query.filter(AuditLog.tournament_id == filters['tournament_id'])
     if filters['action']:
@@ -485,17 +494,25 @@ def audit_log():
             'tournament_name': names.get(r.tournament_id),
             'match_id': r.match_id,
             'summary': r.summary or '',
+            # Match editor rows: what changed, readable (teams, score, winner)
+            'changes': audit.describe_match_changes(details.get('before'), details.get('after'))
+            if isinstance(details, dict) and (r.action or '').startswith('match.') else '',
             'details': json.dumps(details, indent=2, ensure_ascii=False, sort_keys=True)
             if details is not None else None,
         })
 
     active = {k: v for k, v in filters.items() if v not in (None, '')}
+    if scores_requested:
+        active['scores'] = 'show'
     older_url = url_for('admin.audit_log', before=rows[-1].id, **active) if has_older and rows else None
     newest_url = url_for('admin.audit_log', **active) if before is not None else None
+    show_scores_url = None if scores_shown else url_for('admin.audit_log', scores='show', **active)
     actions = [a for (a,) in db.session.query(AuditLog.action).distinct().order_by(AuditLog.action) if a]
     tournaments = Tournament.query.order_by(Tournament.name).all()
     return render_template('admin/audit.html', entries=entries, filters=filters, actions=actions,
-                           tournaments=tournaments, older_url=older_url, newest_url=newest_url)
+                           tournaments=tournaments, older_url=older_url, newest_url=newest_url,
+                           scores_requested=scores_requested, scores_shown=scores_shown,
+                           show_scores_url=show_scores_url)
 
 
 @admin.route('/health')

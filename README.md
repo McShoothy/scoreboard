@@ -51,7 +51,7 @@ A real-time tournament management system for competitive events. Supports multip
 ## Quick Start
 
 ### Prerequisites
-- Python 3.10+
+- Python 3.11 or newer (Heroku uses 3.11, see `.python-version`)
 - pip
 
 ### Installation
@@ -68,16 +68,30 @@ source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 # Install dependencies
 pip install -r requirements.txt
 
-# Run development server
-flask run
+# Choose the admin password, then run the development server
+# (or put ADMIN_PASSWORD=... in a .env file, see .env.example)
+ADMIN_PASSWORD='choose-a-password' flask --app run run --port 5001
 ```
 
-Open `http://localhost:5000` in your browser.
+Open `http://localhost:5001` and log in as `admin` with the password you chose.
+(Port 5001 because macOS often uses 5000 for AirPlay Receiver.)
 
-### Default Login
-On first start, if no admin exists, an `admin` user is created.
-Set `ADMIN_PASSWORD` (environment or `.env`) **before the first start** to choose its password;
-otherwise a built-in default is used and a warning is logged. Change it right away under Admin → Users.
+### First login
+- On the first start, if there is no admin yet, the user `admin` is created with the
+  password from `ADMIN_PASSWORD`.
+- Started without `ADMIN_PASSWORD`? Then `admin` gets a **random password**, printed
+  **once** in the server log inside a WARNING box. Copy it from there.
+- An older install whose `admin` still has the old built-in default password: set
+  `ADMIN_PASSWORD` and restart; `admin` then gets that password (logged at startup).
+- Locked out (password lost)? Set a new one from the command line. It works while the
+  event server is stopped, and creates the user if it does not exist:
+
+  ```bash
+  flask --app run set-admin-password admin            # asks for the password
+  heroku run flask --app run set-admin-password admin # the same on Heroku
+  ```
+
+Change passwords later under **Admin → Users**.
 
 ---
 
@@ -98,6 +112,9 @@ scoreboard/
 │   ├── static/           # CSS, JS, images
 │   ├── brackets.py       # Bracket generation and progression (all formats)
 │   ├── realtime.py       # Socket.IO broadcasts to displays and controllers
+│   ├── health.py         # Admin → Health: what is connected, warnings
+│   ├── presence.py       # Live socket connections (TVs, iPads, viewers)
+│   ├── audit.py          # Admin → Audit log: who changed what
 │   ├── registration.py   # Team validation and registration rules
 │   ├── db_upgrade.py     # Runs the database migrations at startup
 │   ├── models.py         # Database models
@@ -148,16 +165,17 @@ Access at `/admin` after logging in.
 ### Team Registration Workflow
 
 1. **Create Tournament**
-   - Go to `Manage Tournaments`
-   - Select format (e.g., Single Elimination, Round Robin)
-   - Enable `Open Registration` mode (default)
+   - Go to **Admin → Tournaments**
+   - Enter a name, select the format (e.g. Single Elimination, Round Robin) and the match time
    - Set limits: Max Teams, Min Teams
-   - (Optional) Require admin confirmation for new teams
+   - (Optional) Require admin confirmation for each team, or an email address
+   - Every new tournament starts with registration open: teams sign up themselves with
+     its code, and you can add teams by hand too
 
-2. **Open Registration**
-   - Once created, click the green `Registrations` button
-   - Ensure the status shows "Registration Open"
-   - If not, click "Open Registration"
+2. **Registrations page**
+   - After creating, you land on the tournament's Registrations page (later: the
+     **Registrations** button in the tournament list)
+   - It shows "Registration Open"; **Close Registration** / **Open Registration** toggles it
 
 3. **Share Registration Info**
    - **QR Code**: Click the QR icon to show a large code on screen for teams to scan
@@ -178,15 +196,20 @@ Access at `/admin` after logging in.
 
 ## Display Modes
 
-Access at `/display` on TV screens.
+TVs show a tournament's live page, `/display/live/<tournament id>` (see
+[Running the event](#running-the-event)). What all of its TVs show is chosen on the iPad:
 
-| Mode | Description |
-|------|-------------|
-| Scoreboard | Live match scores with team names |
-| Bracket | Tournament bracket visualization |
-| Countdown | Match timer with visual countdown |
-| Waiting | Idle screen between matches |
-| Winner | Match winner announcement |
+| Mode | How it appears |
+|------|----------------|
+| Scoreboard | **Scoreboard** button on the iPad: live match score, team names and clock |
+| Waiting | **Waiting** button: the next match, between matches |
+| Bracket | **Bracket** button: the tournament bracket, updates live |
+| Message | **Message** button: your text (or a quick message such as "Break") |
+| Countdown | **Start Match (3-2-1)**: the 3-2-1, then the scoreboard with the clock running |
+| Winner | Shown automatically when a match is decided (the iPad has no Winner button; the TV Remote page `/input/tournament/<id>/remote` has one) |
+
+Spectators' phones: share the read-only bracket page `/display/bracket/<tournament id>`.
+It does not count as a TV on the Health page.
 
 Every TV following a tournament shows that tournament's display state (mode, message,
 winner, theme, match clock). There is no per-TV display state: changing the mode from the
@@ -205,8 +228,14 @@ display change needs an admin login or an API token.
 
 ### Running the event
 
-1. Open `/display/live/<tournament id>` on each TV (full screen).
-2. Open `/input/tournament/<tournament id>/ipad` on the iPad (logged in).
+Open the tournament in **Admin → Tournaments**. Its page has the two buttons you need
+(the tournament id is the number at the end of that page's address, `/admin/tournaments/<id>`):
+
+1. **TV Display** opens the TV page, `/display/live/<tournament id>`. Open that address on
+   each TV and make it full screen (F11). Or open `/display` on the TV: it shows a
+   6-character code; type it on the iPad (**Add**) and the TV switches to this tournament.
+2. **iPad Input** opens the iPad controller, `/input/tournament/<tournament id>/ipad`.
+   Log in on the iPad first. (Also reachable from **Input → iPad Control**.)
 3. **Start Match (3-2-1)** starts the countdown and clock on every TV for that tournament.
 4. Tap **+ / −** for points; the TVs update instantly.
 5. When the clock runs out the iPad asks you to confirm the winner (tied: overtime).
@@ -216,9 +245,34 @@ display change needs an admin login or an API token.
    scores so you can pick the right winner. It's refused, with the reason, once the
    bracket has moved on (the next match started, the next Swiss round or the playoffs
    were already built). Admins can also reset any match from the admin view.
-7. Keep **Admin → Health** open on a laptop: it shows per tournament which TVs and
+7. Swiss: when every match of a round is done, press **Next Swiss Round** on the
+   tournament page. Round Robin + Playoffs: when the group stage is done, press
+   **Advance Top 4 to Playoffs**. Health shows these breaks as "Next round?" and
+   "Seed playoffs".
+8. Keep **Admin → Health** open on a laptop: it shows per tournament which TVs and
    iPads are connected, the current match, the clock and warnings (e.g. a running
-   tournament with no TV). **Admin → Audit log** shows every change and who made it.
+   tournament with no TV). **Admin → Audit log** shows every change and who made it
+   (score taps are hidden there unless you tick "Show score taps").
+
+### If something goes wrong
+
+| Problem | What to do |
+|---------|------------|
+| A TV is stuck on "3 / Get Ready" or shows the wrong screen | Press **Scoreboard** (or the mode you want) on the iPad. Every TV of the tournament follows. **Refresh TV** only reloads the TV page; it does not change what the TVs show. Health warns "TVs are stuck on the 3-2-1 countdown" when this happens. |
+| A TV is blank, frozen or shows "Waiting for controller" | Press **Refresh TV** on the iPad, or reload the TV's browser. It keeps its code. If it shows the pairing code again, type that code on the iPad and press **Add**. |
+| A TV shows another tournament | On the right tournament's iPad page type the TV's code, press **Add** and confirm the move. |
+| The server restarted, or the Wi-Fi dropped | TVs and the iPad reconnect by themselves within a few seconds. Then check the score and clock on **Admin → Health**; fix a score with **+ / −**. |
+| The iPad says it is logged out | Log in again, then check the score: taps made while logged out were **not** saved. |
+| A wrong result was entered | **Undo last result** on the iPad (see step 6). |
+| Health lists a TV "(phone, not a TV?)" | Someone opened the TV page on a phone. It does not count as a TV; ignore it. |
+| Health shows the database as TEMPORARY | The app runs on SQLite on the Heroku dyno and loses everything at the next restart. Add Heroku Postgres right away (see [Deployment](#deployment)). |
+| Nobody can log in | `flask --app run set-admin-password admin` (on Heroku: `heroku run ...`), see [First login](#first-login). |
+
+What the Health colours mean: **red** means something is broken for the audience (a
+running tournament with no TV connected, the database is failing or temporary); **amber**
+means check it (no iPad connected, no current match, a TV dropped off, a Swiss round or
+group stage waiting for the next step); **green** is fine; **grey** is finished or not
+started yet.
 
 ---
 
@@ -230,7 +284,7 @@ Full documentation: [docs/API.md](docs/API.md)
 Generate tokens in Admin Panel under API Tokens.
 
 ```bash
-curl -X GET http://localhost:5000/ext/v1/tournament/1/current \
+curl -X GET http://localhost:5001/ext/v1/tournament/1/current \
   -H "Authorization: Bearer YOUR_TOKEN"
 ```
 
@@ -263,22 +317,56 @@ Responses worth handling:
 
 ### Heroku
 
+Without Heroku Postgres the app would keep its data in a SQLite file on the dyno's disk,
+which Heroku wipes at every restart (at least daily) and every deploy. So on Heroku the
+release step and the web process **refuse to start** when `DATABASE_URL` is missing or
+SQLite ("No DATABASE_URL: on Heroku the app would use SQLite on the dyno disk and lose all
+data at every restart..."). `ALLOW_EPHEMERAL_SQLITE=1` overrides that, for a throwaway demo
+only; Admin → Health then shows the database in red as TEMPORARY.
+
+**Deploy checklist** (an existing app; run the steps in this order, outside live play):
+
 ```bash
-# Login to Heroku
 heroku login
 
-# Create app
-heroku create your-app-name
+# 1. A real database. DATABASE_URL must print a postgres:// URL.
+heroku pg:info
+heroku config:get DATABASE_URL
+#    No database yet? Add one (this sets DATABASE_URL). If the old version was
+#    running on SQLite, write down or export anything you need first: the new
+#    database starts empty.
+heroku addons:create heroku-postgresql:essential-0
 
-# Set environment variables
-heroku config:set SECRET_KEY=$(python -c "import secrets; print(secrets.token_hex(32))")
+# 2. Secrets, before the new version first starts
+heroku config:set SECRET_KEY=$(python -c "import secrets; print(secrets.token_hex(32))") \
+                  ADMIN_PASSWORD='choose-a-strong-password'
 
-# Back up the database before every deploy that changes the schema
+# 3. Back up the database (only possible once step 1 has a database)
 heroku pg:backups:capture
 
-# Deploy
-git push heroku main
+# 4. Deploy the code you tested. Heroku runs whatever ends up on its "main":
+git push heroku main                       # if the release is merged into main
+git push heroku my-release-branch:main     # or push a branch directly
+
+# 5. Check the release
+heroku releases:output                     # the release step ran "db upgrade"
+heroku run flask --app run db current      # shows the latest revision with "(head)"
+heroku logs --tail                         # no errors; the admin password note, if any
 ```
+
+6. Log in and open **Admin → Health**: "Database" must read `OK (postgresql, ...)`, with no
+   red warning about the database or `SECRET_KEY`.
+7. Before the event: `heroku ps:restart`, then check your tournaments and teams are still
+   there. This proves the data is not on the dyno's disk.
+
+If step 4 is rejected as "non-fast-forward": the Heroku app was deployed from a different
+git history than this repository's `main` (the first deploy was made from a separate
+initial commit). Check that `git log heroku/main` is the old version you expect, then push
+once with `git push --force heroku main` (or `my-release-branch:main`). Never force-push
+code you haven't merged and tested: it replaces what is running.
+
+A brand-new app: `heroku create your-app-name`, then steps 1 to 7 (step 1 adds the
+database; step 3 can be skipped as there is nothing to back up yet).
 
 The `release:` line in the `Procfile` runs `flask --app run db upgrade` before the new
 version starts; if it fails, Heroku keeps the old version running and the database is
@@ -293,9 +381,9 @@ data; it also turns text that old versions stored HTML-escaped, like `R&amp;D`, 
 
 Before that first deploy:
 
-- Check where the real data is: `heroku config:get DATABASE_URL` and `heroku pg:info`. The
-  old version had no PostgreSQL driver, so if it was really running on a SQLite file on the
-  dyno (wiped on every restart), export that data first: the new version won't see it.
+- Check where the real data is (checklist step 1). The old version had no PostgreSQL
+  driver, so if it was really running on a SQLite file on the dyno (wiped on every
+  restart), export that data first: the new version won't see it.
 - Take the backup (`heroku pg:backups:capture`), and deploy outside live play. If an
   upgrade step has to wait more than 15 seconds for a table lock (a long query, an open
   `heroku pg:psql` transaction), it gives up and the release fails; retry when it's quiet.
@@ -310,9 +398,10 @@ Before that first deploy:
 
 | Variable | Description | Required |
 |----------|-------------|----------|
-| `SECRET_KEY` | Flask secret key. Without it, a key file on disk is used, which Heroku wipes on restart (everyone is logged out) | Yes |
-| `DATABASE_URL` | Database connection string (`postgres://` is accepted). Defaults to SQLite, which Heroku also wipes on restart | Yes on Heroku |
-| `ADMIN_PASSWORD` | Password for the `admin` account created on first start | Recommended |
+| `SECRET_KEY` | Flask secret key. Without it, a key file on disk is used, which Heroku wipes on restart (everyone is logged out); a warning is logged and Health shows it | Yes |
+| `DATABASE_URL` | Database connection string (`postgres://` is accepted). Defaults to SQLite locally; on Heroku the app refuses to start without it | Yes on Heroku |
+| `ADMIN_PASSWORD` | Password for the `admin` account created on first start (without it a random password is printed once in the log), and for an `admin` still on the old built-in default password | Yes (first start) |
+| `ALLOW_EPHEMERAL_SQLITE` | `1` lets the app start on Heroku without Postgres. All data is lost at every restart: demos only | No |
 | `SOCKETIO_ASYNC_MODE` | Force `gevent` / `eventlet` / `threading`; detected automatically | No |
 | `FLASK_DEBUG` | Enable debug mode | No |
 

@@ -413,16 +413,18 @@ class TestAuditPage:
             found = [s for s in 'ABCD' if marker.format(s) in page]
             return sorted(found, key=lambda s: page.index(marker.format(s)))
 
-        assert summaries('') == ['D', 'C', 'B', 'A']
-        assert summaries('?tournament_id=1') == ['D', 'C', 'A']
+        # Score taps (match.score) are hidden unless asked for
+        assert summaries('') == ['D', 'C']
+        assert summaries('?scores=show') == ['D', 'C', 'B', 'A']
+        assert summaries('?tournament_id=1&scores=show') == ['D', 'C', 'A']
         assert summaries('?action=match.score') == ['B', 'A']
         assert summaries('?match_id=10') == ['C', 'A']
         assert summaries('?actor=ROB') == ['C']  # case-insensitive "contains"
-        assert summaries('?actor=BO') == ['C', 'B']
+        assert summaries('?actor=BO&scores=show') == ['C', 'B']
         assert summaries('?actor=tv:') == ['D']
         assert summaries('?actor=%25') == []  # LIKE wildcards are literal
         assert summaries('?tournament_id=1&action=match.score&match_id=10&actor=ali') == ['A']
-        assert summaries('?match_id=abc') == ['D', 'C', 'B', 'A']  # bad input: no filter, no 500
+        assert summaries('?match_id=abc') == ['D', 'C']  # bad input: no filter, no 500
 
     def test_keyset_pagination(self, app, authenticated_client):
         with app.app_context():
