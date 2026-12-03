@@ -45,6 +45,9 @@ def get_database_url():
 
 class Config:
     SECRET_KEY = get_secret_key()
+    # False: the key came from (or was just written to) the .secret_key file;
+    # create_app logs a warning (on Heroku that file is new at every restart)
+    SECRET_KEY_FROM_ENV = bool(os.environ.get('SECRET_KEY'))
     SQLALCHEMY_DATABASE_URI = get_database_url()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     # Run the Alembic migrations (migrations/) to the latest revision at

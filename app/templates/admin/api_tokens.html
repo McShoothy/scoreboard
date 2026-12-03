@@ -71,20 +71,26 @@
     </div>
 
     <!-- New Token Display (hidden until created) -->
-    <div id="new-token-display" class="alert alert-warning d-none">
-        <h5>⚠️ Copy Your Token Now!</h5>
-        <p>This token will only be shown once. Store it securely.</p>
+    <div id="new-token-display" class="alert alert-warning text-dark d-none">
+        <h5 class="text-dark">⚠️ Copy Your Token Now!</h5>
+        <p class="text-dark">This token is shown only once. Copy it and store it safely before you click Done.
+            If you lose it, revoke it below and create a new one.</p>
         <div class="input-group mb-2">
             <input type="text" class="form-control font-monospace" id="new-token-value" readonly>
             <button class="btn btn-outline-secondary" type="button" onclick="copyToken()">📋 Copy</button>
         </div>
-        <small class="text-muted">Token prefix: <code id="token-prefix"></code></small>
+        <div class="d-flex justify-content-between align-items-center">
+            <small class="text-muted">Token prefix: <code id="token-prefix"></code>
+                <span id="token-copied" class="text-success ms-2 d-none">Copied</span></small>
+            <button class="btn btn-sm btn-success" type="button" id="token-done" onclick="tokenDone()">Done, I've copied it</button>
+        </div>
     </div>
 
     <!-- Existing Tokens -->
     <div class="card">
         <div class="card-header">
-            <h5 class="mb-0">Your Tokens</h5>
+            <h5 class="mb-0">All Tokens</h5>
+            <small class="text-muted">Every admin can see, revoke and delete every token.</small>
         </div>
         <div class="card-body">
             {% if tokens %}
@@ -94,8 +100,10 @@
                         <tr>
                             <th>Name</th>
                             <th>Prefix</th>
+                            <th>Owner</th>
                             <th>Scope</th>
                             <th>Status</th>
+                            <th>Expires</th>
                             <th>Last Used</th>
                             <th>Requests</th>
                             <th>Actions</th>
@@ -106,6 +114,7 @@
                         <tr class="{% if not token.is_active %}table-secondary{% endif %}">
                             <td>{{ token.name }}</td>
                             <td><code>{{ token.token_prefix }}...</code></td>
+                            <td>{{ token.admin.username if token.admin else '-' }}</td>
                             <td>
                                 {% if token.tournament_id %}
                                 <span class="badge bg-info">{{ token.tournament.name }}</span>
@@ -114,15 +123,20 @@
                                 {% endif %}
                             </td>
                             <td>
-                                {% if token.is_active %}
-                                {% if token.expires_at and token.expires_at < now %} <span class="badge bg-warning">
-                                    Expired</span>
-                                    {% else %}
-                                    <span class="badge bg-success">Active</span>
-                                    {% endif %}
-                                    {% else %}
-                                    <span class="badge bg-danger">Revoked</span>
-                                    {% endif %}
+                                {% if not token.is_active %}
+                                <span class="badge bg-danger">Revoked</span>
+                                {% elif token.id in expired_ids %}
+                                <span class="badge bg-warning text-dark">Expired</span>
+                                {% else %}
+                                <span class="badge bg-success">Active</span>
+                                {% endif %}
+                            </td>
+                            <td>
+                                {% if token.expires_at %}
+                                {{ token.expires_at.strftime('%Y-%m-%d') }}
+                                {% else %}
+                                <span class="text-muted">Never</span>
+                                {% endif %}
                             </td>
                             <td>
                                 {% if token.last_used %}
@@ -161,6 +175,18 @@
 <script>
     const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
 
+    const LOGGED_OUT = 'You are logged out. Reload the page and log in again.';
+
+    // The JSON body of a response; a logged-out session gets a clear message
+    async function readResult(response) {
+        if (response.status === 401) return {success: false, error: LOGGED_OUT};
+        try {
+            return await response.json();
+        } catch (err) {
+            return {success: false, error: 'Unexpected server response (' + response.status + '). Reload the page.'};
+        }
+    }
+
     document.getElementById('create-token-form').onsubmit = async function (e) {
         e.preventDefault();
 
@@ -175,6 +201,8 @@
             permissions: JSON.stringify(permissions)
         };
 
+        const submit = form.querySelector('button[type="submit"]');
+        submit.disabled = true;
         try {
             const response = await fetch('{{ url_for("admin.create_api_token") }}', {
                 method: 'POST',
@@ -185,64 +213,79 @@
                 body: JSON.stringify(data)
             });
 
-            const result = await response.json();
+            const result = await readResult(response);
 
             if (result.success) {
+                // Stays until the admin clicks Done: the token can't be shown again
                 document.getElementById('new-token-value').value = result.token;
                 document.getElementById('token-prefix').textContent = result.token_info.token_prefix;
-                document.getElementById('new-token-display').classList.remove('d-none');
-
-                // Reload page after 3 seconds to show new token in list
-                setTimeout(() => location.reload(), 3000);
+                document.getElementById('token-copied').classList.add('d-none');
+                const box = document.getElementById('new-token-display');
+                box.classList.remove('d-none');
+                box.scrollIntoView({behavior: 'smooth', block: 'center'});
+                form.reset();
             } else {
                 alert('Error: ' + result.error);
             }
         } catch (err) {
             alert('Error creating token: ' + err.message);
+        } finally {
+            submit.disabled = false;
         }
     };
 
-    function copyToken() {
+    async function copyToken() {
         const input = document.getElementById('new-token-value');
-        input.select();
-        document.execCommand('copy');
-        alert('Token copied to clipboard!');
+        let copied = false;
+        if (navigator.clipboard && window.isSecureContext) {
+            try {
+                await navigator.clipboard.writeText(input.value);
+                copied = true;
+            } catch (err) { /* fall back to the old way below */ }
+        }
+        if (!copied) {
+            input.select();
+            try { copied = document.execCommand('copy'); } catch (err) { copied = false; }
+        }
+        const note = document.getElementById('token-copied');
+        note.textContent = copied ? 'Copied' : 'Copy failed: select the token and copy it by hand';
+        note.classList.toggle('text-success', copied);
+        note.classList.toggle('text-danger', !copied);
+        note.classList.remove('d-none');
     }
 
-    async function revokeToken(tokenId) {
-        if (!confirm('Revoke this token? It will no longer work.')) return;
+    function tokenDone() {
+        document.getElementById('new-token-value').value = '';
+        location.reload();  // shows the new token in the list
+    }
 
-        const response = await fetch(`/admin/api-tokens/${tokenId}/revoke`, {
-            method: 'POST',
-            headers: {
-                'X-CSRFToken': csrfToken
+    async function tokenAction(tokenId, action) {
+        try {
+            const response = await fetch(`/admin/api-tokens/${tokenId}/${action}`, {
+                method: 'POST',
+                headers: {
+                    'X-CSRFToken': csrfToken
+                }
+            });
+            const result = await readResult(response);
+            if (result.success) {
+                location.reload();
+            } else {
+                alert('Error: ' + result.error);
             }
-        });
-        const result = await response.json();
-
-        if (result.success) {
-            location.reload();
-        } else {
-            alert('Error: ' + result.error);
+        } catch (err) {
+            alert('Error: ' + err.message + '. Check the connection and try again.');
         }
     }
 
-    async function deleteToken(tokenId) {
-        if (!confirm('Delete this token permanently?')) return;
+    function revokeToken(tokenId) {
+        if (!confirm('Revoke this token? It will stop working right away.')) return;
+        tokenAction(tokenId, 'revoke');
+    }
 
-        const response = await fetch(`/admin/api-tokens/${tokenId}/delete`, {
-            method: 'POST',
-            headers: {
-                'X-CSRFToken': csrfToken
-            }
-        });
-        const result = await response.json();
-
-        if (result.success) {
-            location.reload();
-        } else {
-            alert('Error: ' + result.error);
-        }
+    function deleteToken(tokenId) {
+        if (!confirm('Delete this token permanently? It will stop working right away.')) return;
+        tokenAction(tokenId, 'delete');
     }
 </script>
 {% endblock %}

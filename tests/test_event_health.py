@@ -390,7 +390,8 @@ class TestHealthApi:
         data, statements = count_queries()
         assert len(data['tournaments']) == 3
         assert all(len(t['monitors']) == 2 for t in data['tournaments'])
-        assert len(statements) <= 9, '\n'.join(statements)
+        # 9 for the health data + 1: every request re-checks the login (auth.session_admin)
+        assert len(statements) <= 10, '\n'.join(statements)
 
         # Three more running tournaments with screens: the same number of queries
         with app.app_context():

@@ -31,6 +31,13 @@ def _alembic_config():
     return config
 
 
+def check_connection():
+    """Open (and close) one database connection. Raises if the database
+    can't be reached: wrong DATABASE_URL or password, database down."""
+    with db.engine.connect():
+        pass
+
+
 def current_revision():
     with db.engine.connect() as connection:
         return MigrationContext.configure(connection).get_current_revision()
