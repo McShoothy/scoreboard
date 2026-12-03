@@ -235,6 +235,17 @@
                                             <i class="bi bi-trash"></i>
                                         </button>
                                     </div>
+                                    {% if tournament.status == 'in_progress' %}
+                                    <form method="POST" class="d-inline"
+                                        action="{{ url_for('admin.withdraw_team', tournament_id=tournament.id, team_id=team.id) }}"
+                                        onsubmit="return confirm({{ ('Withdraw ' ~ team.name ~ ' from the tournament? Every match it still has to play is forfeited to the opponent, and it is not paired again. Results already played stay.')|tojson|forceescape }})">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                        <input type="hidden" name="back" value="registrations">
+                                        <button type="submit" class="btn btn-sm btn-outline-secondary" title="Team can't continue">
+                                            <i class="bi bi-person-x"></i> Withdraw
+                                        </button>
+                                    </form>
+                                    {% endif %}
                                 </td>
                             </tr>
                             {% endfor %}

@@ -14,10 +14,12 @@ from app.blueprints.auth import login_required
 from app.brackets import (
     FORMATS, generate_bracket, calculate_standings, seed_playoffs, create_next_swiss_round,
     complete_match_with_winner, MatchAlreadyCompleted, undo_match_result, ResultAlreadyUndone, set_next_current_match,
-    PLAYOFF_ROUND,
+    PLAYOFF_ROUND, playoff_cut_tie, match_label, withdrawn_team_ids, forfeit_withdrawn,
+    mark_finished_if_done,
 )
 from app.realtime import (
     emit_score_update, emit_match_complete, emit_current_match_changed, emit_bracket_update,
+    emit_display_update,
 )
 from app import audit
 
@@ -289,34 +291,75 @@ def delete_tournament(tournament_id):
 @admin.route('/tournaments/<int:tournament_id>/advance-to-playoffs', methods=['POST'])
 @login_required
 def advance_to_playoffs(tournament_id):
-    """Advance top 4 teams from group stage to playoffs."""
+    """Advance the top 4 of the group stage to the semifinals.
+
+    Refused while group matches are unfinished (unless the form sends
+    force=1: those matches are then left out and never played) and while
+    4th and 5th place are tied (unless confirm_tie=1). Seeding can't be
+    undone, so the admin page's confirm names what will happen."""
     tournament = db.get_or_404(Tournament, tournament_id)
-    
+    back = redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
+
     if tournament.format != 'round_robin_playoffs':
-        return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
-    
-    if Match.query.filter_by(tournament_id=tournament_id, match_type='group', is_completed=False).first():
-        flash('Some group-stage matches are not finished yet; standings may change', 'warning')
-    
+        return back
+    if tournament.current_phase in ('playoffs', 'completed'):
+        flash('The playoffs have already been seeded', 'error')
+        return back
+
+    unfinished = Match.query.filter(
+        Match.tournament_id == tournament_id, Match.match_type == 'group',
+        Match.is_completed == False,  # noqa: E712
+        Match.team1_id.isnot(None), Match.team2_id.isnot(None)).count()
+    if unfinished and request.form.get('force') != '1':
+        flash(f'{unfinished} group match{"es are" if unfinished != 1 else " is"} not finished yet. '
+              'Finish them first (or confirm seeding without them on the tournament page).', 'error')
+        return back
+
+    tied = playoff_cut_tie(calculate_standings(tournament_id))
+    tied_names = [e['team'].name if e['team'] else '?' for e in tied]
+    if tied and request.form.get('confirm_tie') != '1':
+        flash(f'4th place is tied: {", ".join(tied_names)} have the same wins, +/- and points. '
+              'Play a tiebreaker or correct a group result first, or confirm seeding in the '
+              'order shown on the tournament page.', 'error')
+        return back
+
+    # Fetched (or created and committed) before anything changes
+    state = DisplayState.for_tournament(tournament_id)
+    current_before = _current_snapshot(tournament_id)
     ok, error = seed_playoffs(tournament_id)
     if not ok:
         flash(error, 'error')
-        return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
-    
+        return back
+
     tournament.current_phase = 'playoffs'
+    db.session.flush()
+    # A group match left out mid-game: its clock must not run on the semifinal
+    clock_stopped = bool(state.timer_started_at) and _current_snapshot(tournament_id) != current_before
+    if clock_stopped:
+        state.clear_timer()
+        state.match_id = None
     semis = Match.query.filter_by(tournament_id=tournament_id, match_type='bracket') \
         .filter(Match.round_number >= PLAYOFF_ROUND).order_by(Match.match_number).all()
     audit.record('playoffs.seed',
-                 'Playoffs seeded: ' + '; '.join(audit.match_teams(m) for m in semis),
+                 'Playoffs seeded: ' + '; '.join(audit.match_teams(m) for m in semis)
+                 + (f' ({unfinished} unfinished group matches left out)' if unfinished else '')
+                 + (f' (tie at the cut confirmed: {", ".join(tied_names)})' if tied else ''),
                  tournament_id=tournament_id,
                  details={'semifinals': [{'match_id': m.id, 'team1_id': m.team1_id,
-                                          'team2_id': m.team2_id} for m in semis]})
+                                          'team2_id': m.team2_id} for m in semis],
+                          'unfinished_group_matches': unfinished,
+                          'tie_at_cut': tied_names})
     db.session.commit()
     emit_bracket_update(tournament_id)
     current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
     if current:
         emit_current_match_changed(current)
-    return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
+    if clock_stopped:
+        emit_display_update(state)
+    flash('Playoffs seeded: ' + '; '.join(audit.match_teams(m) for m in semis if m.team1_id)
+          + (f'. {unfinished} unfinished group matches were left out and will not be played.'
+             if unfinished else ''), 'success')
+    return back
 
 
 @admin.route('/tournaments/<int:tournament_id>/swiss/next-round', methods=['POST'])
@@ -327,7 +370,7 @@ def swiss_next_round(tournament_id):
     if tournament.format != 'swiss':
         flash('Only Swiss tournaments have additional rounds', 'error')
         return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
-    
+
     ok, message = create_next_swiss_round(tournament_id, commit=False)
     flash(message, 'success' if ok else 'error')
     if ok:
@@ -343,80 +386,295 @@ def swiss_next_round(tournament_id):
     return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
 
 
+# ==================== Match editor ====================
+
+class _EditRefused(Exception):
+    """The admin's match edit can't be applied; the message says what to do."""
+
+
+def _form_team(name, current):
+    """A team slot from the edit form: the current team when the field was
+    not sent (e.g. a disabled select), None for TBD, else the team id."""
+    raw = request.form.get(name)
+    if raw is None:
+        return current
+    raw = raw.strip()
+    if not raw:
+        return None
+    team_id = _int_or(raw, None)
+    if team_id is None:
+        raise _EditRefused('Pick a team from the list')
+    return team_id
+
+
+def _tournament_team_ids(tournament_id):
+    """Teams that may play in this tournament: registered to it, or already
+    in one of its matches (global teams of closed-registration tournaments)."""
+    ids = {t for (t,) in db.session.query(Team.id).filter(Team.tournament_id == tournament_id)}
+    for t1, t2 in db.session.query(Match.team1_id, Match.team2_id) \
+            .filter(Match.tournament_id == tournament_id):
+        ids.update(t for t in (t1, t2) if t)
+    return ids
+
+
+def _check_teams(match, team1_id, team2_id):
+    """Refuse team choices that would corrupt the bracket or standings."""
+    if team1_id and team1_id == team2_id:
+        raise _EditRefused("A team can't play itself: pick two different teams")
+    allowed = _tournament_team_ids(match.tournament_id)
+    for team_id in (team1_id, team2_id):
+        if team_id and team_id not in allowed:
+            raise _EditRefused('That team is not in this tournament')
+    for team_id in (team1_id, team2_id):
+        if not team_id or team_id in (match.team1_id, match.team2_id):
+            continue
+        other = Match.query.filter(
+            Match.tournament_id == match.tournament_id,
+            Match.round_number == match.round_number,
+            Match.id != match.id,
+            (Match.team1_id == team_id) | (Match.team2_id == team_id)).first()
+        if other:
+            team = db.session.get(Team, team_id)
+            raise _EditRefused(f'{team.name if team else "That team"} already plays in '
+                               f'{match_label(other)}. Set that slot to TBD first.')
+
+
+def _current_snapshot(tournament_id):
+    current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
+    return (current.id, current.team1_id, current.team2_id) if current else None
+
+
 @admin.route('/match/<int:match_id>/edit', methods=['POST'])
 @login_required
 def edit_match(match_id):
-    """Manually edit match details (teams, scores, state)."""
+    """Admin match editor (teams, scores, state).
+
+    action: 'save' (default; Enter in a field), 'reset', 'mark_complete' or
+    'set_current'. A winner picked with plain Save completes the match.
+    A finished match keeps its result consistent: its teams change only after
+    Reset, and scores that would make the other team the winner are refused."""
     match = db.get_or_404(Match, match_id)
     back = redirect(url_for('admin.view_tournament', tournament_id=match.tournament_id))
-    action = request.form.get('action')
+    action = request.form.get('action') or 'save'
+    if action not in ('save', 'reset', 'mark_complete', 'set_current'):
+        action = 'save'
+    winner_choice = _int_or(request.form.get('winner_id'), None)
+    if action == 'save' and winner_choice is not None:
+        action = 'mark_complete'  # the admin picked a winner: record it
+    was_completed = bool(match.is_completed)
     before = audit.match_state(match)
-    
-    # Reopening must happen before anything else changes, so the winner and
-    # loser can be pulled back out of the matches they advanced into.
-    if action == 'reset' or (action == 'mark_complete' and match.is_completed):
+    label = match_label(match)
+    # Fetched (or created and committed) before anything changes
+    state = DisplayState.for_tournament(match.tournament_id)
+    current_before = _current_snapshot(match.tournament_id)
+
+    def refuse(message):
+        db.session.rollback()
+        flash(f'{label}: {message}', 'error')
+        return back
+
+    try:
+        team1_id = _form_team('team1_id', match.team1_id)
+        team2_id = _form_team('team2_id', match.team2_id)
+        _check_teams(match, team1_id, team2_id)
+    except _EditRefused as e:
+        return refuse(str(e))
+    teams_changed = (team1_id, team2_id) != (match.team1_id, match.team2_id)
+    scores = {}
+    for key in ('team1_score', 'team2_score'):
         try:
-            ok, error = undo_match_result(match, claim=True)
+            scores[key] = parse_score(request.form.get(key))
+        except ValueError:
+            scores[key] = getattr(match, key)  # keep the current score on invalid input
+
+    if was_completed and action in ('save', 'set_current'):
+        if teams_changed:
+            return refuse('this match is finished. To change its teams, press Reset first '
+                          '(that pulls its result back out of the bracket).')
+        if action == 'set_current':
+            return refuse('this match is finished, so it can\'t be the live match. '
+                          'Press Reset first if it must be replayed.')
+        winner_is_team1 = match.winner_id == match.team1_id
+        own, other = ((scores['team1_score'], scores['team2_score']) if winner_is_team1
+                      else (scores['team2_score'], scores['team1_score']))
+        if match.winner_id and (own or 0) < (other or 0):
+            other_team = match.team2 if winner_is_team1 else match.team1
+            other_name = other_team.name if other_team else 'the other team'
+            return refuse(f'those scores make {other_name} the winner. To change the result, '
+                          f'pick {other_name} as the winner and press Complete.')
+
+    # Reopening must happen before anything else changes, so the winner and
+    # loser can be pulled back out of the matches they advanced into. An admin
+    # may correct a Swiss result even after the next round was paired.
+    if action == 'reset' or (action == 'mark_complete' and was_completed):
+        try:
+            ok, error = undo_match_result(match, claim=True, allow_paired_swiss=True)
         except ResultAlreadyUndone:
             flash('That match or the one after it was just changed by someone else; '
                   'reload and check', 'error')
             return back
         if not ok:
-            db.session.rollback()
-            flash(f'Cannot change match {match.match_number}: {error}', 'error')
-            return back
-    
-    # 1. Update Teams (empty string clears the slot)
-    team1_id = request.form.get('team1_id')
-    team2_id = request.form.get('team2_id')
-    if team1_id is not None:
-        match.team1_id = _int_or(team1_id, None) if team1_id.strip() else None
-    if team2_id is not None:
-        match.team2_id = _int_or(team2_id, None) if team2_id.strip() else None
-    
-    # 2. Update Scores (invalid numbers keep the current value)
+            return refuse(f"can't change it: {error}")
+
+    match.team1_id, match.team2_id = team1_id, team2_id
     if action != 'reset':
-        for key in ('team1_score', 'team2_score'):
-            try:
-                setattr(match, key, parse_score(request.form.get(key)))
-            except ValueError:
-                pass  # keep the current score on invalid input
-    
-    # 3. Update State
+        match.team1_score, match.team2_score = scores['team1_score'], scores['team2_score']
+
     next_current = None
+    # The live match when the editor was opened (None: nothing was live)
+    is_live = current_before is not None and current_before[0] == match.id
     if action == 'mark_complete':
-        winner_id = _int_or(request.form.get('winner_id'), None)
-        if winner_id is None or winner_id not in (match.team1_id, match.team2_id):
-            db.session.rollback()
-            flash('Pick a winner from the two teams in this match', 'error')
-            return back
+        winner_id = winner_choice
+        if winner_id is None or winner_id not in (match.team1_id, match.team2_id) \
+                or not (match.team1_id and match.team2_id):
+            return refuse('pick a winner from the two teams in this match')
         # Same path as a normal result: advances winner/loser, resolves byes,
-        # picks the next current match.
+        # picks the next current match. The live clock only stops when this
+        # was the live match.
         try:
-            next_current = complete_match_with_winner(match, winner_id)
+            next_current = complete_match_with_winner(match, winner_id,
+                                                      stop_clock=is_live or current_before is None)
         except MatchAlreadyCompleted:
             flash('That match was just completed by someone else; reload and check', 'error')
             return back
     elif action == 'set_current':
+        if match.is_completed or not (match.team1_id and match.team2_id):
+            return refuse('the live match needs two teams and must not be finished.')
         Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).update({'is_current': False})
         match.is_current = True
-    
+
     if action != 'mark_complete':
         set_next_current_match(match.tournament_id)
+    db.session.flush()
+    current_after = _current_snapshot(match.tournament_id)
+    # The clock belongs to the live match: stop it when that match changed
+    # (another match, other teams) or was reset
+    clock_stopped = False
+    if state.timer_started_at and (current_after != current_before or (
+            action == 'reset' and current_after and current_after[0] == match.id)):
+        state.clear_timer()
+        state.match_id = current_after[0] if current_after else None
+        clock_stopped = True
     _audit_match_edit(match, action, before)
     db.session.commit()
-    
-    # Tell the monitors
-    if action == 'mark_complete':
+
+    # Tell the monitors and iPads (the edit may also have changed who plays
+    # the live match, e.g. a corrected earlier result)
+    if action == 'mark_complete' and (is_live or current_before is None):
         emit_match_complete(match, next_current, source='admin')
     else:
+        # A correction of another match: the monitors must not stop the live
+        # match's clock or show a winner screen over it (they act on any
+        # match_complete), so only the bracket and scores are refreshed
         emit_score_update(match, source='admin')
         emit_bracket_update(match.tournament_id)
-        current = Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).first()
-        if current:
-            emit_current_match_changed(current)
-    
-    flash(f"Match {match.match_number} updated successfully", "success")
+    current = Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).first()
+    if current:
+        emit_current_match_changed(current)
+    if clock_stopped:
+        emit_display_update(state)
+
+    label = match_label(match)
+    if action == 'mark_complete':
+        message = f'{label}: {audit.result_text(match)}'
+    elif action == 'reset':
+        message = (f'{label}: reset to 0–0, not finished'
+                   + ('; its result was pulled back out of the bracket' if was_completed else ''))
+    elif action == 'set_current':
+        message = f'{label} is now the live match'
+    else:
+        message = f'{label}: saved' + ('' if match.is_completed else ' (match still in progress)')
+    if clock_stopped:
+        message += '. The match clock was stopped'
+    flash(message, 'success')
+    return back
+
+
+# ==================== Withdrawing a team ====================
+
+def _team_in_tournament(team, tournament_id):
+    return team.tournament_id == tournament_id or Match.query.filter(
+        Match.tournament_id == tournament_id,
+        (Match.team1_id == team.id) | (Match.team2_id == team.id)).first() is not None
+
+
+def _withdraw_back(tournament_id):
+    if request.form.get('back') == 'registrations':
+        return redirect(url_for('admin.admin_tournament_registrations', tournament_id=tournament_id))
+    return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
+
+
+@admin.route('/tournament/<int:tournament_id>/team/<int:team_id>/withdraw', methods=['POST'])
+@login_required
+def withdraw_team(tournament_id, team_id):
+    """A team can't continue (robot broke, team left): every match it still
+    has to play is forfeited to its opponent, including later ones it would
+    reach, and Swiss never pairs it again. Results already played stay."""
+    db.get_or_404(Tournament, tournament_id)
+    team = db.get_or_404(Team, team_id)
+    back = _withdraw_back(tournament_id)
+    if not _team_in_tournament(team, tournament_id):
+        flash('That team is not in this tournament', 'error')
+        return back
+    if team_id in withdrawn_team_ids(tournament_id):
+        flash(f'{team.name} is already withdrawn', 'info')
+        return back
+
+    state = DisplayState.for_tournament(tournament_id)
+    current_before = _current_snapshot(tournament_id)
+    audit.record('team.withdraw', f'Team "{team.name}" withdrawn: its remaining matches are forfeited',
+                 tournament_id=tournament_id, details={'team_id': team.id, 'name': team.name})
+    db.session.flush()
+    forfeited = forfeit_withdrawn(tournament_id)
+    next_current = set_next_current_match(tournament_id)
+    mark_finished_if_done(tournament_id)
+    db.session.flush()
+    current_after = _current_snapshot(tournament_id)
+    live_forfeited = current_before is not None and any(m.id == current_before[0] for m in forfeited)
+    display_changed = False
+    if live_forfeited:
+        # Like a normal result: the screens go back to "next match"
+        state.mode = 'waiting'
+        state.match_id = current_after[0] if current_after else None
+        display_changed = True
+    db.session.commit()
+
+    # Only the live match's forfeit is announced as a result (monitors stop
+    # the clock and show the winner on any match_complete); the rest only
+    # refresh the bracket
+    for m in forfeited:
+        if live_forfeited and m.id == current_before[0]:
+            emit_match_complete(m, next_current, source='admin', forfeit=True)
+    emit_bracket_update(tournament_id)
+    if next_current and current_after != current_before:
+        emit_current_match_changed(next_current)
+    if display_changed:
+        emit_display_update(state)
+
+    count = len(forfeited)
+    flash(f'{team.name} withdrawn. '
+          + (f'{count} match{"es" if count != 1 else ""} forfeited to the opponent. ' if count else '')
+          + 'Any later match it would reach is forfeited automatically.', 'success')
+    return back
+
+
+@admin.route('/tournament/<int:tournament_id>/team/<int:team_id>/reinstate', methods=['POST'])
+@login_required
+def reinstate_team(tournament_id, team_id):
+    """Undo a withdrawal for future matches (forfeits already recorded stay;
+    reset them in the match editor if they must be played)."""
+    db.get_or_404(Tournament, tournament_id)
+    team = db.get_or_404(Team, team_id)
+    back = _withdraw_back(tournament_id)
+    if team_id not in withdrawn_team_ids(tournament_id):
+        flash(f'{team.name} is not withdrawn', 'info')
+        return back
+    audit.record('team.reinstate', f'Team "{team.name}" reinstated',
+                 tournament_id=tournament_id, details={'team_id': team.id, 'name': team.name})
+    db.session.commit()
+    emit_bracket_update(tournament_id)
+    flash(f'{team.name} is back in. Matches already forfeited stay forfeited: '
+          'reset them in the match editor if they must be played.', 'success')
     return back
 
 

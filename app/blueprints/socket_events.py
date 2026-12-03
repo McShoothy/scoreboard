@@ -1,18 +1,18 @@
 """
 Socket.IO event handlers.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 
 from flask import request, session
 from flask_socketio import emit, join_room, leave_room
 
 from app import db, presence, socketio
-from app.models import Match, TVSession
+from app.models import DisplayState, Match, Tournament, TVSession, as_utc, utc_now
 from app.blueprints.auth import socket_login_required
 from app.realtime import emit_score_update
-from app import audit
-from app.utils import parse_score, parse_id
+from app import audit, scoring
+from app.utils import parse_id
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +96,6 @@ def _tv_session():
 
 def start_countdown(tournament_id, duration):
     """Record the match clock on the server and tell every monitor."""
-    from app.models import DisplayState, Tournament
     tournament = db.session.get(Tournament, tournament_id)
     if not tournament:
         return False
@@ -108,6 +107,8 @@ def start_countdown(tournament_id, duration):
     state = DisplayState.for_tournament(tournament_id)
     state.start_timer(duration, lead_seconds=COUNTDOWN_LEAD_SECONDS)
     current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
+    if current:
+        state.match_id = current.id  # the clock belongs to this match
     audit.record('match.countdown',
                  f'Countdown started ({duration // 60}:{duration % 60:02d})'
                  + (f': {audit.match_teams(current)}' if current else ''),
@@ -122,65 +123,101 @@ def start_countdown(tournament_id, duration):
 @socketio.on('start_countdown')
 @socket_login_required
 def handle_start_countdown(data):
-    """Start the 3-2-1 countdown and match clock on a tournament's monitors."""
+    """Start the 3-2-1 countdown and match clock on a tournament's monitors.
+    Returns an ack: {ok: true, tournament_id, timer_duration} or
+    {ok: false, code, error}."""
     data = data if isinstance(data, dict) else {}
-    try:
-        tournament_id = parse_id(data.get('tournament_id'))
-        if tournament_id is None:
-            raise ValueError
-    except (TypeError, ValueError):
-        return
-    start_countdown(tournament_id, data.get('timer_duration'))
+    tournament_id = parse_id(data.get('tournament_id'))
+    if tournament_id is None:
+        return scoring.refusal('invalid', 'tournament_id is required')
+    if not db.session.get(Tournament, tournament_id):
+        return scoring.refusal('not_found', 'This tournament no longer exists. Reload.')
+    current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
+    if current is None or current.is_completed or not (current.team1_id and current.team2_id):
+        return scoring.refusal('invalid', 'There is no match to start. Pick the next match first.')
+    duration = start_countdown(tournament_id, data.get('timer_duration'))
+    return {'ok': True, 'tournament_id': tournament_id, 'match_id': current.id,
+            'timer_duration': duration}
 
 
 @socketio.on('update_score')
 @socket_login_required
 def handle_score_update(data):
-    """Handle score update from iPad."""
-    match_id = parse_id((data if isinstance(data, dict) else {}).get('match_id'))
-    match = db.session.get(Match, match_id) if match_id else None
-    if match:
-        try:
-            scores = {k: parse_score(data[k]) for k in ('team1_score', 'team2_score') if k in data}
-        except ValueError:
-            return
-        before = (match.team1_score, match.team2_score)
-        for key, value in scores.items():
-            setattr(match, key, value)
-        audit.record_score(match, before)
-        db.session.commit()
-        
+    """Score change from the iPad: {match_id, team1_delta?, team2_delta?}
+    (or the legacy absolute {match_id, team1_score?, team2_score?}).
+    Returns an ack: {ok: true, match_id, team1_score, team2_score} or
+    {ok: false, code, error} (see app/scoring.py)."""
+    data = data if isinstance(data, dict) else {}
+    match, changed, refused = scoring.change_score(data.get('match_id'), data)
+    if refused:
+        return refused
+    if changed:
         emit_score_update(match)
+    return scoring.ack(match)
+
+
+# Winner prompts already sent: match_id -> {'clock', 'sent', 'level'} (one
+# process; see app/presence.py for the single-worker assumption)
+_winner_prompts = {}
+WINNER_CLOCK_SLACK_S = 2
+
+
+def _clock_ran_out(state):
+    """The tournament's match clock was started and has run out (2 s slack
+    for clocks drifting between the monitor and the server)."""
+    if not (state and state.timer_started_at and state.timer_duration):
+        return False
+    ends = as_utc(state.timer_started_at) + timedelta(seconds=state.timer_duration)
+    return ends <= utc_now() + timedelta(seconds=WINNER_CLOCK_SLACK_S)
 
 
 @socketio.on('winner_pending')
 def handle_winner_pending(data):
-    """A monitor's clock ran out (or overtime was decided): ask the iPad to
-    confirm the winner. Sent by monitors, which are not logged in, so accept
-    it from an active TV session or an admin, for a real, unfinished match."""
+    """A monitor's clock ran out (or an overtime point was scored): ask the
+    tournament's iPads to confirm the winner.
+
+    Monitors are not logged in, and any visitor of /display gets a TV session,
+    so the message is only a hint. It is forwarded only for the tournament's
+    current, unfinished match after its clock has really run out; the winner
+    is whoever leads in the database (None when the scores are level:
+    overtime), never the monitor's winner_id. At most one prompt per match,
+    clock and score."""
     if 'admin_id' not in session and not _tv_session():
         return
     data = data if isinstance(data, dict) else {}
-    try:
-        match_id, winner_id = parse_id(data.get('match_id')), parse_id(data.get('winner_id'))
-        if match_id is None or winner_id is None:
-            raise ValueError
-        match = db.session.get(Match, match_id)
-    except (TypeError, ValueError):
+    match_id = parse_id(data.get('match_id'))
+    match = db.session.get(Match, match_id) if match_id is not None else None
+    if not match or match.is_completed or not match.is_current \
+            or not (match.team1_id and match.team2_id):
         return
-    if not match or match.is_completed or winner_id not in (match.team1_id, match.team2_id):
+    state = DisplayState.query.filter_by(tournament_id=match.tournament_id).first()
+    if not _clock_ran_out(state) or state.match_id not in (None, match.id):
         return
-    winner = match.team1 if winner_id == match.team1_id else match.team2
-    # Scores come from the database, not the monitor
+    t1, t2 = match.team1_score or 0, match.team2_score or 0
+    clock = as_utc(state.timer_started_at).isoformat()
+    entry = _winner_prompts.get(match.id)
+    if entry is None or entry['clock'] != clock:
+        if len(_winner_prompts) > 500:
+            _winner_prompts.clear()
+        entry = _winner_prompts[match.id] = {'clock': clock, 'sent': set(), 'level': False}
+    if (t1, t2) in entry['sent']:
+        return
+    entry['sent'].add((t1, t2))
+    level = t1 == t2
+    if level:
+        entry['level'] = True
+        winner = None
+    else:
+        winner = match.team1 if t1 > t2 else match.team2
     socketio.emit('winner_pending', {
         'match_id': match.id,
         'tournament_id': match.tournament_id,
-        'team1_score': match.team1_score,
-        'team2_score': match.team2_score,
-        'winner_id': winner_id,
-        'winner_name': winner.name if winner else '',
-        'is_overtime': bool(data.get('is_overtime', False)),
-    })
+        'team1_score': t1,
+        'team2_score': t2,
+        'winner_id': winner.id if winner else None,
+        'winner_name': winner.name if winner else None,
+        'is_overtime': level or entry['level'],
+    }, room=f'tournament_{match.tournament_id}')
 
 
 @socketio.on('controller_ping')

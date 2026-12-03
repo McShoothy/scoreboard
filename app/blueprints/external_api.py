@@ -419,6 +419,10 @@ def start_countdown():
     if not tournament:
         return jsonify({'error': 'Tournament not found'}), 404
     
+    current = Match.query.filter_by(tournament_id=tournament.id, is_current=True).first()
+    if current is None or current.is_completed or not (current.team1_id and current.team2_id):
+        return jsonify({'error': 'There is no match to start. Pick the next match first.'}), 409
+    
     from app.blueprints.socket_events import start_countdown as _start
     duration = _start(tournament.id, duration)
     

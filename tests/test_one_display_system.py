@@ -230,8 +230,12 @@ class TestScreensFollowTheirTournament:
         # Discover/add from this tournament's iPad: no reload
         authenticated_client.post(f'/api/tv/{tv.code}/control', json={'tournament_id': a, 'redirect_to_live': True})
         assert show_on_tv(tmp_path, tv)['location'] == ''
-        # Assigned to another tournament: the screen goes there
-        authenticated_client.post(f'/api/tv/{tv.code}/control', json={'tournament_id': b, 'redirect_to_live': True})
+        # Assigned to another tournament: refused until the operator confirms
+        # the move (force), then the screen goes there
+        r = authenticated_client.post(f'/api/tv/{tv.code}/control', json={'tournament_id': b, 'redirect_to_live': True})
+        assert r.status_code == 409 and r.get_json()['code'] == 'tv_in_use'
+        authenticated_client.post(f'/api/tv/{tv.code}/control',
+                                  json={'tournament_id': b, 'redirect_to_live': True, 'force': True})
         assert show_on_tv(tmp_path, tv)['location'] == f'/display/live/{b}'
 
 

@@ -69,10 +69,14 @@ def emit_match_complete(match, next_current=None, **extra):
 
 
 def emit_current_match_changed(match):
+    """The tournament's current match is `match` (or its teams changed): the
+    team ids let an iPad already on this match notice a team change."""
     presence.note_activity(match.tournament_id)
     socketio.emit('current_match_changed', {
         'match_id': match.id,
         'tournament_id': match.tournament_id,
+        'team1_id': match.team1_id,
+        'team2_id': match.team2_id,
     })
 
 
@@ -99,16 +103,15 @@ def display_payload(state):
             if state.mode == 'waiting':
                 result['next_match'] = match_summary(current)
             elif state.mode == 'scoreboard':
-                upcoming = Match.query.filter(
-                    Match.tournament_id == tournament.id,
-                    Match.is_completed == False,  # noqa: E712
-                    Match.is_current == False,  # noqa: E712
-                    Match.team1_id.isnot(None),
-                    Match.team2_id.isnot(None),
-                ).order_by(Match.round_number, Match.match_number).first()
+                # The match really played next (same order as the bracket
+                # picks it); None while it waits on this match's result
+                from app.brackets import upcoming_match
+                upcoming = upcoming_match(tournament.id, current)
                 if upcoming:
                     result['next_match'] = {**match_summary(upcoming),
-                                            'is_finals': upcoming.next_match_id is None}
+                                            'is_finals': upcoming.match_type in ('finals', 'finals_reset')
+                                            or (upcoming.match_type == 'bracket'
+                                                and upcoming.next_match_id is None)}
     if state.winner_team_id:
         winner = db.session.get(Team, state.winner_team_id)
         if winner:
