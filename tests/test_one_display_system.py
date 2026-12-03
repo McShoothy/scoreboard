@@ -384,7 +384,7 @@ class TestDisplayEndpointsNeedATournament:
 
     def test_every_internal_caller_passes_tournament_id(self):
         """The pages that call the display endpoints all name their tournament."""
-        call = re.compile(r"""fetch\(\s*['"`](/api/display/(?:mode|state|theme))(['"`?][^)]*)""")
+        call = re.compile(r"""(?:\bfetch|apiFetch)\(\s*['"`](/api/display/(?:mode|state|theme))(['"`?][^)]*)""")
         found = 0
         for f in list((ROOT / 'app' / 'static').rglob('*.js')) + list((ROOT / 'app' / 'templates').rglob('*.html')):
             text = f.read_text()

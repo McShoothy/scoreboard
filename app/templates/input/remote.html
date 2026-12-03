@@ -168,7 +168,8 @@
             <div class="col-6 col-md-4">
                 <button class="btn btn-outline-success w-100 py-3" onclick="setWinner({{ team.id }})">
                     <strong>{{ team.name }}</strong>
-                    <br><small>{{ team.player1 }} & {{ team.player2 }}</small>
+                    {% set players = [team.player1, team.player2]|select|join(' & ') %}
+                    {% if players %}<br><small>{{ players }}</small>{% endif %}
                 </button>
             </div>
             {% endfor %}
@@ -245,11 +246,15 @@
         </div>
         <div class="confirm-winner-name" id="confirm-winner-name">-</div>
         <div class="confirm-score">
-            <span id="confirm-team1-score">0</span> - <span id="confirm-team2-score">0</span>
+            <span id="confirm-team1-name"></span>
+            <span id="confirm-team1-score">0</span> – <span id="confirm-team2-score">0</span>
+            <span id="confirm-team2-name"></span>
         </div>
-        
+        <div id="confirm-score-warning" class="alert alert-danger py-2" style="display: none;"></div>
+        <div id="confirm-error" class="alert alert-danger py-2" role="alert" style="display: none;"></div>
+
         <div class="d-grid gap-3">
-            <button class="btn btn-success btn-lg" onclick="confirmWinner()">
+            <button class="btn btn-success btn-lg" id="confirm-winner-btn" onclick="confirmWinner()">
                 <i class="bi bi-check-circle me-2"></i>Confirm Winner
             </button>
             <button class="btn btn-warning btn-lg" onclick="goBackToMatch()">
@@ -279,36 +284,91 @@
     socket.on('winner_pending', function(data) {
         // Only this tournament's matches; several monitors send the same prompt
         if (data.tournament_id != null && Number(data.tournament_id) !== tournamentId) return;
-        if (pendingWinner && pendingWinner.match_id === data.match_id) return;
-        console.log('Winner pending:', data);
-        pendingWinner = data;
-        showWinnerConfirmation(data);
+        if (pendingWinner && pendingWinner.match_id === data.match_id &&
+            pendingWinner.team1_score === data.team1_score && pendingWinner.team2_score === data.team2_score) return;
+        if (confirmBusy) return;
+        // The prompt is only for the match being played; it names the teams
+        fetch('/api/match/' + data.match_id)
+            .then(r => r.ok ? r.json() : null)
+            .catch(() => null)
+            .then(match => {
+                if (!match || !match.is_current || match.is_completed) return;
+                pendingWinner = Object.assign({}, data, { match: match });
+                showWinnerConfirmation(pendingWinner);
+            });
     });
-    
+
     function showWinnerConfirmation(data) {
-        document.getElementById('confirm-winner-name').textContent = data.winner_name;
+        const match = data.match || {};
+        const t1 = match.team1 || {}, t2 = match.team2 || {};
+        const warning = document.getElementById('confirm-score-warning');
+        const confirmBtn = document.getElementById('confirm-winner-btn');
+        document.getElementById('confirm-error').style.display = 'none';
+        document.getElementById('confirm-team1-name').textContent = t1.name || '';
+        document.getElementById('confirm-team2-name').textContent = t2.name || '';
         document.getElementById('confirm-team1-score').textContent = data.team1_score;
         document.getElementById('confirm-team2-score').textContent = data.team2_score;
-        document.getElementById('overtime-badge').style.display = data.is_overtime ? 'inline-block' : 'none';
+        document.getElementById('overtime-badge').style.display = (data.is_overtime || data.winner_id == null) ? 'inline-block' : 'none';
+        const winnerIsT1 = data.winner_id != null && data.winner_id === t1.id;
+        const w = winnerIsT1 ? data.team1_score : data.team2_score;
+        const l = winnerIsT1 ? data.team2_score : data.team1_score;
+        if (data.winner_id == null || w <= l) {
+            // Level (or a winner with fewer points): never preselect a team here
+            document.getElementById('confirm-winner-name').textContent = '';
+            warning.textContent = 'Scores are level – overtime: next point wins, or pick the winner on the iPad page.';
+            warning.style.display = 'block';
+            confirmBtn.style.display = 'none';
+        } else {
+            document.getElementById('confirm-winner-name').textContent = data.winner_name;
+            warning.style.display = 'none';
+            confirmBtn.style.display = '';
+        }
         document.getElementById('confirm-overlay').classList.add('active');
-        
+
         // Play a sound or vibrate to alert
         if (navigator.vibrate) {
             navigator.vibrate([200, 100, 200]);
         }
     }
-    
+
+    let confirmBusy = false;
     function confirmWinner() {
-        if (!pendingWinner) return;
-        
-        // Complete the match with the pending winner
+        if (!pendingWinner || pendingWinner.winner_id == null || confirmBusy) return;
+        const btn = document.getElementById('confirm-winner-btn');
+        const errorEl = document.getElementById('confirm-error');
+        confirmBusy = true;
+        btn.disabled = true;
+        errorEl.style.display = 'none';
+
+        // Complete the match with the pending winner; only close on success
         fetch('/api/match/' + pendingWinner.match_id + '/complete', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ winner_id: pendingWinner.winner_id })
-        }).then(() => {
-            hideConfirmation();
-            pendingWinner = null;
+        })
+        .then(r => r.json().catch(() => ({})).then(data => ({ ok: r.ok, status: r.status, data: data || {} })))
+        .catch(() => ({ ok: false, status: 0, data: {} }))
+        .then(res => {
+            confirmBusy = false;
+            btn.disabled = false;
+            if (res.ok) {
+                hideConfirmation();
+                pendingWinner = null;
+                return;
+            }
+            let message;
+            if (res.status === 401 || res.data.code === 'auth') {
+                message = 'Winner NOT saved: you are logged out. Reload the page, log in, then confirm again.';
+            } else if (res.status === 0) {
+                message = 'Winner NOT saved: no connection to the server. Check Wi-Fi and tap Confirm again.';
+            } else if (res.status === 400 || res.status === 409) {
+                message = 'Winner NOT saved: ' + (res.data.error || 'refused') +
+                    '. Another device may already have decided this match. Reload to see the current state.';
+            } else {
+                message = 'Winner NOT saved: server error (' + res.status + '). Try again.';
+            }
+            errorEl.textContent = message;
+            errorEl.style.display = 'block';
         });
     }
     
