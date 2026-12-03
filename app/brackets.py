@@ -12,7 +12,7 @@ import random
 from itertools import combinations  # noqa: F401  (kept for callers/tests)
 
 from app import db
-from app.models import Match
+from app.models import Match, utc_now
 
 ELIMINATION_TYPES = ('bracket', 'losers_bracket', 'finals', 'finals_reset')
 
@@ -166,12 +166,18 @@ def complete_match_with_winner(match, winner_id):
     The completion is claimed with a conditional UPDATE, so if two requests
     (say the iPad and the robot API) finish the same match at the same moment,
     only one wins and the other gets MatchAlreadyCompleted instead of
-    advancing the winner twice.
+    advancing the winner twice. The claim also requires the winner to still
+    be one of the match's teams (checked in the database, not on the copy
+    loaded earlier), so a result can't be recorded for a team that a
+    simultaneous undo just pulled out of this match.
     """
     db.session.flush()  # pending changes (e.g. an admin reopening the match) count
     claimed = db.session.execute(
         db.update(Match)
-        .where(Match.id == match.id, Match.is_completed == False)  # noqa: E712
+        .where(Match.id == match.id, Match.is_completed == False,  # noqa: E712
+               # The winner must still be in the match: an undo of the
+               # previous result may have just pulled them back out
+               db.or_(Match.team1_id == winner_id, Match.team2_id == winner_id))
         .values(is_completed=True)
         .execution_options(synchronize_session=False)
     ).rowcount
@@ -181,6 +187,7 @@ def complete_match_with_winner(match, winner_id):
     match.winner_id = winner_id
     match.is_completed = True
     match.is_current = False
+    match.completed_at = utc_now()
     advance_winner(match)
     _handle_grand_final(match)
     from app.models import DisplayState  # the match clock stops with the match
@@ -192,46 +199,278 @@ def complete_match_with_winner(match, winner_id):
     return set_next_current_match(match.tournament_id)
 
 
-def undo_match_result(match):
-    """Reopen a completed match, pulling its winner/loser back out of the
-    matches they were sent to. Refuses if one of those was already played.
-    Returns (ok, error_message). Does not commit."""
-    if match.is_completed and match.winner_id:
-        targets = [
-            (match.next_match_id, _slot_for(match, match.next_slot), match.winner_id),
-            (match.loser_next_match_id, match.loser_next_slot or 2, match.loser_id),
-        ]
-        reset = None
-        if match.match_type == 'finals':
-            reset = Match.query.filter_by(tournament_id=match.tournament_id,
-                                          match_type='finals_reset').first()
-            if reset and reset.is_completed and reset.team2_id:
-                return False, 'The grand final reset has already been played'
-        for target_id, _, team_id in targets:
-            target = db.session.get(Match, target_id) if target_id else None
-            if target and team_id and target.is_completed and \
-                    team_id in (target.team1_id, target.team2_id):
-                return False, f'Match {target.match_number} (round {target.round_number}) ' \
-                              f'already used this result; reset it first'
-        for target_id, slot, team_id in targets:
-            target = db.session.get(Match, target_id) if target_id else None
-            if not target or not team_id:
-                continue
-            if slot == 1 and target.team1_id == team_id:
-                target.team1_id = None
-            elif slot == 2 and target.team2_id == team_id:
-                target.team2_id = None
-            if target.is_current:
-                target.is_current = False
+class ResultAlreadyUndone(Exception):
+    """Another request reopened this match first."""
+
+
+class BracketChanged(ResultAlreadyUndone):
+    """A match the undo had to change was changed by someone else meanwhile
+    (e.g. the next match was just completed or scored)."""
+
+
+def _feeds(match):
+    """(target_id, slot, team_id) for every team a completed match sent onward."""
+    return [
+        (match.next_match_id, _slot_for(match, match.next_slot), match.winner_id),
+        (match.loser_next_match_id, match.loser_next_slot or 2, match.loser_id),
+    ]
+
+
+def _is_bye_result(match):
+    """Completed automatically as a bye: exactly one team, who 'won'."""
+    teams = [t for t in (match.team1_id, match.team2_id) if t]
+    return bool(match.is_completed and match.winner_id and len(teams) == 1
+                and match.winner_id == teams[0] and match.match_type != 'finals_reset')
+
+
+def _team_label(team_id):
+    from app.models import Team
+    team = db.session.get(Team, team_id) if team_id else None
+    return team.name if team else 'That team'
+
+
+def _match_label(match):
+    """How an operator would name a match: 'Semifinal 2 (A vs B)',
+    'Winners Round 1, match 3 (A vs B)'. Names keep their capitals."""
+    name = match.group_name or f'Round {match.round_number}'
+    siblings = Match.query.filter_by(tournament_id=match.tournament_id,
+                                     round_number=match.round_number,
+                                     group_name=match.group_name).count()
+    if siblings > 1:
+        name += f', match {match.match_number}'
+    teams = [_team_label(t) for t in (match.team1_id, match.team2_id) if t]
+    if len(teams) == 2:
+        name += f' ({teams[0]} vs {teams[1]})'
+    return name
+
+
+def _untouched_since_undo(target):
+    """True if `target` is a match that the last change to was an undo that
+    kept its scores (so its score is the old result, not a game in progress).
+    Its score can then be cleared when an earlier result is undone too."""
+    from app.models import AuditLog
+    if target.is_completed or target.completed_at is not None:
+        return False
+    try:
+        last = (AuditLog.query.filter(AuditLog.match_id == target.id)
+                .order_by(AuditLog.id.desc()).first())
+    except Exception:  # noqa: BLE001 - no history: be safe and refuse
+        return False
+    return last is not None and last.action == 'match.undo'
+
+
+def _plan_undo(match, plan):
+    """Work out how to pull a completed match's winner/loser back out of the
+    bracket without changing anything. Fills `plan` and returns None, or
+    returns the operator-readable reason it can't be done."""
+    if match.match_type == 'finals':
+        reset = Match.query.filter_by(tournament_id=match.tournament_id,
+                                      match_type='finals_reset').first()
         if reset:
-            reset.team1_id = reset.team2_id = reset.winner_id = None
-            reset.is_completed = False
-            reset.is_current = False
+            if reset.is_completed and reset.team2_id:
+                return 'The grand final reset has already been played; reset it first'
+            if not reset.is_completed and (reset.team1_score or reset.team2_score):
+                if _untouched_since_undo(reset):
+                    plan['clear_scores'].add(reset.id)
+                else:
+                    return ('The grand final reset has already started '
+                            f'({reset.team1_score or 0}–{reset.team2_score or 0}); '
+                            'set its score back to 0–0 first')
+            plan['resets'].append(reset)
+    for target_id, slot, team_id in _feeds(match):
+        target = db.session.get(Match, target_id) if target_id and team_id else None
+        if not target or team_id not in (target.team1_id, target.team2_id):
+            continue
+        if target.is_completed:
+            if _is_bye_result(target) and target.winner_id == team_id:
+                # A bye this result created: reopen it too (and whatever it fed)
+                reason = _plan_undo(target, plan)
+                if reason:
+                    return reason
+                plan['reopen'].append(target)
+            else:
+                return (f'{_team_label(team_id)} has already played {_match_label(target)}; '
+                        f'reset it first')
+        elif target.team1_score or target.team2_score:
+            if _untouched_since_undo(target):
+                # Its score is the result that was just undone (kept for
+                # correcting); pulling a team out makes it meaningless
+                plan['clear_scores'].add(target.id)
+            else:
+                return (f'{_match_label(target)} has already started '
+                        f'({target.team1_score or 0}–{target.team2_score or 0}); '
+                        f'set its score back to 0–0 first')
+        plan['pulls'].append((target, slot, team_id))
+    return None
+
+
+def undo_blocker(match):
+    """Why this match's result can't be undone right now (None if it can).
+    Never changes anything."""
+    return _undo_plan(match)[0]
+
+
+def _undo_plan(match):
+    plan = {'pulls': [], 'reopen': [], 'resets': [], 'clear_scores': set()}
+    if not (match.is_completed and match.winner_id):
+        return None, plan
+    if not (match.team1_id and match.team2_id):
+        # A bye (or a grand-final reset that wasn't needed): nothing was
+        # played. Reopening it would leave a one-team match that nothing
+        # ever completes again, stalling the bracket.
+        return 'This was a bye; there is no result to reset', plan
+    from app.models import Tournament
+    tournament = db.session.get(Tournament, match.tournament_id)
+    fmt = tournament.format if tournament else None
+    if fmt == 'swiss':
+        later = Match.query.filter(Match.tournament_id == match.tournament_id,
+                                   Match.round_number > match.round_number) \
+            .order_by(Match.round_number).first()
+        if later:
+            return (f'Swiss round {later.round_number} has already been paired from this result, '
+                    f'so it can no longer be undone'), plan
+    if fmt == 'round_robin_playoffs' and match.match_type == 'group':
+        seeded = (tournament.current_phase == 'playoffs') or Match.query.filter(
+            Match.tournament_id == match.tournament_id,
+            Match.round_number >= PLAYOFF_ROUND,
+            (Match.team1_id.isnot(None)) | (Match.team2_id.isnot(None)),
+        ).first() is not None
+        if seeded:
+            return ('The playoffs have already been seeded from the group standings, '
+                    'so group results can no longer be undone'), plan
+    return _plan_undo(match, plan), plan
+
+
+def _reopen_tournament(match):
+    """Undoing a result means the tournament isn't over (if it was marked so)."""
+    from app.models import Tournament
+    tournament = db.session.get(Tournament, match.tournament_id)
+    if tournament and tournament.status == 'completed':
+        tournament.status = 'in_progress'
+    if tournament and tournament.current_phase == 'completed':
+        playoff = tournament.format == 'round_robin_playoffs' and match.match_type != 'group'
+        tournament.current_phase = ('playoffs' if playoff else
+                                    'group' if match.match_type == 'group' else 'bracket')
+
+
+_GUARDED_FIELDS = ('is_completed', 'winner_id', 'team1_id', 'team2_id',
+                   'team1_score', 'team2_score')
+
+
+def _guarded_set(target, **values):
+    """Change a match the undo planned on, but only if it is still exactly as
+    the plan saw it (checked in the database in the UPDATE itself). If another
+    request changed it meanwhile (completed or scored it), roll everything
+    back and raise BracketChanged instead of corrupting the bracket."""
+    conditions = [Match.id == target.id]
+    for name in _GUARDED_FIELDS:
+        column, value = getattr(Match, name), getattr(target, name)
+        if name.endswith('_score'):
+            conditions.append(db.func.coalesce(column, 0) == (value or 0))
+        elif name == 'is_completed':
+            conditions.append(column == bool(value))
+        elif value is None:
+            conditions.append(column.is_(None))
+        else:
+            conditions.append(column == value)
+    changed = db.session.execute(
+        db.update(Match).where(*conditions).values(**values)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if changed != 1:
+        db.session.rollback()
+        raise BracketChanged(target.id)
+    for name, value in values.items():
+        setattr(target, name, value)
+
+
+def undo_match_result(match, keep_scores=False, claim=False):
+    """Reopen a completed match, pulling its winner/loser back out of the
+    matches they were sent to (and reopening byes that result created).
+
+    Refuses (returns (False, reason)) when the bracket has already built on
+    the result: a team already played its next match or that match has a
+    score, the grand-final reset was played, a later Swiss round was paired,
+    the playoffs were seeded from the group stage, or the match was a bye.
+    Returns (True, None).
+
+    keep_scores=True keeps the match's scores (the iPad "undo last result",
+    so the operator can correct the winner). claim=True reopens the match with
+    a conditional UPDATE, so of two requests undoing the same result only one
+    succeeds; the other gets ResultAlreadyUndone. Every other match the undo
+    changes is changed with a conditional UPDATE too, so a simultaneous
+    result/score on the next match makes this raise BracketChanged (a
+    ResultAlreadyUndone) after rolling back. Does not commit.
+    """
+    if match.is_completed and match.winner_id:
+        reason, plan = _undo_plan(match)
+        if reason:
+            return False, reason
+        db.session.flush()
+        if claim:
+            completed_at = match.completed_at
+            claimed = db.session.execute(
+                db.update(Match)
+                .where(Match.id == match.id, Match.is_completed == True,  # noqa: E712
+                       Match.winner_id == match.winner_id,
+                       (Match.completed_at.is_(None) if completed_at is None
+                        else Match.completed_at == completed_at))
+                .values(is_completed=False)
+                .execution_options(synchronize_session=False)
+            ).rowcount
+            if claimed != 1:
+                db.session.rollback()
+                raise ResultAlreadyUndone(match.id)
+        clear = plan['clear_scores']
+        for target, slot, team_id in plan['pulls']:
+            team1, team2 = target.team1_id, target.team2_id
+            if (team1 if slot == 1 else team2) == team_id:
+                if slot == 1:
+                    team1 = None
+                else:
+                    team2 = None
+            elif slot == 1 and team2 == team_id:
+                # Teams were swapped in that match: put the other team back in its slot
+                team1, team2 = None, team1
+            elif slot == 2 and team1 == team_id:
+                team1, team2 = team2, None
+            values = {'team1_id': team1, 'team2_id': team2, 'is_current': False}
+            if target.id in clear:
+                values.update(team1_score=0, team2_score=0)
+            _guarded_set(target, **values)
+        for bye in plan['reopen']:
+            _guarded_set(bye, is_completed=False, winner_id=None, completed_at=None,
+                         is_current=False)
+        for reset in plan['resets']:
+            values = {'team1_id': None, 'team2_id': None, 'winner_id': None,
+                      'is_completed': False, 'is_current': False, 'completed_at': None}
+            if reset.id in clear:
+                values.update(team1_score=0, team2_score=0)
+            _guarded_set(reset, **values)
+        _reopen_tournament(match)
     match.is_completed = False
     match.winner_id = None
-    match.team1_score = 0
-    match.team2_score = 0
+    match.completed_at = None
+    if not keep_scores:
+        match.team1_score = 0
+        match.team2_score = 0
     return True, None
+
+
+def find_last_result(tournament_id):
+    """The most recently completed real match of a tournament (two teams and
+    a winner; byes don't count), or None."""
+    return Match.query.filter(
+        Match.tournament_id == tournament_id,
+        Match.is_completed == True,  # noqa: E712
+        Match.winner_id.isnot(None),
+        Match.team1_id.isnot(None),
+        Match.team2_id.isnot(None),
+    ).order_by(
+        Match.completed_at.is_(None),   # NULLs (older results) last
+        Match.completed_at.desc(),
+        Match.id.desc(),
+    ).first()
 
 
 # ==================== Elimination brackets ====================
@@ -524,10 +763,11 @@ def _pair_without_rematches(ranked, played, budget=20000):
     return solve(ranked)
 
 
-def create_next_swiss_round(tournament_id):
+def create_next_swiss_round(tournament_id, commit=True):
     """Pair the next Swiss round by record, avoiding rematches where possible.
 
-    Returns (ok, message). Commits on success.
+    Returns (ok, message). Commits on success unless commit=False (then the
+    caller commits, e.g. together with its audit entry).
     """
     matches = Match.query.filter_by(tournament_id=tournament_id).all()
     if not matches:
@@ -563,7 +803,8 @@ def create_next_swiss_round(tournament_id):
     _create_swiss_matches(tournament_id, next_round, pairs, bye)
     db.session.flush()
     set_next_current_match(tournament_id)
-    db.session.commit()
+    if commit:
+        db.session.commit()
     return True, f'Swiss round {next_round} created'
 
 

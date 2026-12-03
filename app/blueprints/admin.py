@@ -7,17 +7,19 @@ import logging
 import json
 
 from app import db, socketio
-from app.models import Team, Tournament, Match, Admin, APIToken, TVSession, DisplayState
+from app.models import Team, Tournament, Match, Admin, APIToken, TVSession, DisplayState, AuditLog, utc_now, as_utc
 from app.utils import sanitize_text, parse_score, json_body, parse_id
 from app.registration import validate_team, name_taken
 from app.blueprints.auth import login_required
 from app.brackets import (
     FORMATS, generate_bracket, calculate_standings, seed_playoffs, create_next_swiss_round,
-    complete_match_with_winner, MatchAlreadyCompleted, undo_match_result, set_next_current_match,
+    complete_match_with_winner, MatchAlreadyCompleted, undo_match_result, ResultAlreadyUndone, set_next_current_match,
+    PLAYOFF_ROUND,
 )
 from app.realtime import (
     emit_score_update, emit_match_complete, emit_current_match_changed, emit_bracket_update,
 )
+from app import audit
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +49,49 @@ def _clear_display_refs(team_id):
 
 def _min_teams_for(format_type):
     return 4 if format_type == 'round_robin_playoffs' else 2
+
+
+def _audit_tournament_created(tournament, registration, team_ids=None):
+    details = {'name': tournament.name, 'format': tournament.format,
+               'timer_duration': tournament.timer_duration, 'registration': registration}
+    if team_ids is not None:
+        details['team_ids'] = team_ids
+    audit.record('tournament.create',
+                 f'Tournament "{tournament.name}" created ({FORMATS.get(tournament.format, tournament.format)})',
+                 tournament_id=tournament.id, details=details)
+
+
+def _audit_bracket_generated(tournament, team_ids):
+    count = Match.query.filter_by(tournament_id=tournament.id).count()
+    audit.record('bracket.generate',
+                 f'Bracket generated: {FORMATS.get(tournament.format, tournament.format)}, '
+                 f'{len(team_ids)} teams, {count} matches',
+                 tournament_id=tournament.id,
+                 details={'format': tournament.format, 'team_ids': list(team_ids), 'matches': count})
+
+
+_EDIT_ACTIONS = {
+    'reset': ('match.reset', 'Match reset'),
+    'mark_complete': ('match.complete', 'Result set'),
+    'set_current': ('match.set_current', 'Made current'),
+}
+
+
+def _audit_match_edit(match, action, before):
+    """Admin match editor: what changed, before -> after."""
+    after = audit.match_state(match)
+    changed = {k: {'before': before[k], 'after': after[k]} for k in after if before[k] != after[k]}
+    audit_action, label = _EDIT_ACTIONS.get(action, ('match.edit', 'Match edited'))
+    if action == 'mark_complete':
+        label = f'Result set by admin: {audit.result_text(match)}'
+    elif not changed and action not in _EDIT_ACTIONS:
+        return
+    parts = [label] if action == 'mark_complete' else [label + ':', audit.match_teams(match)]
+    if action != 'mark_complete' and ('team1_score' in changed or 'team2_score' in changed):
+        parts.append(f"(score {audit.score_text(before['team1_score'], before['team2_score'])} → "
+                     f"{audit.score_text(after['team1_score'], after['team2_score'])})")
+    audit.record(audit_action, ' '.join(parts), tournament_id=match.tournament_id, match_id=match.id,
+                 details={'action': action, 'before': before, 'after': after, 'changed': sorted(changed)})
 
 
 # ==================== Dashboard ====================
@@ -79,6 +124,10 @@ def manage_teams():
         
         team = Team(name=fields['name'], player1=fields['player1'], player2=fields['player2'])
         db.session.add(team)
+        db.session.flush()
+        audit.record('team.add', f'Team "{team.name}" added',
+                     details={'team_id': team.id, 'name': team.name,
+                              'player1': team.player1, 'player2': team.player2})
         db.session.commit()
         return redirect(url_for('admin.manage_teams'))
     
@@ -95,6 +144,8 @@ def delete_team(team_id):
         flash(f'Team "{team.name}" is part of a tournament bracket and cannot be deleted', 'error')
         return redirect(url_for('admin.manage_teams'))
     _clear_display_refs(team_id)
+    audit.record('team.delete', f'Team "{team.name}" deleted', tournament_id=team.tournament_id,
+                 details={'team_id': team.id, 'name': team.name})
     db.session.delete(team)
     db.session.commit()
     return redirect(url_for('admin.manage_teams'))
@@ -149,6 +200,8 @@ def manage_tournaments():
             tournament.require_player_names = 'require_player_names' in request.form
             
             db.session.add(tournament)
+            db.session.flush()
+            _audit_tournament_created(tournament, registration='open')
             db.session.commit()
             
             return redirect(url_for('admin.admin_tournament_registrations', tournament_id=tournament.id))
@@ -156,18 +209,21 @@ def manage_tournaments():
             tournament.registration_open = False
             tournament.status = 'ready'
             
-            db.session.add(tournament)
-            db.session.commit()
-            
             team_ids = list(dict.fromkeys(  # de-duplicate, keep order
                 tid for tid in (_int_or(t, None) for t in request.form.getlist('teams'))
                 if tid is not None and db.session.get(Team, tid)))
             if len(team_ids) < _min_teams_for(format_type):
-                db.session.delete(tournament)
-                db.session.commit()
                 flash(f'Select at least {_min_teams_for(format_type)} teams for this format', 'error')
                 return redirect(url_for('admin.manage_tournaments'))
+            
+            # Flush (not commit): generate_bracket's commit saves the
+            # tournament, its matches and the tournament.create entry together
+            db.session.add(tournament)
+            db.session.flush()
+            _audit_tournament_created(tournament, registration='closed', team_ids=team_ids)
             generate_bracket(tournament.id, format_type, team_ids)
+            _audit_bracket_generated(tournament, team_ids)
+            audit.commit()
             
             return redirect(url_for('admin.view_tournament', tournament_id=tournament.id))
     
@@ -221,6 +277,10 @@ def delete_tournament(tournament_id):
     # NULL would silently widen them to every tournament)
     TVSession.query.filter_by(tournament_id=tournament_id).update({'tournament_id': None})
     APIToken.query.filter_by(tournament_id=tournament_id).update({'is_active': False})
+    audit.record('tournament.delete', f'Tournament "{tournament.name}" deleted',
+                 tournament_id=tournament_id,
+                 details={'name': tournament.name, 'format': tournament.format,
+                          'teams_deleted': len(team_ids)})
     db.session.delete(tournament)
     db.session.commit()
     return redirect(url_for('admin.manage_tournaments'))
@@ -244,6 +304,13 @@ def advance_to_playoffs(tournament_id):
         return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
     
     tournament.current_phase = 'playoffs'
+    semis = Match.query.filter_by(tournament_id=tournament_id, match_type='bracket') \
+        .filter(Match.round_number >= PLAYOFF_ROUND).order_by(Match.match_number).all()
+    audit.record('playoffs.seed',
+                 'Playoffs seeded: ' + '; '.join(audit.match_teams(m) for m in semis),
+                 tournament_id=tournament_id,
+                 details={'semifinals': [{'match_id': m.id, 'team1_id': m.team1_id,
+                                          'team2_id': m.team2_id} for m in semis]})
     db.session.commit()
     emit_bracket_update(tournament_id)
     current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
@@ -261,9 +328,14 @@ def swiss_next_round(tournament_id):
         flash('Only Swiss tournaments have additional rounds', 'error')
         return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
     
-    ok, message = create_next_swiss_round(tournament_id)
+    ok, message = create_next_swiss_round(tournament_id, commit=False)
     flash(message, 'success' if ok else 'error')
     if ok:
+        new_round = db.session.query(db.func.max(Match.round_number)) \
+            .filter(Match.tournament_id == tournament_id).scalar()
+        audit.record('swiss.next_round', message, tournament_id=tournament_id,
+                     details={'round': new_round})
+        db.session.commit()  # the new round and its audit entry together
         emit_bracket_update(tournament_id)
         current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
         if current:
@@ -278,11 +350,17 @@ def edit_match(match_id):
     match = db.get_or_404(Match, match_id)
     back = redirect(url_for('admin.view_tournament', tournament_id=match.tournament_id))
     action = request.form.get('action')
+    before = audit.match_state(match)
     
     # Reopening must happen before anything else changes, so the winner and
     # loser can be pulled back out of the matches they advanced into.
     if action == 'reset' or (action == 'mark_complete' and match.is_completed):
-        ok, error = undo_match_result(match)
+        try:
+            ok, error = undo_match_result(match, claim=True)
+        except ResultAlreadyUndone:
+            flash('That match or the one after it was just changed by someone else; '
+                  'reload and check', 'error')
+            return back
         if not ok:
             db.session.rollback()
             flash(f'Cannot change match {match.match_number}: {error}', 'error')
@@ -325,6 +403,7 @@ def edit_match(match_id):
     
     if action != 'mark_complete':
         set_next_current_match(match.tournament_id)
+    _audit_match_edit(match, action, before)
     db.session.commit()
     
     # Tell the monitors
@@ -339,6 +418,91 @@ def edit_match(match_id):
     
     flash(f"Match {match.match_number} updated successfully", "success")
     return back
+
+
+# ==================== Audit log ====================
+
+AUDIT_PAGE_SIZE = 100
+
+
+def _ago(dt):
+    """'just now', '5 min ago', '3 h ago', '2 d ago'."""
+    if not dt:
+        return ''
+    seconds = max(0, int((utc_now() - as_utc(dt)).total_seconds()))
+    if seconds < 60:
+        return 'just now'
+    if seconds < 3600:
+        return f'{seconds // 60} min ago'
+    if seconds < 86400:
+        return f'{seconds // 3600} h ago'
+    return f'{seconds // 86400} d ago'
+
+
+@admin.route('/audit')
+@login_required
+def audit_log():
+    """Who changed what: newest first, 100 per page (keyset on id), with
+    filters for tournament, action, match and actor."""
+    filters = {
+        'tournament_id': parse_id(request.args.get('tournament_id')),
+        'action': (request.args.get('action') or '').strip()[:50],
+        'match_id': parse_id(request.args.get('match_id')),
+        'actor': (request.args.get('actor') or '').strip()[:100],
+    }
+    before = parse_id(request.args.get('before'))
+
+    query = AuditLog.query
+    if filters['tournament_id'] is not None:
+        query = query.filter(AuditLog.tournament_id == filters['tournament_id'])
+    if filters['action']:
+        query = query.filter(AuditLog.action == filters['action'])
+    if filters['match_id'] is not None:
+        query = query.filter(AuditLog.match_id == filters['match_id'])
+    if filters['actor']:
+        query = query.filter(db.func.lower(AuditLog.actor).contains(filters['actor'].lower(),
+                                                                     autoescape=True))
+    if before is not None:
+        query = query.filter(AuditLog.id < before)
+    rows = query.order_by(AuditLog.id.desc()).limit(AUDIT_PAGE_SIZE + 1).all()
+    has_older = len(rows) > AUDIT_PAGE_SIZE
+    rows = rows[:AUDIT_PAGE_SIZE]
+
+    tournament_ids = {r.tournament_id for r in rows if r.tournament_id is not None}
+    names = {t.id: t.name for t in Tournament.query.filter(Tournament.id.in_(tournament_ids))} \
+        if tournament_ids else {}
+    entries = []
+    for r in rows:
+        details = r.details_dict()
+        entries.append({
+            'id': r.id,
+            'created_at': as_utc(r.created_at).isoformat(timespec='seconds') if r.created_at else '',
+            'ago': _ago(r.created_at),
+            'actor': r.actor or '',
+            'source': r.source or '',
+            'action': r.action or '',
+            'tournament_id': r.tournament_id,
+            'tournament_name': names.get(r.tournament_id),
+            'match_id': r.match_id,
+            'summary': r.summary or '',
+            'details': json.dumps(details, indent=2, ensure_ascii=False, sort_keys=True)
+            if details is not None else None,
+        })
+
+    active = {k: v for k, v in filters.items() if v not in (None, '')}
+    older_url = url_for('admin.audit_log', before=rows[-1].id, **active) if has_older and rows else None
+    newest_url = url_for('admin.audit_log', **active) if before is not None else None
+    actions = [a for (a,) in db.session.query(AuditLog.action).distinct().order_by(AuditLog.action) if a]
+    tournaments = Tournament.query.order_by(Tournament.name).all()
+    return render_template('admin/audit.html', entries=entries, filters=filters, actions=actions,
+                           tournaments=tournaments, older_url=older_url, newest_url=newest_url)
+
+
+@admin.route('/health')
+@login_required
+def event_health():
+    """Event health page: polls /api/health every few seconds."""
+    return render_template('admin/health.html')
 
 
 # ==================== User Management ====================
@@ -372,6 +536,9 @@ def add_user():
     new_admin = Admin(username=username)
     new_admin.set_password(password)
     db.session.add(new_admin)
+    db.session.flush()
+    audit.record('user.create', f'Admin user "{username}" created',
+                 details={'user_id': new_admin.id, 'username': username})
     db.session.commit()
     flash(f'Admin {username} created', 'success')
     return redirect(url_for('admin.manage_users'))
@@ -386,6 +553,8 @@ def delete_user(user_id):
         return redirect(url_for('admin.manage_users'))
     
     admin_user = db.get_or_404(Admin, user_id)
+    audit.record('user.delete', f'Admin user "{admin_user.username}" deleted',
+                 details={'user_id': admin_user.id, 'username': admin_user.username})
     db.session.delete(admin_user)
     db.session.commit()
     flash(f'Admin {admin_user.username} deleted', 'success')
@@ -402,6 +571,8 @@ def change_user_password(user_id):
         flash('Password must be at least 8 characters', 'error')
         return redirect(url_for('admin.manage_users'))
     admin_user.set_password(new_password)
+    audit.record('user.password', f'Password changed for admin user "{admin_user.username}"',
+                 details={'user_id': admin_user.id, 'username': admin_user.username})
     db.session.commit()
     flash(f'Password changed for {admin_user.username}', 'success')
     return redirect(url_for('admin.manage_users'))
@@ -427,7 +598,11 @@ def admin_confirm_team(tournament_id, team_id):
     if team.tournament_id != tournament_id:
         return jsonify({'success': False, 'error': 'Team not in this tournament'}), 400
     
+    was_confirmed = bool(team.is_confirmed)
     team.is_confirmed = True
+    if not was_confirmed:
+        audit.record('team.confirm', f'Team "{team.name}" confirmed', tournament_id=tournament_id,
+                     details={'team_id': team.id, 'name': team.name})
     db.session.commit()
     
     socketio.emit('team_confirmed', {
@@ -459,6 +634,10 @@ def admin_add_team_to_tournament(tournament_id):
     
     team = Team(tournament_id=tournament_id, is_confirmed=True, **fields)
     db.session.add(team)
+    db.session.flush()
+    audit.record('team.add', f'Team "{team.name}" added', tournament_id=tournament_id,
+                 details={'team_id': team.id, 'name': team.name,
+                          'player1': team.player1, 'player2': team.player2})
     db.session.commit()
     
     socketio.emit('team_registered', {
@@ -482,6 +661,8 @@ def admin_reject_team(tournament_id, team_id):
     
     team_name = team.name
     _clear_display_refs(team_id)
+    audit.record('team.reject', f'Team "{team_name}" rejected/removed', tournament_id=tournament_id,
+                 details={'team_id': team_id, 'name': team_name})
     db.session.delete(team)
     db.session.commit()
     
@@ -503,6 +684,10 @@ def admin_checkin_team(tournament_id, team_id):
         return jsonify({'success': False, 'error': 'Team not in this tournament'}), 400
     
     team.is_checked_in = not team.is_checked_in
+    audit.record('team.checkin',
+                 f'Team "{team.name}" ' + ('checked in' if team.is_checked_in else 'check-in undone'),
+                 tournament_id=tournament_id,
+                 details={'team_id': team.id, 'checked_in': bool(team.is_checked_in)})
     db.session.commit()
     
     return jsonify({'success': True, 'checked_in': team.is_checked_in})
@@ -514,6 +699,9 @@ def admin_toggle_registration(tournament_id):
     """Toggle registration open/closed."""
     tournament = db.get_or_404(Tournament, tournament_id)
     tournament.registration_open = not tournament.registration_open
+    audit.record('tournament.registration',
+                 'Registration ' + ('opened' if tournament.registration_open else 'closed'),
+                 tournament_id=tournament_id, details={'registration_open': tournament.registration_open})
     db.session.commit()
     
     socketio.emit('registration_status_changed', {
@@ -550,9 +738,13 @@ def admin_start_tournament(tournament_id):
     tournament.registration_open = False
     tournament.status = 'in_progress'
     tournament.current_phase = 'group' if tournament.format in ('round_robin', 'round_robin_playoffs', 'swiss') else 'bracket'
+    audit.record('tournament.start', f'Tournament "{tournament.name}" started with {len(teams)} teams',
+                 tournament_id=tournament_id, details={'team_ids': team_ids})
     db.session.commit()
     
     generate_bracket(tournament_id, tournament.format or 'single_elimination', team_ids)
+    _audit_bracket_generated(tournament, team_ids)
+    audit.commit()
     
     socketio.emit('tournament_started', {
         'tournament_id': tournament_id,
@@ -572,6 +764,8 @@ def admin_regenerate_code(tournament_id):
     """Generate a new registration code."""
     tournament = db.get_or_404(Tournament, tournament_id)
     tournament.registration_code = Tournament.generate_registration_code()
+    audit.record('tournament.registration_code', 'Registration code regenerated',
+                 tournament_id=tournament_id)
     db.session.commit()
     
     return jsonify({
@@ -646,6 +840,13 @@ def create_api_token():
     )
     
     db.session.add(token)
+    db.session.flush()
+    # Never the raw token or its hash: name, prefix and scope only
+    audit.record('api_token.create', f'API token "{token.name}" created ({token.token_prefix}…)',
+                 tournament_id=tournament_id,
+                 details={'token_id': token.id, 'name': token.name, 'prefix': token.token_prefix,
+                          'permissions': permissions, 'tournament_id': tournament_id,
+                          'expires_at': expires_at.isoformat() if expires_at else None})
     db.session.commit()
     
     # Return raw token (shown only once!)
@@ -668,6 +869,9 @@ def revoke_api_token(token_id):
         return jsonify({'success': False, 'error': 'Token not found'}), 404
     
     token.is_active = False
+    audit.record('api_token.revoke', f'API token "{token.name}" revoked ({token.token_prefix}…)',
+                 tournament_id=token.tournament_id,
+                 details={'token_id': token.id, 'name': token.name, 'prefix': token.token_prefix})
     db.session.commit()
     
     return jsonify({'success': True, 'message': 'Token revoked'})
@@ -683,6 +887,9 @@ def delete_api_token(token_id):
     if not token:
         return jsonify({'success': False, 'error': 'Token not found'}), 404
     
+    audit.record('api_token.delete', f'API token "{token.name}" deleted ({token.token_prefix}…)',
+                 tournament_id=token.tournament_id,
+                 details={'token_id': token.id, 'name': token.name, 'prefix': token.token_prefix})
     db.session.delete(token)
     db.session.commit()
     

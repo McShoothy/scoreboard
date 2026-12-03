@@ -95,6 +95,10 @@ def login():
                 session['tv_session_id'] = tv_session_id
             session['admin_id'] = admin_user.id
             session['admin_username'] = admin_user.username
+            from app import audit
+            audit.record('auth.login', f'Admin "{admin_user.username}" logged in', source='admin',
+                         details={'user_id': admin_user.id})
+            audit.commit()
             next_page = request.args.get('next')
             if next_page:
                 # Validate redirect URL to prevent open redirect attacks
@@ -105,14 +109,35 @@ def login():
                         and not next_page.startswith(('//', '/\\')):
                     return redirect(next_page)
             return redirect(url_for('admin.admin_index'))
+        _record_login_failure(username)
         flash('Invalid username or password', 'error')
     
     return render_template('auth/login.html')
 
 
+def _record_login_failure(username):
+    """Failed login: the actor is the attempted username. Never the password."""
+    from app import audit
+    attempted = (username or '').strip()[:80] or '(empty)'
+    # At most 10 rows a minute per address: a password-guessing script can't
+    # push real operator actions off the audit page
+    skipped = audit.allow(('auth.login_failed', request.remote_addr))
+    if skipped is None:
+        return
+    audit.record('auth.login_failed', f'Failed login for "{attempted}"', source='admin',
+                 actor=attempted, details={'username': attempted, 'ip': request.remote_addr,
+                                           'skipped_before': skipped})
+    audit.commit()
+
+
 @auth.route('/logout')
 def logout():
     """Handle user logout."""
+    if session.get('admin_id'):
+        from app import audit
+        audit.record('auth.logout', f'Admin "{session.get("admin_username")}" logged out',
+                     source='admin')
+        audit.commit()
     for key in ('admin_id', 'admin_username', 'tv_code', 'tv_codes', 'control_all_tvs'):
         session.pop(key, None)
     return redirect(url_for('main.index'))

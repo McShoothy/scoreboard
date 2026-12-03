@@ -4,13 +4,14 @@ Socket.IO event handlers.
 from datetime import datetime, timezone
 import logging
 
-from flask import session
+from flask import request, session
 from flask_socketio import emit, join_room, leave_room
 
-from app import db, socketio
+from app import db, presence, socketio
 from app.models import Match, TVSession
 from app.blueprints.auth import socket_login_required
 from app.realtime import emit_score_update
+from app import audit
 from app.utils import parse_score, parse_id
 
 logger = logging.getLogger(__name__)
@@ -20,15 +21,26 @@ COUNTDOWN_LEAD_SECONDS = 4
 
 
 @socketio.on('connect')
-def handle_connect():
-    """Handle client connection."""
+def handle_connect(auth=None):
+    """Handle client connection: record it in the live connection registry
+    (admin -> controller, anyone else -> viewer; a viewer becomes a tv only
+    when its page joins its TV room, see handle_join_tv)."""
     logger.debug('Client connected')
+    try:
+        if 'admin_id' in session:
+            presence.connected(request.sid, 'controller',
+                               admin=session.get('admin_username') or f"admin#{session['admin_id']}")
+        else:
+            presence.connected(request.sid, 'viewer')
+    except Exception:  # noqa: BLE001 - presence must never refuse a connection
+        logger.exception('Could not record socket connection')
 
 
 @socketio.on('disconnect')
-def handle_disconnect():
-    """Handle client disconnection."""
+def handle_disconnect(*args):
+    """Handle client disconnection (newer Flask-SocketIO passes a reason)."""
     logger.debug('Client disconnected')
+    presence.disconnected(getattr(request, 'sid', None))
 
 
 def _code(data, key):
@@ -46,6 +58,7 @@ def handle_join_tv(data):
         logger.info(f'TV {code} joined room')
         tv_session = TVSession.query.filter_by(code=code, is_active=True).first()
         if tv_session:
+            presence.joined_tv(request.sid, code)
             tv_session.last_seen = datetime.now(timezone.utc)
             db.session.commit()
 
@@ -56,6 +69,7 @@ def handle_leave_tv(data):
     code = _code(data, 'code')
     if code:
         leave_room(f'tv_{code}')
+        presence.left_tv(request.sid, code)
         logger.info(f'TV {code} left room')
 
 
@@ -67,6 +81,9 @@ def handle_join_tournament(data):
         return
     room = f"tournament_{tournament_id}"
     join_room(room)
+    page = data.get('page')
+    presence.joined_tournament(request.sid, parse_id(tournament_id),
+                               page=page if isinstance(page, str) else None)
     emit('joined', {'room': room})
 
 
@@ -90,7 +107,14 @@ def start_countdown(tournament_id, duration):
     duration = max(1, min(duration, 24 * 3600))
     state = DisplayState.for_tournament(tournament_id)
     state.start_timer(duration, lead_seconds=COUNTDOWN_LEAD_SECONDS)
+    current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
+    audit.record('match.countdown',
+                 f'Countdown started ({duration // 60}:{duration % 60:02d})'
+                 + (f': {audit.match_teams(current)}' if current else ''),
+                 tournament_id=tournament_id, match_id=current.id if current else None,
+                 details={'duration': duration})
     db.session.commit()
+    presence.note_activity(tournament_id)
     socketio.emit('start_countdown', {'tournament_id': tournament_id, 'timer_duration': duration})
     return duration
 
@@ -120,8 +144,10 @@ def handle_score_update(data):
             scores = {k: parse_score(data[k]) for k in ('team1_score', 'team2_score') if k in data}
         except ValueError:
             return
+        before = (match.team1_score, match.team2_score)
         for key, value in scores.items():
             setattr(match, key, value)
+        audit.record_score(match, before)
         db.session.commit()
         
         emit_score_update(match)
@@ -177,6 +203,12 @@ def handle_refresh_tv(data):
     """Send refresh command to a specific TV."""
     tv_code = _code(data, 'tv_code')
     if tv_code:
+        tv = TVSession.query.filter_by(code=tv_code, is_active=True).first()
+        if not tv:
+            return  # no such screen: nothing happened, nothing to record
+        audit.record('display.refresh', f'TV {tv_code} told to reload',
+                     tournament_id=tv.tournament_id, details={'code': tv_code})
+        audit.commit()
         emit('refresh_display', {}, to=f'tv_{tv_code}')
         logger.info(f'Refresh sent to TV {tv_code}')
 
@@ -186,4 +218,8 @@ def handle_refresh_tv(data):
 def handle_refresh_display(data=None):
     """Reload monitors: one tournament's (tournament_id) or all of them."""
     tournament_id = (data if isinstance(data, dict) else {}).get('tournament_id')
+    audit.record('display.refresh',
+                 'Screens told to reload' + (' (all tournaments)' if tournament_id is None else ''),
+                 tournament_id=parse_id(tournament_id))
+    audit.commit()
     socketio.emit('refresh_display', {'tournament_id': tournament_id})

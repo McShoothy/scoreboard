@@ -59,11 +59,14 @@ def register_team():
         flash('Invalid tournament code', 'error')
         return redirect(url_for('register.register_index'))
     
-    team, error = register_team_for(tournament, request.form, ip=request.remote_addr)
+    team, error = register_team_for(tournament, request.form, ip=request.remote_addr, commit=False)
     if error:
         flash(error, 'error')
         return redirect(url_for('register.register_tournament', code=code))
     
+    from app import audit
+    audit.record_team_registered(team, tournament)
+    db.session.commit()  # the team and its audit entry together
     socketio.emit('team_registered', {'tournament_id': tournament.id, 'team': team.to_dict()})
     
     if tournament.require_confirmation:

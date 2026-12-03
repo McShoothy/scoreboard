@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+
+{% block title %}Event health - RobotUprising{% endblock %}
+
+{% block extra_css %}
+<style>
+    .health-top { gap: 1rem; }
+    #connection-state { font-size: 1rem; font-weight: 600; }
+    #connection-state .dot { display: inline-block; width: .8rem; height: .8rem; border-radius: 50%;
+        margin-right: .4rem; background: #6c757d; vertical-align: middle; }
+    #connection-state.conn-live .dot { background: #28a745; }
+    #connection-state.conn-lost .dot, #connection-state.conn-logged-out .dot { background: #dc3545; }
+    #health-banner { font-size: 1.15rem; }
+    #health-banner ul { margin: .5rem 0 0; }
+    #health-content.stale { opacity: .45; }
+    /* base.html colours every div/span light, which is unreadable on the
+       light alert; the card headers would be dark-on-dark otherwise */
+    #connection-lost, #connection-lost span, #connection-lost div, #connection-lost strong { color: #58151c; }
+    #connection-lost .alert-link { color: #2c0b0e; }
+    .card-header { color: var(--ru-light); }
+    .hc-card.status-done, .hc-card.status-idle { opacity: .75; }
+    .hc-pill.status-done { background: #495057; }
+    .hc-pill.status-idle { background: #343a40; border: 1px solid #6c757d; }
+    .hc-notes { margin: .75rem 0 0; padding-left: 1.2rem; color: var(--ru-muted); font-size: .95rem; }
+    .hc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 1rem; }
+    .hc-card { background: var(--ru-secondary); border: 1px solid var(--ru-border); border-left: 10px solid #6c757d;
+        border-radius: 8px; padding: 1rem 1.25rem; }
+    .hc-card.status-green { border-left-color: #28a745; }
+    .hc-card.status-amber { border-left-color: #ffc107; }
+    .hc-card.status-red { border-left-color: #dc3545; }
+    .hc-head { display: flex; justify-content: space-between; align-items: center; gap: .5rem; margin-bottom: .5rem; }
+    .hc-name { font-size: 1.5rem; font-weight: 700; overflow-wrap: anywhere; }
+    .hc-pill { font-weight: 700; padding: .2rem .75rem; border-radius: 999px; background: #6c757d; color: #fff;
+        white-space: nowrap; }
+    .hc-pill.status-green { background: #28a745; }
+    .hc-pill.status-amber { background: #ffc107; color: #212529; }
+    .hc-pill.status-red { background: #dc3545; }
+    .hc-match { font-size: 1.35rem; font-weight: 700; color: #fff; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .hc-round { color: var(--ru-muted); margin-bottom: .5rem; }
+    .hc-row { display: flex; justify-content: space-between; gap: 1rem; padding: .2rem 0;
+        border-bottom: 1px solid rgba(255, 255, 255, .06); font-size: 1.05rem; }
+    .hc-label { color: var(--ru-muted); white-space: nowrap; }
+    .hc-value { text-align: right; overflow-wrap: anywhere; }
+    .hc-warnings { margin: .75rem 0 0; padding-left: 1.2rem; color: #ffd480; }
+    .hc-links { margin-top: .75rem; display: flex; gap: .5rem; }
+    .text-bad, .srv-value.status-red { color: #ff6b6b; font-weight: 700; }
+    .text-warn { color: #ffc107; font-weight: 700; }
+    .srv-value.status-green { color: #5bd17a; font-weight: 700; }
+    .srv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: .5rem 1rem; }
+    .srv-label { color: var(--ru-muted); font-size: .85rem; }
+    .srv-value { font-size: 1.05rem; overflow-wrap: anywhere; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-3 health-top">
+    <h1 class="mb-0"><i class="bi bi-heart-pulse me-2"></i>Event health</h1>
+    <div class="d-flex align-items-center gap-3">
+        <span id="connection-state" class="conn-connecting"><span class="dot"></span><span id="connection-text">Connecting…</span></span>
+        <span id="updated-at" class="text-muted">loading…</span>
+    </div>
+</div>
+
+<div id="connection-lost" class="alert alert-danger d-none" role="alert">
+    <strong><i class="bi bi-wifi-off me-2"></i><span id="connection-lost-text">Connection lost. Retrying…</span></strong>
+    <a id="login-link" class="alert-link ms-2 d-none" href="{{ url_for('auth.login', next=url_for('admin.event_health')) }}">Log in</a>
+    <div class="small">The information below may be out of date.</div>
+</div>
+
+<div id="health-content">
+    <div id="health-banner" class="alert alert-secondary" role="status">
+        <strong id="banner-title">Loading…</strong>
+        <ul id="warnings-list"></ul>
+    </div>
+
+    <h2 class="h4 mt-4 mb-3">Tournaments</h2>
+    <div id="tournament-cards" class="hc-grid"></div>
+
+    <div class="row g-3 mt-2">
+        <div class="col-lg-6">
+            <div class="card h-100">
+                <div class="card-header"><i class="bi bi-tv me-2"></i>Screens not following a running tournament</div>
+                <div class="card-body">
+                    <div class="srv-label">Not assigned to a tournament</div>
+                    <ul id="unassigned-tvs" class="mb-2"></ul>
+                    <div class="srv-label">Following a tournament that is not running</div>
+                    <ul id="other-tvs" class="mb-0"></ul>
+                </div>
+            </div>
+        </div>
+        <div class="col-lg-6">
+            <div class="card h-100">
+                <div class="card-header"><i class="bi bi-hdd-network me-2"></i>Server</div>
+                <div class="card-body srv-grid">
+                    <div><div class="srv-label">Real-time</div><div class="srv-value" id="srv-realtime">…</div></div>
+                    <div><div class="srv-label">Database</div><div class="srv-value" id="srv-db">…</div></div>
+                    <div><div class="srv-label">Live connections</div><div class="srv-value" id="srv-connections">…</div></div>
+                    <div><div class="srv-label">Uptime</div><div class="srv-value" id="srv-uptime">…</div></div>
+                    <div><div class="srv-label">Version</div><div class="srv-value" id="srv-version">…</div></div>
+                    <div><div class="srv-label">Process</div><div class="srv-value" id="srv-pid">…</div></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="card mt-3">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <span><i class="bi bi-clock-history me-2"></i>Recent changes</span>
+            <a href="{{ url_for('admin.audit_log') }}" class="btn btn-sm btn-outline-light">Full audit log</a>
+        </div>
+        <div class="card-body p-0">
+            <div class="table-responsive">
+                <table class="table table-dark table-striped table-sm mb-0 align-middle">
+                    <thead><tr><th>When</th><th>Who</th><th>Action</th><th>Tournament</th><th>What</th></tr></thead>
+                    <tbody id="audit-rows"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script id="page-config" type="application/json">{{ {
+    'apiUrl': url_for('api.event_health'),
+    'auditUrl': url_for('admin.audit_log'),
+    'tournamentUrlPrefix': url_for('admin.view_tournament', tournament_id=0)[:-1],
+    'pollMs': 3000,
+}|tojson }}</script>
+<script src="{{ asset_url('js/health.js') }}"></script>
+{% endblock %}

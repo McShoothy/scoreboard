@@ -8,8 +8,11 @@ internal API, external token API or the admin match editor).
 Events are broadcast to every client; each payload carries ``tournament_id``
 so a display can ignore other tournaments, and resync itself when it sees an
 update for a match in its tournament that it is not currently showing.
+
+Each helper also stamps the tournament's last activity in app.presence (shown
+on the admin health page).
 """
-from app import socketio
+from app import presence, socketio
 
 
 def _team(team):
@@ -39,6 +42,7 @@ def match_summary(match):
 
 
 def emit_score_update(match, **extra):
+    presence.note_activity(match.tournament_id)
     socketio.emit('score_update', {
         'match_id': match.id,
         'tournament_id': match.tournament_id,
@@ -49,6 +53,7 @@ def emit_score_update(match, **extra):
 
 
 def emit_match_complete(match, next_current=None, **extra):
+    presence.note_activity(match.tournament_id)
     socketio.emit('match_complete', {
         'match_id': match.id,
         'tournament_id': match.tournament_id,
@@ -64,6 +69,7 @@ def emit_match_complete(match, next_current=None, **extra):
 
 
 def emit_current_match_changed(match):
+    presence.note_activity(match.tournament_id)
     socketio.emit('current_match_changed', {
         'match_id': match.id,
         'tournament_id': match.tournament_id,
@@ -71,6 +77,7 @@ def emit_current_match_changed(match):
 
 
 def emit_bracket_update(tournament_id):
+    presence.note_activity(tournament_id)
     socketio.emit('bracket_update', {'tournament_id': tournament_id})
 
 
@@ -111,4 +118,5 @@ def display_payload(state):
 
 
 def emit_display_update(state):
+    presence.note_activity(state.tournament_id)
     socketio.emit('display_update', display_payload(state))

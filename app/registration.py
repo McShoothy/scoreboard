@@ -60,10 +60,12 @@ def name_taken(name, tournament_id):
     return q.first() is not None
 
 
-def register_team(tournament, data, ip=None, confirmed=None):
+def register_team(tournament, data, ip=None, confirmed=None, commit=True):
     """Register a team for a tournament. Returns (team, error_message).
 
-    `data` holds team_name/name, player1, player2, email, phone.
+    `data` holds team_name/name, player1, player2, email, phone. With
+    commit=False the team is only flushed (the caller commits it together
+    with its audit entry).
     """
     can_register, message = tournament.can_register()
     if not can_register:
@@ -85,5 +87,8 @@ def register_team(tournament, data, ip=None, confirmed=None):
         **fields,
     )
     db.session.add(team)
-    db.session.commit()
+    if commit:
+        db.session.commit()
+    else:
+        db.session.flush()
     return team, None

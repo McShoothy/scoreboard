@@ -207,6 +207,12 @@
                         <a class="nav-link" href="/display"><i class="bi bi-tv me-1"></i>Display</a>
                     </li>
                     {% if session.admin_id %}
+                    <li class="nav-item">
+                        <a class="nav-link" href="{{ url_for('admin.event_health') }}"><i class="bi bi-heart-pulse me-1"></i>Health</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" href="{{ url_for('admin.audit_log') }}"><i class="bi bi-clock-history me-1"></i>Audit log</a>
+                    </li>
                     <li class="nav-item dropdown">
                         <a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown">
                             <i class="bi bi-person-circle me-1"></i>{{ session.admin_username }}

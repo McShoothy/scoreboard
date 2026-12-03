@@ -10,6 +10,7 @@ from app.models import APIToken, Match, Tournament, Team, DisplayState
 from app.utils import sanitize_message, sanitize_text, parse_score, MAX_SCORE, json_body, parse_id
 from app.brackets import complete_match_with_winner, MatchAlreadyCompleted
 from app.realtime import emit_score_update, emit_match_complete, emit_display_update
+from app import audit
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +174,7 @@ def update_match_score(match_id):
         return jsonify({'error': 'Match is already completed'}), 400
     
     data = json_body()
+    before = (match.team1_score, match.team2_score)
     
     try:
         for key in ('team1_score', 'team2_score'):
@@ -181,6 +183,7 @@ def update_match_score(match_id):
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
     
+    audit.record_score(match, before)
     db.session.commit()
     
     # Emit real-time update
@@ -218,11 +221,13 @@ def add_point(match_id):
     if not (match.team1_id and match.team2_id):
         return jsonify({'error': 'Match does not have two teams yet'}), 400
     
+    before = (match.team1_score, match.team2_score)
     if team == 1:
         match.team1_score = min((match.team1_score or 0) + 1, MAX_SCORE)
     else:
         match.team2_score = min((match.team2_score or 0) + 1, MAX_SCORE)
     
+    audit.record_score(match, before)
     db.session.commit()
     
     # Emit real-time update
@@ -278,6 +283,7 @@ def set_winner_auto(match_id):
         next_current = complete_match_with_winner(match, winner_id)
     except MatchAlreadyCompleted:
         return jsonify({'error': 'Match is already completed'}), 409
+    audit.record_match_completed(match)
     db.session.commit()
     
     # Emit real-time update
@@ -327,6 +333,7 @@ def complete_match(match_id):
         next_current = complete_match_with_winner(match, winner_id)
     except MatchAlreadyCompleted:
         return jsonify({'error': 'Match is already completed'}), 409
+    audit.record_match_completed(match)
     db.session.commit()
     
     # Emit real-time update
@@ -366,6 +373,7 @@ def set_display_mode():
     if not db.session.get(Tournament, tournament_id):
         return jsonify({'error': 'Tournament not found'}), 404
     state = DisplayState.for_tournament(tournament_id)
+    before = audit.display_snapshot(state)
     
     if 'mode' in data:
         state.mode = sanitize_text(data['mode'], max_length=50)
@@ -374,6 +382,7 @@ def set_display_mode():
     if 'winner_team_id' in data:
         state.winner_team_id = data['winner_team_id']
     
+    audit.record_display_change(state, before)
     db.session.commit()
     
     # Emit to all displays
@@ -425,11 +434,23 @@ def start_countdown():
 
 @external_api.route('/health', methods=['GET'])
 def health_check():
-    """Health check endpoint (no auth required)."""
+    """Health check endpoint (no auth required). Also checks the database:
+    503 with status "error" when it does not answer."""
+    from app.health import db_check
+    db_ok, _ = db_check()
+    if not db_ok:
+        return jsonify({
+            'status': 'error',
+            'version': '1.0',
+            'api': 'RobotUprising Scoreboard External API',
+            'db': 'error',
+            'error': 'Database check failed',
+        }), 503
     return jsonify({
         'status': 'ok',
         'version': '1.0',
-        'api': 'RobotUprising Scoreboard External API'
+        'api': 'RobotUprising Scoreboard External API',
+        'db': 'ok',
     })
 
 

@@ -6,7 +6,7 @@ import qrcode
 import io
 import base64
 
-from app import db
+from app import db, audit
 from app.models import Tournament, Match, Team, TVSession
 
 display = Blueprint('display', __name__)
@@ -29,6 +29,14 @@ def display_index():
         # Create new TV session
         tv_session = TVSession(code=TVSession.generate_code())
         db.session.add(tv_session)
+        # Anyone can open this page: rate-limited per address so the log
+        # can't be flooded
+        skipped = audit.allow(('tv.create', request.remote_addr))
+        if skipped is not None:
+            audit.record('tv.create', f'New screen {tv_session.code} opened the display page',
+                         details={'code': tv_session.code, 'ip': request.remote_addr,
+                                  'skipped_before': skipped},
+                         source='display', actor=f'tv:{tv_session.code}')
         db.session.commit()
         session['tv_session_id'] = tv_session.id
     
@@ -94,11 +102,24 @@ def display_live(tournament_id):
             tournament_id=tournament_id
         )
         db.session.add(tv_session)
+        skipped = audit.allow(('tv.assign', request.remote_addr))  # public page: rate-limited
+        if skipped is not None:
+            audit.record('tv.assign', f'New screen {tv_session.code} opened {tournament.name}',
+                         tournament_id=tournament_id,
+                         details={'code': tv_session.code, 'before_tournament_id': None,
+                                  'after_tournament_id': tournament_id,
+                                  'ip': request.remote_addr, 'skipped_before': skipped},
+                         source='display', actor=f'tv:{tv_session.code}')
         db.session.commit()
         session['tv_session_id'] = tv_session.id
     else:
         if tv_session.tournament_id != tournament_id:
+            before = tv_session.tournament_id
             tv_session.tournament_id = tournament_id
+            audit.record('tv.assign', f'Screen {tv_session.code} switched to {tournament.name}',
+                         tournament_id=tournament_id,
+                         details={'code': tv_session.code, 'before_tournament_id': before,
+                                  'after_tournament_id': tournament_id}, source='display')
             db.session.commit()
     
     # Generate QR code

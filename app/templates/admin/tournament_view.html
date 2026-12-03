@@ -150,6 +150,12 @@
                                                         title="Edit Match">
                                                         <i class="bi bi-pencil-square" style="font-size: 0.8rem;"></i>
                                                     </button>
+                                                    <a href="{{ url_for('admin.audit_log', match_id=match.id) }}"
+                                                        class="btn btn-sm btn-outline-secondary py-0 px-1"
+                                                        title="History" aria-label="History">
+                                                        <i class="bi bi-clock-history" style="font-size: 0.8rem;"></i><span
+                                                            class="visually-hidden">History</span>
+                                                    </a>
                                                 </div>
                                             </div>
 

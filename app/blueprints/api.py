@@ -10,9 +10,11 @@ from app.models import Match, Tournament, Team, DisplayState, TVSession, as_utc,
 from app.utils import sanitize_text, sanitize_message, generate_theme_css, THEMES, json_body, parse_id
 from app.registration import register_team
 from app.utils import parse_score
-from app.brackets import complete_match_with_winner, MatchAlreadyCompleted
+from app.brackets import (complete_match_with_winner, MatchAlreadyCompleted, find_last_result,
+                          undo_blocker, undo_match_result, ResultAlreadyUndone, BracketChanged)
 from app.realtime import (emit_score_update, emit_match_complete, emit_current_match_changed,
-                          emit_display_update, display_payload)
+                          emit_display_update, emit_bracket_update, display_payload, match_summary)
+from app import audit, presence
 from app.blueprints.auth import login_required, api_login_required, admin_or_tv_required
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,7 @@ def update_score(match_id):
     """Update match score."""
     match = db.get_or_404(Match, match_id)
     data = json_body()
+    before = (match.team1_score, match.team2_score)
     
     try:
         for key in ('team1_score', 'team2_score'):
@@ -44,6 +47,7 @@ def update_score(match_id):
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
     
+    audit.record_score(match, before)
     db.session.commit()
     emit_score_update(match)
     
@@ -68,6 +72,10 @@ def swap_teams(match_id):
     match.team1_score = match.team2_score
     match.team2_score = temp_score
     
+    audit.record('match.swap', f'Swapped sides: now {audit.match_teams(match)}',
+                 tournament_id=match.tournament_id, match_id=match.id,
+                 details={'team1_id': match.team1_id, 'team2_id': match.team2_id,
+                          'team1_score': match.team1_score, 'team2_score': match.team2_score})
     db.session.commit()
     
     # Team names moved too, so displays must reload the match, not just scores
@@ -94,14 +102,18 @@ def complete_match(match_id):
     if winner_id not in (match.team1_id, match.team2_id):
         return jsonify({'error': 'winner_id must be one of the teams in this match'}), 400
     
+    # Fetch (or create) the display first: for_tournament() commits a new
+    # row, which must not split the result from its audit entries
+    state = DisplayState.for_tournament(match.tournament_id)
+    display_before = audit.display_snapshot(state)
     try:
         next_current = complete_match_with_winner(match, winner_id)
     except MatchAlreadyCompleted:
         return jsonify({'error': 'Match is already completed'}), 409
-    db.session.commit()
-    
-    # Monitors go back to the "next match" screen
-    DisplayState.for_tournament(match.tournament_id).mode = 'waiting'
+    audit.record_match_completed(match)
+    # Monitors go back to the "next match" screen (same commit as the result)
+    state.mode = 'waiting'
+    audit.record_display_change(state, display_before)
     db.session.commit()
     
     emit_match_complete(match, next_current)
@@ -119,13 +131,138 @@ def set_current_match(match_id):
     if not (match.team1_id and match.team2_id):
         return jsonify({'error': 'Match does not have two teams yet'}), 400
     
+    previous = Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).first()
     Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).update({'is_current': False})
     match.is_current = True
+    audit.record('match.set_current', f'Current match: {audit.match_teams(match)}',
+                 tournament_id=match.tournament_id, match_id=match.id,
+                 details={'previous_match_id': previous.id if previous else None})
     db.session.commit()
     
     emit_current_match_changed(match)
     
     return jsonify(match.to_dict())
+
+
+# ==================== Undo last result (iPad) ====================
+
+def _last_result_summary(match):
+    winner_is_team1 = match.winner_id == match.team1_id
+    winner, loser = (match.team1, match.team2) if winner_is_team1 else (match.team2, match.team1)
+    winner_score, loser_score = ((match.team1_score, match.team2_score) if winner_is_team1
+                                 else (match.team2_score, match.team1_score))
+    summary = match_summary(match)
+    return {
+        'id': match.id,
+        'round': match.round_number,
+        'match_number': match.match_number,
+        'round_label': summary['round_label'],
+        'group_name': match.group_name,
+        'team1': match.team1.to_dict() if match.team1 else None,
+        'team2': match.team2.to_dict() if match.team2 else None,
+        'team1_score': match.team1_score or 0,
+        'team2_score': match.team2_score or 0,
+        'winner': winner.to_dict() if winner else None,
+        'loser': loser.to_dict() if loser else None,
+        'winner_score': winner_score or 0,
+        'loser_score': loser_score or 0,
+        'winner_id': match.winner_id,
+        'completed_at': _completed_at(match),
+    }
+
+
+def _completed_at(match):
+    return as_utc(match.completed_at).isoformat() if match.completed_at else None
+
+
+@api.route('/tournament/<int:tournament_id>/last-result', methods=['GET'])
+@api_login_required
+def get_last_result(tournament_id):
+    """The tournament's most recent real result and whether it can be undone."""
+    db.get_or_404(Tournament, tournament_id)
+    match = find_last_result(tournament_id)
+    if not match:
+        return jsonify({'match': None, 'can_undo': False, 'reason': 'Nothing to undo'})
+    reason = undo_blocker(match)
+    return jsonify({'match': _last_result_summary(match), 'can_undo': reason is None,
+                    'reason': reason})
+
+
+@api.route('/tournament/<int:tournament_id>/undo-last', methods=['POST'])
+@api_login_required
+def undo_last_result(tournament_id):
+    """Undo the last result the operator confirmed ({"match_id": N}).
+
+    N must still be the tournament's last result, so the operator never undoes
+    something they didn't see. The match reopens with its scores as the only
+    current match, its clock cleared, and the tournament's screens show it."""
+    tournament = db.get_or_404(Tournament, tournament_id)
+    data = json_body()
+    match_id = parse_id(data.get('match_id'))
+    if match_id is None:
+        return jsonify({'error': 'match_id is required'}), 400
+    changed = (jsonify({'error': 'The last result changed; check it again before undoing',
+                        'code': 'last_result_changed'}), 409)
+    # Created (and committed) before anything changes, so the undo and its
+    # audit entry are saved in one commit below
+    state = DisplayState.for_tournament(tournament_id)
+    last = find_last_result(tournament_id)
+    if last is None or last.id != match_id:
+        return changed
+    # The iPad also sends back the winner and time it showed: the same match
+    # may have been undone and re-decided since (by another iPad)
+    if 'winner_id' in data and parse_id(data.get('winner_id')) != last.winner_id:
+        return changed
+    if 'completed_at' in data and (data.get('completed_at') or None) != _completed_at(last):
+        return changed
+    match = last
+    before = audit.match_state(match)
+    winner_id = match.winner_id
+    winner_name = audit.team_name(match.winner, None)
+    loser_name = audit.team_name(match.team2 if winner_id == match.team1_id else match.team1, None)
+    try:
+        ok, reason = undo_match_result(match, keep_scores=True, claim=True)
+    except BracketChanged:
+        return jsonify({'error': 'The bracket changed while undoing (the next match was just '
+                                 'scored or completed); check it again',
+                        'code': 'bracket_changed'}), 409
+    except ResultAlreadyUndone:
+        return changed
+    if not ok:
+        db.session.rollback()
+        return jsonify({'error': reason, 'reason': reason}), 400
+
+    # The reopened match is the tournament's only current match
+    Match.query.filter(Match.tournament_id == tournament_id, Match.id != match.id,
+                       Match.is_current == True).update(  # noqa: E712
+        {'is_current': False}, synchronize_session='fetch')
+    match.is_current = True
+
+    display_before = audit.display_snapshot(state)
+    state.mode = 'scoreboard'
+    state.match_id = match.id
+    state.clear_timer()
+    if state.winner_team_id and state.winner_team_id == winner_id:
+        state.winner_team_id = None
+    audit.record_display_change(state, display_before, source='ipad')
+
+    round_label = match_summary(match)['round_label']
+    scores = (match.team1_score, match.team2_score)
+    if winner_id != match.team1_id:
+        scores = scores[::-1]
+    audit.record('match.undo',
+                 f'Undid result: {winner_name or "?"} beat {loser_name or "?"} '
+                 f'{audit.score_text(*scores)} ({round_label}); match reopened',
+                 tournament_id=tournament_id, match_id=match.id, source='ipad',
+                 details={'before': before, 'after': audit.match_state(match)})
+    db.session.commit()
+
+    emit_current_match_changed(match)
+    emit_bracket_update(tournament_id)
+    emit_score_update(match, undo=True)
+    emit_display_update(state)
+    logger.info('Undo last result: tournament=%s match=%s', tournament.id, match.id)
+    return jsonify({'success': True, 'match': match.to_dict()})
 
 
 @api.route('/tournament/<int:tournament_id>/bracket')
@@ -224,7 +361,11 @@ def update_tournament_timer(tournament_id):
             return jsonify({'error': 'timer_duration must be an integer (seconds)'}), 400
         if not 1 <= duration <= 24 * 3600:
             return jsonify({'error': 'timer_duration out of range'}), 400
+        before = tournament.timer_duration
         tournament.timer_duration = duration
+        if before != duration:
+            audit.record('tournament.timer', f'Match timer set to {duration // 60}:{duration % 60:02d}',
+                         tournament_id=tournament.id, details={'before': before, 'after': duration})
         db.session.commit()
     
     return jsonify({'success': True, 'timer_duration': tournament.timer_duration})
@@ -295,11 +436,14 @@ def set_display_mode():
         if state.mode != 'countdown':
             return jsonify(state.to_dict())  # already moved on; nothing to do
         state.mode = 'scoreboard'
+        audit.record('display.mode', 'Display: countdown finished, showing scoreboard',
+                     tournament_id=tournament_id, details={'before': 'countdown', 'after': 'scoreboard'})
         db.session.commit()
         emit_display_update(state)
         return jsonify(state.to_dict())
     
     state = DisplayState.for_tournament(tournament_id)
+    before = audit.display_snapshot(state)
     
     if 'mode' in data:
         state.mode = sanitize_text(data['mode'], max_length=50)
@@ -312,6 +456,7 @@ def set_display_mode():
     if 'theme' in data and data['theme'] in THEMES:
         state.theme = data['theme']
     
+    audit.record_display_change(state, before)
     db.session.commit()
     emit_display_update(state)
     
@@ -337,9 +482,13 @@ def set_display_theme():
     tournament_id, error = _required_tournament(data.get('tournament_id'))
     if error:
         return error
-    DisplayState.for_tournament(tournament_id).theme = theme_id
+    state = DisplayState.for_tournament(tournament_id)
+    before = audit.display_snapshot(state)
+    state.theme = theme_id
+    audit.record_display_change(state, before)
     db.session.commit()
     
+    presence.note_activity(tournament_id)
     socketio.emit('theme_change', {
         'theme': theme_id,
         'tournament_id': tournament_id,
@@ -498,6 +647,7 @@ def tv_heartbeat(code):
     if tv_session:
         tv_session.last_seen = utc_now()
         db.session.commit()
+        presence.touch_tv(tv_session.code)
         return jsonify({'success': True, 'last_seen': tv_session.last_seen.isoformat()})
     return jsonify({'error': 'TV not found'}), 404
 
@@ -522,7 +672,14 @@ def control_tv(code):
         tournament_id, error = _required_tournament(data['tournament_id'])
         if error:
             return error
+        before = tv_session.tournament_id
         tv_session.tournament_id = tournament_id
+        if before != tournament_id:
+            tournament = db.session.get(Tournament, tournament_id)
+            audit.record('tv.assign', f'TV {tv_session.code} assigned to {tournament.name}',
+                         tournament_id=tournament_id,
+                         details={'code': tv_session.code, 'before_tournament_id': before,
+                                  'after_tournament_id': tournament_id})
         db.session.commit()
     
     if data.get('redirect_to_live') and tv_session.tournament_id:
@@ -540,6 +697,21 @@ def control_tv(code):
     }, room=f'tv_{tv_session.code}')
     
     return jsonify({'success': True, 'tv_session': tv_session.to_dict()})
+
+
+# ==================== Event health ====================
+
+@api.route('/health', methods=['GET'])
+@api_login_required
+def event_health():
+    """Live event health for /admin/health (polled every few seconds): server,
+    database, running tournaments with their screens and controllers, recent
+    audit entries and warnings. Admins only; a JSON 401 otherwise so the
+    polling page can say it was logged out."""
+    from app.health import build_health
+    response = jsonify(build_health())
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 # ==================== Registration API ====================
@@ -574,9 +746,11 @@ def api_register_team():
     if not tournament:
         return jsonify({'success': False, 'error': 'Invalid tournament code'}), 400
     
-    team, error = register_team(tournament, data, ip=request.remote_addr)
+    team, error = register_team(tournament, data, ip=request.remote_addr, commit=False)
     if error:
         return jsonify({'success': False, 'error': error}), 400
+    audit.record_team_registered(team, tournament)
+    db.session.commit()  # the team and its audit entry together
     
     socketio.emit('team_registered', {
         'tournament_id': tournament.id,

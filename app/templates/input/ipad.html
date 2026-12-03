@@ -89,6 +89,10 @@
             <i class="bi bi-arrow-left-right"></i>
             <span>Switch Sides</span>
         </button>
+        <button class="btn btn-outline-warning control-btn" id="undo-last-btn" onclick="openUndoLast()">
+            <i class="bi bi-arrow-counterclockwise"></i>
+            <span>Undo Last Result</span>
+        </button>
     </div>
 </div>
 
@@ -335,6 +339,25 @@
             <button class="btn btn-outline-secondary btn-sm" onclick="cancelConfirmation()">
                 Cancel (Continue Match)
             </button>
+        </div>
+    </div>
+</div>
+
+<!-- Undo Last Result Overlay -->
+<div class="confirm-overlay" id="undo-overlay">
+    <div class="confirm-panel">
+        <div class="confirm-title">
+            <i class="bi bi-arrow-counterclockwise me-2"></i><span id="undo-title">Undo the last result?</span>
+        </div>
+        <div class="undo-result" id="undo-result"></div>
+        <div class="undo-round" id="undo-round"></div>
+        <div class="undo-message" id="undo-message"></div>
+
+        <div class="d-grid gap-2">
+            <button class="btn btn-warning btn-lg" id="undo-confirm-btn" onclick="confirmUndoLast()">
+                <i class="bi bi-arrow-counterclockwise me-2"></i>Undo
+            </button>
+            <button class="btn btn-outline-secondary" id="undo-cancel-btn" onclick="closeUndoLast()">Cancel</button>
         </div>
     </div>
 </div>

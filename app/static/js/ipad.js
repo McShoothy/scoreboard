@@ -393,7 +393,8 @@
 
     // Socket connection
     socket.on('connect', function () {
-        socket.emit('join_tournament', { tournament_id: tournamentId });
+        // page: the audit log labels this page's socket actions as 'ipad'
+        socket.emit('join_tournament', { tournament_id: tournamentId, page: 'ipad' });
     });
 
     // Listen for winner pending event
@@ -856,3 +857,113 @@
             });
     }
     initTheme();
+
+    // ==================== Undo last result ====================
+    // Tap -> ask the server what the last result is -> the operator confirms
+    // exactly that result (its match id goes with the request, so a result
+    // recorded meanwhile is never undone by mistake).
+    let undoMatchId = null;
+    let undoConfirmed = null;
+    let undoBusy = false;
+
+    function setUndoDialog(opts) {
+        document.getElementById('undo-title').textContent = opts.title;
+        document.getElementById('undo-result').textContent = opts.result || '';
+        document.getElementById('undo-round').textContent = opts.round || '';
+        const message = document.getElementById('undo-message');
+        message.textContent = opts.message || '';
+        if (opts.refused) {
+            message.classList.add('undo-refused');
+        } else {
+            message.classList.remove('undo-refused');
+        }
+        const undoBtn = document.getElementById('undo-confirm-btn');
+        if (opts.canUndo) {
+            undoBtn.classList.remove('d-none');
+        } else {
+            undoBtn.classList.add('d-none');
+        }
+        undoBtn.disabled = false;
+        document.getElementById('undo-cancel-btn').textContent = opts.canUndo ? 'Cancel' : 'Close';
+        document.getElementById('undo-overlay').classList.add('active');
+    }
+
+    function describeResult(match) {
+        const winner = match.winner ? match.winner.name : '?';
+        const loser = match.loser ? match.loser.name : '?';
+        return winner + ' beat ' + loser + ' ' + match.winner_score + '–' + match.loser_score;
+    }
+
+    function openUndoLast() {
+        undoMatchId = null;
+        undoConfirmed = null;
+        fetch('/api/tournament/' + tournamentId + '/last-result')
+            .then(r => r.json().then(data => ({ ok: r.ok, data: data })))
+            .then(({ ok, data }) => {
+                if (!ok) {
+                    setUndoDialog({ title: 'Undo not available', message: data.error || 'Could not load the last result',
+                                    refused: true, canUndo: false });
+                    return;
+                }
+                if (!data.match) {
+                    setUndoDialog({ title: 'Nothing to undo',
+                                    message: 'No match result has been recorded in this tournament yet.',
+                                    canUndo: false });
+                    return;
+                }
+                const round = data.match.round_label ? '(' + data.match.round_label + ')' : '';
+                if (!data.can_undo) {
+                    setUndoDialog({ title: "The last result can't be undone", result: describeResult(data.match),
+                                    round: round, message: data.reason || 'The bracket has already moved on.',
+                                    refused: true, canUndo: false });
+                    return;
+                }
+                undoMatchId = data.match.id;
+                // Sent back with the undo: the server refuses if this match was
+                // undone and re-decided (by another iPad) since we showed it
+                undoConfirmed = { winner_id: data.match.winner_id,
+                                  completed_at: data.match.completed_at || null };
+                setUndoDialog({ title: 'Undo the last result?', result: describeResult(data.match), round: round,
+                                message: 'The match reopens with its scores so you can correct it.',
+                                canUndo: true });
+            })
+            .catch(() => {
+                setUndoDialog({ title: 'Undo not available', message: 'Could not reach the server. Try again.',
+                                refused: true, canUndo: false });
+            });
+    }
+
+    function confirmUndoLast() {
+        if (!undoMatchId || undoBusy) return;
+        undoBusy = true;
+        document.getElementById('undo-confirm-btn').disabled = true;
+        fetch('/api/tournament/' + tournamentId + '/undo-last', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(Object.assign({ match_id: undoMatchId }, undoConfirmed || {}))
+        })
+            .then(r => r.json().then(data => ({ ok: r.ok, data: data })))
+            .then(({ ok, data }) => {
+                undoBusy = false;
+                if (ok && data.success) {
+                    closeUndoLast();
+                    location.reload();
+                    return;
+                }
+                undoMatchId = null;
+                setUndoDialog({ title: 'Not undone', result: document.getElementById('undo-result').textContent,
+                                round: document.getElementById('undo-round').textContent,
+                                message: data.error || 'The result could not be undone.',
+                                refused: true, canUndo: false });
+            })
+            .catch(() => {
+                undoBusy = false;
+                undoMatchId = null;
+                setUndoDialog({ title: 'Undo not confirmed', message: 'Could not reach the server. Reload the page to see the current match.',
+                                refused: true, canUndo: false });
+            });
+    }
+
+    function closeUndoLast() {
+        document.getElementById('undo-overlay').classList.remove('active');
+    }

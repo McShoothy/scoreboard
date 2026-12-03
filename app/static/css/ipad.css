@@ -330,6 +330,27 @@
         margin-bottom: 0.5rem;
     }
 
+    .undo-result {
+        font-size: 1.6rem;
+        font-weight: bold;
+        color: #e8e8e8;
+        margin-bottom: 0.25rem;
+    }
+
+    .undo-round {
+        color: var(--ru-muted, #9a9ab0);
+        margin-bottom: 1rem;
+    }
+
+    .undo-message {
+        color: #e8e8e8;
+        margin-bottom: 1.5rem;
+    }
+
+    .undo-message.undo-refused {
+        color: #ffc107;
+    }
+
     .confirm-score {
         font-size: 2rem;
         color: #e8e8e8;

@@ -252,6 +252,9 @@ class Match(db.Model):
     winner_id = db.Column(db.Integer, db.ForeignKey('team.id'), nullable=True)
     is_current = db.Column(db.Boolean, default=False)
     is_completed = db.Column(db.Boolean, default=False)
+    # When the result was recorded (NULL for byes and results from before
+    # this column existed); "undo last result" uses it to find the latest one.
+    completed_at = db.Column(db.DateTime, nullable=True)
     next_match_id = db.Column(db.Integer, db.ForeignKey('match.id'), nullable=True)
     # Which slot (1/2) the winner takes in next_match. NULL = legacy parity rule
     # (odd match_number -> team1, even -> team2).
@@ -355,6 +358,43 @@ class DisplayState(db.Model):
     def clear_timer(self):
         self.timer_started_at = None
         self.timer_duration = None
+
+
+class AuditLog(db.Model):
+    """Who changed what, and when (see app/audit.py).
+
+    tournament_id and match_id deliberately have no foreign key: the history
+    must survive deleting the tournament."""
+    id = db.Column(db.Integer, primary_key=True)
+    created_at = db.Column(db.DateTime, default=utc_now, index=True)
+    actor = db.Column(db.String(100), nullable=True)    # admin username, api:<name>, tv:<code>, public, system
+    source = db.Column(db.String(20), nullable=True)    # ipad, admin, api, external_api, socket, registration, system
+    action = db.Column(db.String(50), nullable=True, index=True)
+    tournament_id = db.Column(db.Integer, nullable=True, index=True)
+    match_id = db.Column(db.Integer, nullable=True, index=True)
+    summary = db.Column(db.String(300), nullable=True)
+    details = db.Column(db.Text, nullable=True)         # JSON
+
+    def details_dict(self):
+        if not self.details:
+            return None
+        try:
+            return json.loads(self.details)
+        except (TypeError, ValueError):
+            return self.details
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'created_at': as_utc(self.created_at).isoformat() if self.created_at else None,
+            'actor': self.actor,
+            'source': self.source,
+            'action': self.action,
+            'tournament_id': self.tournament_id,
+            'match_id': self.match_id,
+            'summary': self.summary,
+            'details': self.details_dict(),
+        }
 
 
 class AppMeta(db.Model):

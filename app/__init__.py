@@ -70,6 +70,10 @@ def create_app(config_class=Config):
     # second app instance (tests, CLI, worker reload) silently had none.
     from app.blueprints import socket_events  # noqa: F401
     socketio.init_app(app, cors_allowed_origins="*", async_mode=_detect_async_mode())
+    # A new Socket.IO server starts with no connections (see app/presence.py)
+    from app import presence, audit
+    presence.reset()
+    audit.reset_throttle()
     csrf.init_app(app)
 
     # Register blueprints from the new modular structure
@@ -126,6 +130,9 @@ def create_app(config_class=Config):
                     "Created default admin 'admin' with the built-in default password. "
                     "Change it immediately, or set ADMIN_PASSWORD before first start.")
             db.session.add(default_admin)
+            from app import audit
+            audit.record('user.create', 'Default admin "admin" created at startup',
+                         details={'username': 'admin', 'from_env': bool(initial_password)})
             db.session.commit()
 
     return app

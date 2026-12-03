@@ -12,6 +12,10 @@ A real-time tournament management system for competitive events. Supports multip
 | ![Bracket on TV](docs/images/tv-bracket.png) **Bracket display**, updates live | ![Admin tournament view](docs/images/admin-tournament.png) **Admin**: bracket with per-match editing |
 | ![Registration management](docs/images/admin-registrations.png) **Registration management** | ![Public registration](docs/images/registration.png) **Public team registration** by code / QR |
 
+| ![Event health](docs/images/admin-health.png) **Event health**: TVs, controllers, clock and warnings per tournament, live | ![Audit log](docs/images/admin-audit.png) **Audit log**: who changed what, from where |
+
+![Undo last result on the iPad](docs/images/ipad-undo.png)
+
 ![Landing page](docs/images/landing.png)
 
 ## Features
@@ -207,8 +211,13 @@ display change needs an admin login or an API token.
 5. When the clock runs out the iPad asks you to confirm the winner (tied: overtime).
    **Team X Wins** ends the match at any time. The bracket advances and the TVs show
    the winner, then the next match.
-6. A wrong result can be undone in the admin view (edit match → Reset) as long as the
-   next match hasn't been played yet.
+6. A wrong result: press **Undo last result** on the iPad. The match reopens with its
+   scores so you can pick the right winner. It's refused, with the reason, once the
+   bracket has moved on (the next match started, the next Swiss round or the playoffs
+   were already built). Admins can also reset any match from the admin view.
+7. Keep **Admin → Health** open on a laptop: it shows per tournament which TVs and
+   iPads are connected, the current match, the clock and warnings (e.g. a running
+   tournament with no TV). **Admin → Audit log** shows every change and who made it.
 
 ---
 

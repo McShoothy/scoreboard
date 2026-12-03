@@ -27,7 +27,7 @@ JSON_BLOCK_RE = re.compile(r'<script[^>]*\btype="application/json"[^>]*>(.*?)</s
 def pages(app, authenticated_client):
     with app.app_context():
         urls = ['/', '/login', '/register/', '/display/', '/input/', '/admin/', '/admin/teams',
-                '/admin/tournaments', '/admin/users', '/admin/api-tokens']
+                '/admin/tournaments', '/admin/users', '/admin/api-tokens', '/admin/health']
         for fmt in ('single_elimination', 'double_elimination', 'round_robin_playoffs', 'swiss'):
             t = Tournament(name=fmt, format=fmt, registration_code=fmt[:6].upper())
             db.session.add(t)
