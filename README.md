@@ -99,16 +99,17 @@ scoreboard/
 │   ├── brackets.py       # Bracket generation and progression (all formats)
 │   ├── realtime.py       # Socket.IO broadcasts to displays and controllers
 │   ├── registration.py   # Team validation and registration rules
-│   ├── schema.py         # Adds new columns to existing databases on startup
+│   ├── db_upgrade.py     # Runs the database migrations at startup
 │   ├── models.py         # Database models
 │   └── utils.py          # Helper functions
 ├── docs/
 │   ├── API.md            # External API documentation
 │   └── images/           # README screenshots
+├── migrations/           # Alembic database migrations (Flask-Migrate)
 ├── tests/                # pytest test suite
 ├── config.py             # Configuration
 ├── requirements.txt      # Python dependencies
-├── Procfile              # Heroku deployment
+├── Procfile              # Heroku deployment (release phase upgrades the database)
 └── run.py                # Application entry point
 ```
 
@@ -272,9 +273,38 @@ heroku create your-app-name
 # Set environment variables
 heroku config:set SECRET_KEY=$(python -c "import secrets; print(secrets.token_hex(32))")
 
+# Back up the database before every deploy that changes the schema
+heroku pg:backups:capture
+
 # Deploy
 git push heroku main
 ```
+
+The `release:` line in the `Procfile` runs `flask --app run db upgrade` before the new
+version starts; if it fails, Heroku keeps the old version running and the database is
+unchanged (the whole upgrade is one transaction), so a failed release can simply be
+retried (`heroku releases:retry`). The app also upgrades the database at startup (a no-op
+once the release phase has run), and refuses to start if the upgrade fails. **The first
+deploy with migrations upgrades the existing production database automatically** - no
+manual step: older databases have no migration history, so they all go through
+`0001_baseline`, which checks the live schema and only adds what is missing (it never drops
+data; it also turns text that old versions stored HTML-escaped, like `R&amp;D`, back into
+`R&D`).
+
+Before that first deploy:
+
+- Check where the real data is: `heroku config:get DATABASE_URL` and `heroku pg:info`. The
+  old version had no PostgreSQL driver, so if it was really running on a SQLite file on the
+  dyno (wiped on every restart), export that data first: the new version won't see it.
+- Take the backup (`heroku pg:backups:capture`), and deploy outside live play. If an
+  upgrade step has to wait more than 15 seconds for a table lock (a long query, an open
+  `heroku pg:psql` transaction), it gives up and the release fails; retry when it's quiet.
+- Downgrades are not supported. The upgrade removes the old per-TV display columns, so the
+  previous version's TV pages no longer work against the upgraded database: rolling the
+  code back (`heroku releases:rollback`) also needs the database restored first
+  (`heroku pg:backups:restore`), which loses everything entered since the backup.
+- Very old databases (from before admin passwords were hashed) have an admin row without a
+  password: set `ADMIN_PASSWORD`, and that admin gets it at startup.
 
 ### Environment Variables
 
@@ -287,7 +317,31 @@ git push heroku main
 | `FLASK_DEBUG` | Enable debug mode | No |
 
 Run with one gunicorn worker (as in the `Procfile`): live updates are broadcast from memory.
-New database columns are added automatically on startup, so an existing database keeps working after an update.
+
+### Database Schema Changes (migrations)
+
+The schema is managed by Alembic through Flask-Migrate (`migrations/`). To change it:
+
+```bash
+# 1. bring your database up to date, edit app/models.py, generate a migration
+flask --app run db upgrade
+flask --app run db migrate -m "add team.country"
+# 2. review migrations/versions/<new file>: autogenerate misses renames and
+#    data changes, and on SQLite it uses batch mode (copy table, swap)
+# 3. try it on a copy of a real database
+DATABASE_URL=sqlite:////tmp/copy.db flask --app run db upgrade
+# 4. commit the migration with the model change
+```
+
+`flask db ...` commands skip the app's own startup work (upgrade, default admin), so they
+work even while the models are ahead of the database. Constraint names differ between
+databases (PostgreSQL generates names like `team_name_key`; SQLite's are unnamed or set by
+batch mode), so write any step that drops or changes a constraint by hand, looking the
+name up with the inspector, like `0002_tv_session_device.py` does.
+
+Deploying runs the upgrade (release phase, and again at startup) in one transaction, under a
+PostgreSQL advisory lock so concurrent starts can't run it twice. `flask --app run db current`
+shows the database's revision. Downgrades are not supported: restore a backup instead.
 
 ---
 
@@ -309,6 +363,17 @@ pytest --cov=app
 The suite plays every format to completion for 2–33 teams, checks the real-time events,
 permissions, input limits and concurrent completion, and syntax-checks the JavaScript on
 every page (that one needs Node.js and is skipped without it).
+
+Tests build their databases with `create_all()` for speed (`AUTO_MIGRATE = False`);
+`tests/test_migrations.py` runs the real migrations on a fresh database and on legacy
+databases from every older schema (`tests/fixtures/legacy_*.sql`), on SQLite and, with a
+PostgreSQL server, on PostgreSQL too:
+
+```bash
+docker run -d --rm --name sb-pg -e POSTGRES_PASSWORD=pw -p 55432:5432 postgres:16
+TEST_POSTGRES_URL=postgresql://postgres:pw@localhost:55432/postgres pytest tests/test_migrations.py
+docker stop sb-pg
+```
 
 ### Code Structure
 

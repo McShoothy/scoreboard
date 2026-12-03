@@ -34,9 +34,12 @@ def get_database_url():
     url = os.environ.get('DATABASE_URL')
     if not url:
         return 'sqlite:///' + os.path.join(basedir, 'tournament.db')
-    # Heroku still hands out "postgres://", which SQLAlchemy 1.4+ rejects
-    if url.startswith('postgres://'):
-        url = 'postgresql://' + url[len('postgres://'):]
+    # Heroku still hands out "postgres://", which SQLAlchemy 1.4+ rejects.
+    # Name the driver too: psycopg2 is the one in requirements.txt, while
+    # SQLAlchemy 2.1 would pick psycopg (v3) for a bare "postgresql://".
+    for prefix in ('postgres://', 'postgresql://'):
+        if url.startswith(prefix):
+            return 'postgresql+psycopg2://' + url[len(prefix):]
     return url
 
 
@@ -44,6 +47,10 @@ class Config:
     SECRET_KEY = get_secret_key()
     SQLALCHEMY_DATABASE_URI = get_database_url()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    # Run the Alembic migrations (migrations/) to the latest revision at
+    # startup. Only the test suite turns this off (it builds its throwaway
+    # databases with create_all() instead, see app._prepare_schema).
+    AUTO_MIGRATE = True
     # Blocks cross-site form posts riding on the admin's login cookie
     SESSION_COOKIE_SAMESITE = 'Lax'
     SESSION_COOKIE_HTTPONLY = True

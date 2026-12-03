@@ -1,0 +1,13 @@
+Alembic migrations for the scoreboard database (managed with Flask-Migrate).
+
+Changing the schema:
+    1. edit app/models.py
+    2. flask --app run db migrate -m "describe the change"
+    3. review the generated file in migrations/versions/ (autogenerate misses
+       renames and server defaults; on SQLite it uses batch mode)
+    4. commit it; the deploy runs "flask --app run db upgrade" (Heroku release
+       phase) and the app upgrades at startup too.
+
+0001_baseline is special: databases created before migrations existed have no
+alembic_version table and all enter there, so it inspects the live schema
+before every step. Downgrades are not supported.

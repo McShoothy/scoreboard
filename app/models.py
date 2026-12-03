@@ -397,12 +397,6 @@ class AuditLog(db.Model):
         }
 
 
-class AppMeta(db.Model):
-    """Small key/value store (e.g. which one-off data migrations have run)."""
-    key = db.Column(db.String(100), primary_key=True)
-    value = db.Column(db.String(500), nullable=True)
-
-
 class APIToken(db.Model):
     """API tokens for external system integration"""
     id = db.Column(db.Integer, primary_key=True)

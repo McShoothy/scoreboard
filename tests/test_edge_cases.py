@@ -608,7 +608,7 @@ class TestAdmin:
 # =============================================================== schema upgrade
 
 def test_schema_upgrade_adds_columns_and_unescapes(tmp_path):
-    """An old database (missing new columns, HTML-escaped names) upgrades on start."""
+    """An old database (missing tables and columns, HTML-escaped names) upgrades on start."""
     import sqlite3
     from tests.conftest import TestConfig
     from app import create_app
@@ -642,6 +642,7 @@ def test_schema_upgrade_adds_columns_and_unescapes(tmp_path):
 
     class OldDb(TestConfig):
         SQLALCHEMY_DATABASE_URI = f'sqlite:///{path}'
+        AUTO_MIGRATE = True  # the real startup path: Alembic upgrade to head
 
     app = create_app(OldDb)
     with app.app_context():
