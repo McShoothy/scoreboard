@@ -46,6 +46,10 @@ STARTED_AT = time.time()
 # browsers (Tizen, webOS, Fire TV, Chromecast) don't match.
 _PHONE_UA = re.compile(r'iPhone|iPod|Windows Phone|BlackBerry|Opera Mini|Android.*Mobile|Mobile.*Firefox',
                        re.I)
+# Android TV boxes and their browsers often say "Mobile Safari" too: anything
+# that names itself a TV is never a phone (a false 'no TV' alarm is worse)
+_TV_UA = re.compile(r'Android ?TV|Google ?TV|Smart-?TV|\bTV\b|BRAVIA|SHIELD|\bAFT[A-Z]|CrKey|Tizen|Web0S|webOS'
+                    r'|HbbTV|NetCast|Roku|Large Screen', re.I)
 
 
 def _now():
@@ -54,7 +58,9 @@ def _now():
 
 def device_of(user_agent):
     """'phone' for a phone's browser, else None (TV, laptop, tablet)."""
-    return 'phone' if user_agent and _PHONE_UA.search(user_agent) else None
+    if not user_agent or _TV_UA.search(user_agent):
+        return None
+    return 'phone' if _PHONE_UA.search(user_agent) else None
 
 
 def _browser():

@@ -165,10 +165,12 @@ function tournamentCard(t) {
         + ' · ' + (display.theme || '')));
     card.appendChild(row('Clock', clockText(t.clock)));
     const monitors = t.monitors || [];
+    // A finished / not started tournament needs no screens: no red there
+    const quiet = t.status === 'done' || t.status === 'idle';
     card.appendChild(row('TVs', monitors.length
         ? monitors.map(tvText).join(', ')
-        : 'none connected', monitors.length ? '' : 'text-bad'));
-    card.appendChild(row('Controllers', String(t.controllers || 0), t.controllers ? '' : 'text-warn'));
+        : 'none connected', monitors.length || quiet ? '' : 'text-bad'));
+    card.appendChild(row('Controllers', String(t.controllers || 0), t.controllers || quiet ? '' : 'text-warn'));
     card.appendChild(row('Last activity', fmtAgo(t.last_activity_age_s)));
 
     if ((t.warnings || []).length) {

@@ -273,6 +273,33 @@ class TestPhonesAndIframes:
         assert presence.device_of(IPAD) is None
         assert presence.device_of('') is None and presence.device_of(None) is None
 
+    @pytest.mark.parametrize('user_agent', [
+        # Android TV browsers / WebViews often claim "Mobile Safari"
+        'Mozilla/5.0 (Linux; Android 11; SHIELD Android TV Build/RQ1A.210105.003; wv) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Version/4.0 Chrome/120.0.6099.230 Mobile Safari/537.36',
+        'Mozilla/5.0 (Linux; Android 10; BRAVIA 4K VH2 Build/QTG3.200305.006.S292) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
+        'Mozilla/5.0 (Linux; Android 12; Chromecast) AppleWebKit/537.36 (KHTML, like Gecko) '
+        'Chrome/120.0 Mobile Safari/537.36 CrKey/1.56.500000 DeviceType/AndroidTV',
+        'Mozilla/5.0 (Linux; Android 9; AFTKA Build/PS7624) AppleWebKit/537.36 (KHTML, like Gecko) '
+        'Silk/120.0 like Chrome/120.0 Mobile Safari/537.36',
+        'Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) '
+        '76.0.3809.146/6.0 TV Safari/537.36',
+        'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0 Safari/537.36',
+    ])
+    def test_tv_browsers_are_never_phones(self, user_agent):
+        assert presence.device_of(user_agent) is None
+
+    def test_android_tv_on_the_tv_page_counts_as_a_tv(self, app, authenticated_client):
+        with app.app_context():
+            tid = _tournament('Box')
+        tv = Screen(app, tid, 'Mozilla/5.0 (Linux; Android 11; SHIELD Android TV Build/RQ1A; wv) '
+                              'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0 Mobile Safari/537.36')
+        _ipad(app, tid)
+        card = _card(_health(authenticated_client), tid)
+        assert [(m['tv_code'], m['device']) for m in card['monitors']] == [(tv.code, None)]
+        assert card['status'] == 'green' and card['warnings'] == []
+
     def test_phone_on_the_tv_page_does_not_silence_the_alarm(self, app, authenticated_client):
         with app.app_context():
             tid = _tournament('Spacey')
@@ -463,6 +490,25 @@ class TestHealthScript:
         out = _run_health_js(tmp_path, data)
         assert out['elements']['srv-db']['text'] == 'OK (postgresql, 2.5 ms)'
         assert 'status-green' in out['elements']['srv-db']['classes']
+
+    def test_finished_card_shows_no_missing_tv_in_red(self, tmp_path):
+        def card(status, phase):
+            return {'id': 1, 'name': 'Cup', 'status': status, 'phase': phase, 'current_match': None,
+                    'display': {'mode': 'waiting'}, 'clock': None, 'controllers': 0,
+                    'last_activity_age_s': None, 'monitors': [], 'warnings': [], 'notes': []}
+
+        def value_classes(status, phase):
+            data = {'status': 'green', 'warnings': [], 'server': {'db_ok': True},
+                    'tournaments': [card(status, phase)], 'unassigned_tvs': [], 'other_tvs': [],
+                    'recent_audit': []}
+            created = _run_health_js(tmp_path, data)['created']
+            return {e['text']: e['className'] for e in created
+                    if 'hc-value' in e['className'] and e['text'] in ('none connected', '0')}
+
+        assert value_classes('done', 'finished') == {'none connected': 'hc-value', '0': 'hc-value'}
+        assert value_classes('idle', 'not_started') == {'none connected': 'hc-value', '0': 'hc-value'}
+        assert value_classes('red', 'running') == {'none connected': 'hc-value text-bad',
+                                                   '0': 'hc-value text-warn'}
 
 
 # ---------------------------------------------------------------- docs and runtime

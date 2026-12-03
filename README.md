@@ -398,7 +398,7 @@ Before that first deploy:
 
 | Variable | Description | Required |
 |----------|-------------|----------|
-| `SECRET_KEY` | Flask secret key. Without it, a key file on disk is used, which Heroku wipes on restart (everyone is logged out); a warning is logged and Health shows it | Yes |
+| `SECRET_KEY` | Flask secret key. Without it, a key file on disk is used, which Heroku wipes on restart (everyone is logged out); a warning is logged, and on Heroku Health shows it | Yes |
 | `DATABASE_URL` | Database connection string (`postgres://` is accepted). Defaults to SQLite locally; on Heroku the app refuses to start without it | Yes on Heroku |
 | `ADMIN_PASSWORD` | Password for the `admin` account created on first start (without it a random password is printed once in the log), and for an `admin` still on the old built-in default password | Yes (first start) |
 | `ALLOW_EPHEMERAL_SQLITE` | `1` lets the app start on Heroku without Postgres. All data is lost at every restart: demos only | No |
