@@ -736,10 +736,11 @@ def event_health():
 @api.route('/register/validate-code', methods=['POST'])
 def api_validate_code():
     """Validate a tournament registration code."""
+    from app.registration import normalize_code
     data = json_body()
-    code = str(data.get('code', '')).strip().upper()
+    code = normalize_code(data.get('code'))
     
-    tournament = Tournament.query.filter_by(registration_code=code).first()
+    tournament = Tournament.query.filter_by(registration_code=code).first() if code else None
     if not tournament:
         return jsonify({'valid': False, 'error': 'Invalid tournament code'})
     
@@ -756,12 +757,19 @@ def api_validate_code():
 @api.route('/register/team', methods=['POST'])
 def api_register_team():
     """API endpoint to register a team."""
+    from app.registration import (normalize_code, non_text_error, registration_throttled,
+                                  THROTTLED_MESSAGE, status_token)
     data = json_body()
     
-    code = str(data.get('code', '')).strip().upper()
+    code = normalize_code(data.get('code'))
     tournament = Tournament.query.filter_by(registration_code=code).first() if code else None
     if not tournament:
         return jsonify({'success': False, 'error': 'Invalid tournament code'}), 400
+    error = non_text_error(data)
+    if error:
+        return jsonify({'success': False, 'error': error}), 400
+    if registration_throttled():
+        return jsonify({'success': False, 'error': THROTTLED_MESSAGE}), 429
     
     team, error = register_team(tournament, data, ip=request.remote_addr, commit=False)
     if error:
@@ -778,6 +786,7 @@ def api_register_team():
         'success': True,
         'team': team.to_dict(),
         'confirmed': team.is_confirmed,
+        'status_url': url_for('register.team_status', token=status_token(team), _external=True),
         'message': 'Awaiting admin confirmation' if not team.is_confirmed else 'Successfully registered'
     })
 

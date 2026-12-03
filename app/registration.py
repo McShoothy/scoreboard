@@ -15,15 +15,99 @@ PHONE_MAX = 20
 
 _EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
 
+# Bidirectional-text controls (LRE/RLE/PDF/LRO/RLO, isolates, LRM/RLM/ALM)
+# flip the text around a name on every page and in the audit log.
+_BIDI_RE = re.compile('[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]')
+
+# Registration codes go into URLs (/register/tournament/<code>): a '/' or a
+# dot-only code would make the page unreachable.
+CODE_RE = re.compile(r'^[A-Z0-9-]{3,20}$')
+CODE_RULE = 'Registration code: 3-20 letters, numbers or dashes'
+
+# Public sign-up attempts per client address per minute. Generous, because a
+# venue's Wi-Fi often puts every phone behind one address; a refused team
+# keeps what it typed and only has to wait a minute.
+REGISTRATIONS_PER_MINUTE = 20
+
+TEXT_FIELDS = ('team_name', 'name', 'player1', 'player2', 'email', 'phone')
+
 
 def clean_name(value):
-    """Trim, drop control characters and collapse inner whitespace.
+    """Trim, drop control and bidi-override characters, collapse inner
+    whitespace.
 
     No length cut here: callers reject over-long input instead of silently
     truncating it.
     """
     value = sanitize_text(value, max_length=None)
-    return re.sub(r'\s+', ' ', value)
+    value = _BIDI_RE.sub('', value)
+    return re.sub(r'\s+', ' ', value).strip()
+
+
+def normalize_code(value):
+    """Registration code as stored: trimmed and upper case ('' for none)."""
+    return value.strip().upper() if isinstance(value, str) else ''
+
+
+def valid_code(code):
+    return bool(CODE_RE.match(code or ''))
+
+
+def non_text_error(data):
+    """JSON clients may send numbers or lists for name fields; refuse them
+    instead of storing "['x']"."""
+    for key in TEXT_FIELDS:
+        value = data.get(key)
+        if value is not None and not isinstance(value, str):
+            return 'Team and player names must be text'
+    return None
+
+
+def _client_address():
+    """The phone's address. Behind Heroku's router every request comes from
+    the router, which appends the real client to X-Forwarded-For, so take the
+    last entry (a client can only add entries in front of it)."""
+    from flask import request
+    forwarded = [a.strip() for a in request.headers.get('X-Forwarded-For', '').split(',') if a.strip()]
+    return forwarded[-1] if forwarded else (request.remote_addr or '?')
+
+
+def registration_throttled():
+    """True when this client address has tried to register too many teams in
+    the last minute (stops a script filling the tournament in a second)."""
+    from app import audit
+    return audit.allow(('team.register', _client_address()), limit=REGISTRATIONS_PER_MINUTE,
+                       window_s=60) is None
+
+
+THROTTLED_MESSAGE = 'Too many registrations from this network. Please wait a minute and try again.'
+
+
+def _status_serializer():
+    from flask import current_app
+    from itsdangerous import URLSafeSerializer
+    return URLSafeSerializer(current_app.secret_key, salt='team-status')
+
+
+def status_token(team):
+    """Stable link for a team's status page. It does not contain the
+    registration code, so it keeps working after the code is regenerated."""
+    return _status_serializer().dumps([team.id, team.tournament_id])
+
+
+def read_status_token(token):
+    """(team_id, tournament_id) from a status token, or (None, None)."""
+    from itsdangerous import BadData
+    try:
+        team_id, tournament_id = _status_serializer().loads(token)
+        return int(team_id), (int(tournament_id) if tournament_id is not None else None)
+    except (BadData, TypeError, ValueError):
+        return None, None
+
+
+def players_text(team):
+    """'A & B', 'A', or '' - never a lone '&'."""
+    return ' & '.join(p for p in (team.player1, team.player2) if p)
 
 
 def validate_team(name, player1, player2, require_players=True, email=None, phone=None,
@@ -52,9 +136,12 @@ def validate_team(name, player1, player2, require_players=True, email=None, phon
             'email': email, 'phone': phone}, None
 
 
-def name_taken(name, tournament_id):
-    """Team names are unique per tournament, ignoring case."""
+def name_taken(name, tournament_id, exclude_id=None):
+    """Team names are unique per tournament, ignoring case. `exclude_id`:
+    the team being renamed (it may change the case of its own name)."""
     q = Team.query.filter(db.func.lower(Team.name) == name.lower())
+    if exclude_id is not None:
+        q = q.filter(Team.id != exclude_id)
     q = q.filter(Team.tournament_id == tournament_id) if tournament_id is not None \
         else q.filter(Team.tournament_id.is_(None))
     return q.first() is not None

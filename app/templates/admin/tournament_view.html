@@ -20,9 +20,28 @@
         </span>
         {% endif %}
     </div>
-    <a href="{{ url_for('admin.manage_tournaments') }}" class="btn btn-outline-light">
-        <i class="bi bi-arrow-left me-1"></i>Back
-    </a>
+    <div class="d-flex flex-wrap gap-2 justify-content-end">
+        <a href="{{ url_for('admin.admin_tournament_registrations', tournament_id=tournament.id) }}"
+            class="btn {% if tournament.status == 'registration' %}btn-success{% else %}btn-outline-success{% endif %}">
+            <i class="bi bi-person-plus me-1"></i>{% if tournament.status == 'registration' %}Registrations{% else
+            %}Teams &amp; check-in{% endif %}
+        </a>
+        <a href="{{ url_for('admin.manage_tournaments') }}" class="btn btn-outline-light">
+            <i class="bi bi-arrow-left me-1"></i>Back
+        </a>
+        <form method="POST" action="{{ url_for('admin.delete_tournament', tournament_id=tournament.id) }}"
+            class="js-delete-tournament d-inline" data-name="{{ tournament.name }}"
+            data-teams="{{ registered_count }}" data-matches="{{ matches|length }}"
+            data-live="{{ '1' if is_live else '' }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="confirm_name" value="">
+            <input type="hidden" name="from" value="view">
+            <button type="submit" class="btn btn-outline-danger" title="Delete tournament">
+                <i class="bi bi-trash me-1"></i>Delete
+            </button>
+        </form>
+        <script src="{{ asset_url('js/admin-tournaments.js') }}"></script>
+    </div>
 </div>
 
 {% if standings %}
@@ -110,6 +129,8 @@
                         </tbody>
                     </table>
                 </div>
+                <p class="small text-muted mb-0"><i class="bi bi-info-circle me-1"></i>Ranked by wins, then point
+                    difference (+/-), then points scored (PF).</p>
             </div>
         </div>
     </div>
@@ -127,20 +148,53 @@
                     Tournament Bracket
                     {% endif %}
                 </h5>
-                <div>
-                    <a href="{{ url_for('display.display_tournament', tournament_id=tournament.id) }}"
-                        class="btn btn-sm btn-outline-light" target="_blank">
+                <div class="d-flex flex-wrap gap-1 justify-content-end">
+                    <a href="{{ url_for('display.display_live', tournament_id=tournament.id) }}"
+                        class="btn btn-sm btn-outline-light" target="_blank"
+                        title="Open this on each TV, full screen. It follows the iPad (scoreboard, countdown, winner, messages).">
                         <i class="bi bi-tv me-1"></i>TV Display
                     </a>
-                    <a href="{{ url_for('input.input_tournament', tournament_id=tournament.id) }}"
-                        class="btn btn-sm btn-ru" target="_blank">
+                    <a href="{{ url_for('input.input_ipad', tournament_id=tournament.id) }}"
+                        class="btn btn-sm btn-ru" target="_blank"
+                        title="Scoring and TV control for the referee's iPad">
                         <i class="bi bi-tablet me-1"></i>iPad Input
+                    </a>
+                    <a href="{{ url_for('input.input_tournament', tournament_id=tournament.id) }}"
+                        class="btn btn-sm btn-outline-secondary" target="_blank" title="Plain list of matches">
+                        <i class="bi bi-list-ul me-1"></i>Match List
                     </a>
                 </div>
             </div>
             <div class="card-body">
+                {% if matches %}
+                <p class="small text-muted mb-2">
+                    <i class="bi bi-info-circle me-1"></i>On each TV open
+                    <span class="font-monospace text-break">{{ url_for('display.display_live', tournament_id=tournament.id, _external=True) }}</span>
+                    full screen (or pair it: open /display on the TV and type its code on the iPad under
+                    Connected TVs). Score on the iPad with <em>iPad Input</em>.
+                </p>
+                {% else %}
+                <div class="text-center py-5">
+                    <i class="bi bi-diagram-3 display-4 text-muted"></i>
+                    <p class="mt-3 mb-1">Bracket not generated yet:
+                        {{ confirmed_count }} confirmed of {{ registered_count }} registered teams
+                        (needs {{ teams_needed }} confirmed to start).</p>
+                    {% if tournament.status in ('registration', 'ready') %}
+                    <p class="text-muted">Add or confirm teams, then press Start Tournament on the Registrations page.
+                    </p>
+                    <a class="btn btn-success"
+                        href="{{ url_for('admin.admin_tournament_registrations', tournament_id=tournament.id) }}">
+                        <i class="bi bi-person-plus me-1"></i>Go to Registrations to start the tournament
+                    </a>
+                    {% endif %}
+                </div>
+                {% endif %}
                 {% set rounds = matches|map(attribute='round_number')|list|unique|list %}
-                <div class="bracket-container" style="overflow-x: auto;">
+                {% if rounds|length > 3 %}
+                <p class="small text-muted mb-1"><i class="bi bi-arrow-right me-1"></i>{{ rounds|length }} rounds:
+                    scroll sideways for later rounds and the final.</p>
+                {% endif %}
+                <div class="bracket-container" style="overflow-x: auto; padding-bottom: 0.5rem;">
                     <div class="d-flex gap-4">
                         {% for round_num in rounds|sort %}
                         <div class="round-column" style="min-width: 250px;">
@@ -153,8 +207,8 @@
                                         <div class="card-body p-2">
                                             <div class="d-flex justify-content-between align-items-center mb-1">
                                                 <small class="text-muted">
-                                                    {% if match.group_name %}{{ match.group_name }}{% else %}Match {{
-                                                    match.match_number }}{% endif %}
+                                                    {% if match.group_name and not match.group_name.startswith(('Round ', 'Swiss Round ', 'Group Round '))
+                                                    %}{{ match.group_name }}{% else %}Match {{ match.match_number }}{% endif %}
                                                 </small>
                                                 <div>
                                                     {% if match.is_current %}
@@ -180,14 +234,14 @@
 
                                             <div
                                                 class="team-row d-flex justify-content-between align-items-center py-1 {% if match.winner_id and match.winner_id == match.team1_id %}text-success{% endif %}">
-                                                <span>{{ match.team1.name if match.team1 else 'TBD' }}</span>
-                                                <strong>{{ match.team1_score }}</strong>
+                                                <span class="text-truncate me-2" style="min-width: 0;" title="{{ match.team1.name if match.team1 else 'TBD' }}">{{ match.team1.name if match.team1 else 'TBD' }}</span>
+                                                <strong class="flex-shrink-0">{{ match.team1_score }}</strong>
                                             </div>
                                             <hr class="my-1">
                                             <div
                                                 class="team-row d-flex justify-content-between align-items-center py-1 {% if match.winner_id and match.winner_id == match.team2_id %}text-success{% endif %}">
-                                                <span>{{ match.team2.name if match.team2 else 'TBD' }}</span>
-                                                <strong>{{ match.team2_score }}</strong>
+                                                <span class="text-truncate me-2" style="min-width: 0;" title="{{ match.team2.name if match.team2 else 'TBD' }}">{{ match.team2.name if match.team2 else 'TBD' }}</span>
+                                                <strong class="flex-shrink-0">{{ match.team2_score }}</strong>
                                             </div>
                                         </div>
                                     </div>
