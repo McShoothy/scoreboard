@@ -10,7 +10,7 @@ from app import db, socketio
 from app.models import Team, Tournament, Match, Admin, APIToken, TVSession, DisplayState, AuditLog, utc_now, as_utc
 from app.utils import sanitize_text, parse_score, json_body, parse_id
 from app.registration import (
-    validate_team, name_taken, normalize_code, valid_code, CODE_RULE, players_text,
+    validate_team, name_taken, normalize_code, valid_code, CODE_RULE,
 )
 from app.blueprints.auth import login_required
 from app.brackets import (
@@ -757,7 +757,9 @@ def admin_confirm_team(tournament_id, team_id):
     team = db.get_or_404(Team, team_id)
     if team.tournament_id != tournament_id:
         return jsonify({'success': False, 'error': 'Team not in this tournament'}), 400
-    if not team.is_confirmed and _bracket_exists(tournament_id):
+    tournament = db.get_or_404(Tournament, tournament_id)
+    if not team.is_confirmed and (tournament.status not in ('registration', 'ready')
+                                  or _bracket_exists(tournament_id)):
         return jsonify({'success': False,
                         'error': f'The bracket is already generated, so confirming "{team.name}" '
                                  'would not add it. To let it play, put it into a match with the '

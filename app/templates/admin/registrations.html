@@ -592,13 +592,17 @@
                 pendingNames.join(', ') + '.\nPress Cancel and confirm them first if they should play.';
         }
         if (!confirm(text)) return;
+        // The server's tournament_started event must not reload the page
+        // before the result (and the list of left-out teams) is shown
+        leavingPage = true;
         post(`/admin/tournament/${tournamentId}/start`).then(function (data) {
             if (data.success) {
                 alert(data.message);
-                leavingPage = true;
                 window.location.href = `/admin/tournaments/${tournamentId}`;
             } else {
+                leavingPage = false;
                 failed(data);
+                maybeRunPendingReload();
             }
         });
     }

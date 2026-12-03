@@ -97,11 +97,11 @@ def status_token(team):
 
 def read_status_token(token):
     """(team_id, tournament_id) from a status token, or (None, None)."""
-    from itsdangerous import BadSignature
+    from itsdangerous import BadData
     try:
         team_id, tournament_id = _status_serializer().loads(token)
         return int(team_id), (int(tournament_id) if tournament_id is not None else None)
-    except (BadSignature, TypeError, ValueError):
+    except (BadData, TypeError, ValueError):
         return None, None
 
 

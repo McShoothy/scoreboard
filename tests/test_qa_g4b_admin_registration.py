@@ -553,3 +553,30 @@ class TestAdminPages:
         html = _text(authenticated_client.get('/admin/'))
         assert 'Event-day checklist' in html
         assert f'/display/live/{tid}' in html and f'/input/tournament/{tid}/ipad' in html
+
+
+# ------------------------------------------------------------ review follow-ups
+
+class TestReviewFollowUps:
+    def test_confirm_refused_once_started_even_before_the_bracket_exists(self, app, authenticated_client):
+        # Start commits the status before it generates the bracket
+        with app.app_context():
+            tid, _ = _make(n_teams=0)
+            pending = Team(name='Late', player1='', player2='', tournament_id=tid, is_confirmed=False)
+            db.session.add(pending)
+            db.session.get(Tournament, tid).status = 'in_progress'
+            db.session.commit()
+            pid = pending.id
+        r = authenticated_client.post(f'/admin/tournament/{tid}/team/{pid}/confirm')
+        assert r.status_code == 400
+        with app.app_context():
+            assert db.session.get(Team, pid).is_confirmed is False
+
+    def test_signed_token_with_a_bad_payload_is_refused(self, app, client):
+        from itsdangerous import URLSafeSerializer
+        with app.app_context():
+            token = URLSafeSerializer(app.secret_key, salt='team-status').dumps({'x': 1})
+            odd = URLSafeSerializer(app.secret_key, salt='team-status').dumps('just text')
+        for t in (token, odd):
+            r = client.get(f'/register/success/{t}')
+            assert r.status_code == 302 and r.headers['Location'].endswith('/register/')
