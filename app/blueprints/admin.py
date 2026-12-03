@@ -8,7 +8,7 @@ import json
 
 from app import db, socketio
 from app.models import Team, Tournament, Match, Admin, APIToken, TVSession, DisplayState
-from app.utils import sanitize_text, parse_score
+from app.utils import sanitize_text, parse_score, json_body, parse_id
 from app.registration import validate_team, name_taken
 from app.blueprints.auth import login_required
 from app.brackets import (
@@ -43,7 +43,6 @@ def _team_in_matches(team_id):
 def _clear_display_refs(team_id):
     """Displays showing this team as winner must let go before it is deleted."""
     DisplayState.query.filter_by(winner_team_id=team_id).update({'winner_team_id': None})
-    TVSession.query.filter_by(winner_team_id=team_id).update({'winner_team_id': None})
 
 
 def _min_teams_for(format_type):
@@ -211,8 +210,6 @@ def delete_tournament(tournament_id):
     DisplayState.query.filter_by(tournament_id=tournament_id).delete()
     if team_ids:
         DisplayState.query.filter(DisplayState.winner_team_id.in_(team_ids)).update(
-            {'winner_team_id': None}, synchronize_session=False)
-        TVSession.query.filter(TVSession.winner_team_id.in_(team_ids)).update(
             {'winner_team_id': None}, synchronize_session=False)
     # Self-referencing links first, then the matches
     Match.query.filter_by(tournament_id=tournament_id).update(
@@ -446,7 +443,7 @@ def admin_confirm_team(tournament_id, team_id):
 def admin_add_team_to_tournament(tournament_id):
     """Manually add a team to a tournament (works even with registration closed)."""
     tournament = db.get_or_404(Tournament, tournament_id)
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     
     if Match.query.filter_by(tournament_id=tournament_id).first():
         return jsonify({'success': False, 'error': 'The bracket has already been generated'}), 400
@@ -605,14 +602,14 @@ def manage_api_tokens():
 def create_api_token():
     """Create a new API token."""
     admin_id = session.get('admin_id')
-    data = request.get_json(silent=True) or request.form.to_dict()
+    data = json_body() or request.form.to_dict()
     
     name = str(data.get('name') or 'Unnamed Token').strip()[:80]
     if not name:
         name = 'Unnamed Token'
     
     # Get tournament scope (optional)
-    tournament_id = _int_or(data.get('tournament_id'), None)
+    tournament_id = parse_id(data.get('tournament_id'))
     if tournament_id is not None and not db.session.get(Tournament, tournament_id):
         return jsonify({'success': False, 'error': 'Tournament not found'}), 400
     

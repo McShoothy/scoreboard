@@ -79,17 +79,18 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         }
     });
 
-    // Listen for TV control commands
+    // A controller sent this screen a device command: it is paired. What the
+    // screen shows comes only from its tournament's display_update.
     socket.on('tv_control', function (data) {
-        console.log('TV control received:', data);
         if (data.code === tvCode) {
-            // Update controller connected status
             updatePairingStatus(true);
+        }
+    });
 
-            // Handle the control command
-            if (data.mode) {
-                updateDisplay({ mode: data.mode, custom_message: data.custom_message });
-            }
+    // This screen was assigned to another tournament: follow it
+    socket.on('redirect_to_live', function (data) {
+        if (data.code === tvCode && data.url && Number(data.tournament_id) !== tournamentId) {
+            window.location.href = data.url;
         }
     });
 
@@ -122,8 +123,10 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     // Load initial state
     function loadDisplayState() {
         fetch('/api/display/state?tournament_id=' + tournamentId)
-            .then(r => r.json())
-            .then(data => {
+            .then(r => r.json().then(data => ({ ok: r.ok, data })))
+            .then(({ ok, data }) => {
+                // e.g. the tournament was deleted: show the waiting screen, not a blank one
+                if (!ok) data = { mode: 'waiting' };
                 updateDisplay(data);
                 // Apply theme if present
                 if (data.theme_css) {
@@ -270,10 +273,10 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     }
 
     socket.on('display_update', function (data) {
-        if (isOtherTournament(data)) return;
+        // Only this tournament's display state (always carries tournament_id)
+        if (!data || Number(data.tournament_id) !== tournamentId) return;
         console.log('Display update received:', data);
-        // If data contains mode directly (from targeted TV command)
-        if (data && data.mode) {
+        if (data.mode) {
             // For modes that need extra data (scoreboard, winner), fetch from API
             if (data.mode === 'scoreboard' || data.mode === 'winner' || data.mode === 'waiting') {
                 loadDisplayState();

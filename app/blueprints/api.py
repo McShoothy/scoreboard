@@ -7,7 +7,7 @@ import logging
 
 from app import db, socketio
 from app.models import Match, Tournament, Team, DisplayState, TVSession, as_utc, utc_now
-from app.utils import sanitize_text, sanitize_message, generate_theme_css, THEMES
+from app.utils import sanitize_text, sanitize_message, generate_theme_css, THEMES, json_body, parse_id
 from app.registration import register_team
 from app.utils import parse_score
 from app.brackets import complete_match_with_winner, MatchAlreadyCompleted
@@ -35,7 +35,7 @@ def get_match(match_id):
 def update_score(match_id):
     """Update match score."""
     match = db.get_or_404(Match, match_id)
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     
     try:
         for key in ('team1_score', 'team2_score'):
@@ -82,7 +82,7 @@ def swap_teams(match_id):
 def complete_match(match_id):
     """Complete a match with a winner."""
     match = db.get_or_404(Match, match_id)
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     
     if match.is_completed:
         return jsonify({'error': 'Match is already completed'}), 400
@@ -215,7 +215,7 @@ def get_tournament_stats(tournament_id):
 def update_tournament_timer(tournament_id):
     """Update tournament timer duration."""
     tournament = db.get_or_404(Tournament, tournament_id)
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     
     if 'timer_duration' in data:
         try:
@@ -247,17 +247,30 @@ def api_get_tournament_teams(tournament_id):
 
 def _tournament_arg(value):
     """Parse an optional tournament id from query/JSON input."""
-    try:
-        return int(value) if value not in (None, '') else None
-    except (TypeError, ValueError):
-        return None
+    return parse_id(value)
+
+
+def _required_tournament(value):
+    """Resolve the tournament a display request is about.
+
+    Returns (tournament_id, None) or (None, error response). tournament_id is
+    required so a request never silently targets some other tournament's
+    screens."""
+    tournament_id = _tournament_arg(value)
+    if tournament_id is None:
+        return None, (jsonify({'error': 'tournament_id is required'}), 400)
+    if not db.session.get(Tournament, tournament_id):
+        return None, (jsonify({'error': 'Tournament not found'}), 404)
+    return tournament_id, None
 
 
 @api.route('/display/state', methods=['GET'])
 def get_display_state():
-    """Current display state. Pass ?tournament_id= to get that tournament's
-    state (monitors always should); without it the most recent state is used."""
-    state = DisplayState.for_tournament(_tournament_arg(request.args.get('tournament_id')))
+    """Current display state of a tournament (?tournament_id= is required)."""
+    tournament_id, error = _required_tournament(request.args.get('tournament_id'))
+    if error:
+        return error
+    state = DisplayState.for_tournament(tournament_id)
     return jsonify(display_payload(state))
 
 
@@ -265,10 +278,10 @@ def get_display_state():
 @admin_or_tv_required
 def set_display_mode():
     """Set display mode for a tournament's monitors."""
-    data = request.get_json(silent=True) or {}
-    tournament_id = _tournament_arg(data.get('tournament_id'))
-    if tournament_id is not None and not db.session.get(Tournament, tournament_id):
-        return jsonify({'error': 'Tournament not found'}), 404
+    data = json_body()
+    tournament_id, error = _required_tournament(data.get('tournament_id'))
+    if error:
+        return error
     
     if 'admin_id' not in session:
         # A monitor (TV session, not logged in) only reports that its 3-2-1
@@ -276,7 +289,7 @@ def set_display_mode():
         # /display take over every screen.
         tv = db.session.get(TVSession, session.get('tv_session_id'))
         if tv is None or set(data) - {'mode', 'tournament_id'} or data.get('mode') != 'scoreboard' \
-                or tournament_id is None or tv.tournament_id != tournament_id:
+                or tv.tournament_id != tournament_id:
             return jsonify({'error': 'Monitors may only switch to the scoreboard'}), 403
         state = DisplayState.for_tournament(tournament_id)
         if state.mode != 'countdown':
@@ -308,8 +321,8 @@ def set_display_mode():
 @api.route('/display/theme', methods=['POST'])
 @login_required
 def set_display_theme():
-    """Set the display theme for one tournament (tournament_id) or for all."""
-    data = request.get_json(silent=True)
+    """Set the display theme of one tournament (tournament_id is required)."""
+    data = json_body()
     if not data:
         return jsonify({'error': 'No JSON data received'}), 400
     
@@ -321,12 +334,10 @@ def set_display_theme():
     if theme_id not in THEMES:
         return jsonify({'error': f'Invalid theme: {theme_id}', 'valid_themes': list(THEMES.keys())}), 400
     
-    tournament_id = _tournament_arg(data.get('tournament_id'))
-    if tournament_id is not None:
-        DisplayState.for_tournament(tournament_id).theme = theme_id
-    else:
-        DisplayState.for_tournament(None)  # make sure at least one row exists
-        DisplayState.query.update({'theme': theme_id})
+    tournament_id, error = _required_tournament(data.get('tournament_id'))
+    if error:
+        return error
+    DisplayState.for_tournament(tournament_id).theme = theme_id
     db.session.commit()
     
     socketio.emit('theme_change', {
@@ -358,7 +369,7 @@ def get_themes():
 @login_required
 def pair_tv_api():
     """Pair with a TV using its code."""
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     code = str(data.get('code', '')).upper()
     
     tv_session = TVSession.query.filter_by(code=code, is_active=True).first()
@@ -431,7 +442,7 @@ def unpair_tv_api():
 @login_required
 def validate_tv_codes():
     """Validate TV codes."""
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     codes = data.get('codes', [])
     
     if not codes:
@@ -494,23 +505,25 @@ def tv_heartbeat(code):
 @api.route('/tv/<code>/control', methods=['POST'])
 @login_required
 def control_tv(code):
-    """Send control commands to a TV."""
+    """Device commands for one screen: assign it to a tournament
+    ({"tournament_id": N}) and/or send it to that tournament's live page
+    ({"redirect_to_live": true}).
+
+    What a screen shows is not set here: every screen following a tournament
+    shows that tournament's DisplayState (/api/display/mode). Display fields
+    in the body (mode, custom_message, ...) are ignored."""
     tv_session = TVSession.query.filter_by(code=code.upper(), is_active=True).first()
     if not tv_session:
         return jsonify({'error': 'TV not found'}), 404
     
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     
-    if 'mode' in data:
-        tv_session.mode = sanitize_text(data['mode'], max_length=50)
-    if 'custom_message' in data:
-        tv_session.custom_message = sanitize_message(data['custom_message'])
-    if 'winner_team_id' in data:
-        tv_session.winner_team_id = data['winner_team_id']
     if 'tournament_id' in data:
-        tv_session.tournament_id = data['tournament_id']
-    
-    db.session.commit()
+        tournament_id, error = _required_tournament(data['tournament_id'])
+        if error:
+            return error
+        tv_session.tournament_id = tournament_id
+        db.session.commit()
     
     if data.get('redirect_to_live') and tv_session.tournament_id:
         live_url = url_for('display.display_live', tournament_id=tv_session.tournament_id)
@@ -520,11 +533,9 @@ def control_tv(code):
             'tournament_id': tv_session.tournament_id
         }, room=f'tv_{tv_session.code}')
     
+    # Pairing feedback for the screen (and, on the landing page, its assignment)
     socketio.emit('tv_control', {
         'code': tv_session.code,
-        'mode': tv_session.mode,
-        'custom_message': tv_session.custom_message,
-        'winner_team_id': tv_session.winner_team_id,
         'tournament_id': tv_session.tournament_id
     }, room=f'tv_{tv_session.code}')
     
@@ -536,7 +547,7 @@ def control_tv(code):
 @api.route('/register/validate-code', methods=['POST'])
 def api_validate_code():
     """Validate a tournament registration code."""
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     code = str(data.get('code', '')).strip().upper()
     
     tournament = Tournament.query.filter_by(registration_code=code).first()
@@ -556,7 +567,7 @@ def api_validate_code():
 @api.route('/register/team', methods=['POST'])
 def api_register_team():
     """API endpoint to register a team."""
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     
     code = str(data.get('code', '')).strip().upper()
     tournament = Tournament.query.filter_by(registration_code=code).first() if code else None

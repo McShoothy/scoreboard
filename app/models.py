@@ -1,5 +1,5 @@
 from app import db
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from werkzeug.security import generate_password_hash, check_password_hash
 import json
 import secrets
@@ -53,23 +53,16 @@ class Admin(db.Model):
 
 
 class TVSession(db.Model):
-    """TV display sessions that can be paired with admin controllers"""
+    """A physical screen (device record). What it shows comes from the
+    DisplayState of the tournament it follows (tournament_id)."""
     id = db.Column(db.Integer, primary_key=True)
     code = db.Column(db.String(6), unique=True, nullable=False)  # 6-char pairing code
     tournament_id = db.Column(db.Integer, db.ForeignKey('tournament.id'), nullable=True)
-    socket_id = db.Column(db.String(100), nullable=True)  # Socket.IO session ID
     created_at = db.Column(db.DateTime, default=utc_now)
     last_seen = db.Column(db.DateTime, default=utc_now)
     is_active = db.Column(db.Boolean, default=True)
     
-    # Display state for this specific TV
-    mode = db.Column(db.String(50), default='waiting')  # scoreboard, bracket, winner, message, waiting
-    custom_message = db.Column(db.String(500), nullable=True)
-    winner_team_id = db.Column(db.Integer, db.ForeignKey('team.id'), nullable=True)
-    show_players = db.Column(db.Boolean, default=True)
-    
     tournament = db.relationship('Tournament', foreign_keys=[tournament_id])
-    winner_team = db.relationship('Team', foreign_keys=[winner_team_id])
     
     @staticmethod
     def generate_code():
@@ -88,9 +81,10 @@ class TVSession(db.Model):
             'code': self.code,
             'tournament_id': self.tournament_id,
             'tournament_name': self.tournament.name if self.tournament else None,
-            'mode': self.mode,
+            'last_seen': self.last_seen.isoformat() if self.last_seen else None,
             'is_active': self.is_active,
-            'last_seen': self.last_seen.isoformat() if self.last_seen else None
+            # Seen within the last 2 minutes (it heartbeats every 30 s)
+            'online': bool(self.last_seen and as_utc(self.last_seen) >= utc_now() - timedelta(minutes=2)),
         }
 
 

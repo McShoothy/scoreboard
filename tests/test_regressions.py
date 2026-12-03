@@ -30,14 +30,16 @@ class TestInternalApi:
         resp = client.post('/api/display/mode', json={'mode': 'message'})
         assert resp.status_code == 401
 
-    def test_display_mode_custom_message(self, authenticated_client):
+    def test_display_mode_custom_message(self, authenticated_client, test_tournament):
         resp = authenticated_client.post('/api/display/mode',
-                                         json={'mode': 'message', 'custom_message': '<b>hi</b>'})
+                                         json={'mode': 'message', 'custom_message': '<b>hi</b>',
+                                               'tournament_id': test_tournament})
         assert resp.status_code == 200
         # Stored as typed (no double escaping); output escaping protects pages
         assert resp.get_json()['custom_message'] == '<b>hi</b>'
 
-    def test_tv_control_custom_message(self, app, authenticated_client):
+    def test_tv_control_ignores_display_fields(self, app, authenticated_client):
+        # What a TV shows comes from its tournament's display state only
         from app.models import TVSession
         with app.app_context():
             tv = TVSession(code='ABCDEF')
@@ -46,6 +48,7 @@ class TestInternalApi:
         resp = authenticated_client.post('/api/tv/ABCDEF/control',
                                          json={'mode': 'message', 'custom_message': 'hello'})
         assert resp.status_code == 200
+        assert 'mode' not in resp.get_json()['tv_session']
 
     def test_timer_requires_auth(self, client, test_tournament):
         resp = client.post(f'/api/tournament/{test_tournament}/timer', json={'timer_duration': 1})

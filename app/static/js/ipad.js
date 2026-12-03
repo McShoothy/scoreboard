@@ -30,11 +30,22 @@
             return validateConnectedTVs();
         }).then(() => {
             updateTVListDisplay();
-            // Notify all connected TVs that controller is active
-            connectedTVs.forEach(code => {
-                socket.emit('controller_ping', { code: code });
-            });
+            pingTVs();
         });
+    }
+
+    // Tell the paired screens a controller is active (hides their pairing
+    // badge). Carries no display state: screens follow their tournament.
+    function pingTVs() {
+        connectedTVs.forEach(code => {
+            socket.emit('controller_ping', { code: code });
+        });
+    }
+
+    // A screen just assigned from the landing page reloads into the live page;
+    // ping it once it is there so its badge hides.
+    function pingTVsAfterAssign() {
+        setTimeout(pingTVs, 3000);
     }
 
     // Fetch active TVs for this tournament from server
@@ -92,6 +103,7 @@
                         })
                     });
                 });
+                if (newTVs.length > 0) pingTVsAfterAssign();
 
                 if (added > 0) {
                     updateTVListDisplay();
@@ -187,7 +199,7 @@
                         tournament_id: tournamentId,
                         redirect_to_live: true
                     })
-                });
+                }).then(pingTVsAfterAssign);
             })
             .catch(err => {
                 alert('Invalid TV code. Check the code on the TV screen.');
@@ -366,33 +378,6 @@
         } else {
             label.textContent = selectedScreen;
         }
-    }
-
-    // Get which TVs to send commands to based on selection
-    function getTargetTVs() {
-        if (selectedScreen === 'all') {
-            return connectedTVs;
-        } else if (connectedTVs.includes(selectedScreen)) {
-            return [selectedScreen];
-        }
-        return connectedTVs; // fallback to all
-    }
-
-    // Send command to selected TVs (respects screen selection)
-    function sendToAllTVs(data) {
-        const targetTVs = getTargetTVs();
-        if (targetTVs.length === 0) {
-            console.warn('No TVs connected');
-            return Promise.resolve([]);
-        }
-
-        return Promise.all(targetTVs.map(code =>
-            fetch('/api/tv/' + code + '/control', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(data)
-            }).then(r => r.json())
-        ));
     }
 
     // Initialize TV list
@@ -738,12 +723,9 @@
         }
     }
 
+    // Display changes go to the tournament's display state: every screen
+    // following this tournament shows it, paired with this iPad or not.
     function setMode(mode) {
-        if (connectedTVs.length === 0) {
-            alert('No TVs connected. Enter a TV code first.');
-            return;
-        }
-
         currentMode = mode;
         updateModeButtons();
         document.getElementById('current-mode-badge').textContent = getModeLabel(mode);
@@ -752,13 +734,6 @@
         document.getElementById('smart-suggestion').style.display = 'none';
         suggestedMode = null;
 
-        // Send to all connected TVs
-        sendToAllTVs({
-            mode: mode,
-            tournament_id: tournamentId
-        });
-
-        // Also update global state for backward compatibility
         fetch('/api/display/mode', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -767,27 +742,16 @@
                 tournament_id: tournamentId
             })
         });
+
+        pingTVs();
     }
 
     // Initialize mode info on load
     setTimeout(updateModeInfo, 500);
 
     function sendMessage() {
-        if (connectedTVs.length === 0) {
-            alert('No TVs connected. Enter a TV code first.');
-            return;
-        }
-
         const message = document.getElementById('custom-message').value;
 
-        // Send to all connected TVs
-        sendToAllTVs({
-            mode: 'message',
-            tournament_id: tournamentId,
-            custom_message: message
-        });
-
-        // Also update global state
         fetch('/api/display/mode', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -797,6 +761,8 @@
                 custom_message: message
             })
         });
+
+        pingTVs();
     }
 
     function quickMessage(message) {
@@ -852,6 +818,8 @@
             }
         });
         document.getElementById('current-theme-badge').textContent = themeNames[themeId] || themeId;
+
+        pingTVs();
 
         // Send to API
         fetch('/api/display/theme', {

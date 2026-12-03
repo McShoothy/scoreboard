@@ -505,3 +505,32 @@ def generate_theme_css(theme_id):
     """
     
     return css
+
+
+MAX_DB_INT = 2**31 - 1
+
+
+def parse_id(value):
+    """A positive database id from JSON/query input, or None.
+
+    Rejects booleans (True would become 1), fractional floats, and numbers too
+    large for an INTEGER column (they would crash the query with a 500)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None
+        value = int(value)
+    try:
+        number = int(str(value).strip()) if not isinstance(value, int) else value
+    except (TypeError, ValueError):
+        return None
+    return number if 1 <= number <= MAX_DB_INT else None
+
+
+def json_body():
+    """The request's JSON object, or {} for a missing, invalid or non-object body
+    (a JSON list or string would otherwise crash `data.get(...)` with a 500)."""
+    from flask import request
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}

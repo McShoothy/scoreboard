@@ -33,7 +33,7 @@ A real-time tournament management system for competitive events. Supports multip
 
 ### Score Input
 - iPad-optimized touch interface
-- Multi-TV control from single device
+- One iPad drives every TV of its tournament (no TV needs to be paired for that)
 - Timer countdown with customizable duration
 
 ### Team Registration
@@ -183,10 +183,16 @@ Access at `/display` on TV screens.
 | Waiting | Idle screen between matches |
 | Winner | Match winner announcement |
 
-TVs can be controlled via:
-- iPad input interface (`/input`)
-- Admin panel
-- External API
+Every TV following a tournament shows that tournament's display state (mode, message,
+winner, theme, match clock). There is no per-TV display state: changing the mode from the
+iPad, the remote page or the external API (`/ext/v1/display/mode`) changes all of that
+tournament's TVs at once. The internal display endpoints (`/api/display/mode`,
+`/api/display/state`, `/api/display/theme`) always need a `tournament_id`.
+
+A TV is just a device with a 6-character code. Pairing (entering the code on the iPad, the
+QR code, or **Discover**) only assigns the TV to a tournament and sends it to
+`/display/live/<tournament id>`; `POST /api/tv/<code>/control` accepts
+`{"tournament_id": N, "redirect_to_live": true}` and nothing else.
 
 TV screens don't need to log in. They can only report that their 3-2-1 countdown finished
 and that the match clock ran out (which asks the iPad to confirm the winner); every other

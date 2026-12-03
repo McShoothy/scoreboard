@@ -63,11 +63,10 @@ def _unescape_stored_text():
     """Older versions HTML-escaped user text before saving it, so e.g. "R&D"
     was stored as "R&amp;D" and displayed that way. Templates and the
     front-end escape on output now, so restore the original text once."""
-    from app.models import Team, Tournament, TVSession, DisplayState
+    from app.models import Team, Tournament, DisplayState
     fields = {
         Team: ('name', 'player1', 'player2'),
         Tournament: ('name', 'description', 'location'),
-        TVSession: ('custom_message',),
         DisplayState: ('custom_message',),
     }
     changed = 0

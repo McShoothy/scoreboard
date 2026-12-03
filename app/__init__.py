@@ -97,6 +97,15 @@ def create_app(config_class=Config):
     app.jinja_env.globals['round_title'] = round_title
     app.jinja_env.globals['asset_url'] = _asset_url
 
+    @app.url_value_preprocessor
+    def _reject_out_of_range_ids(endpoint, values):
+        # /match/99999999999999 would crash the database query (500); it's a 404
+        from flask import abort
+        from app.utils import MAX_DB_INT
+        if values and any(isinstance(v, int) and not isinstance(v, bool) and not 0 <= v <= MAX_DB_INT
+                          for v in values.values()):
+            abort(404)
+
     with app.app_context():
         db.create_all()
         from app.schema import upgrade_schema

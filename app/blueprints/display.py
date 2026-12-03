@@ -91,8 +91,7 @@ def display_live(tournament_id):
     if not tv_session:
         tv_session = TVSession(
             code=TVSession.generate_code(),
-            tournament_id=tournament_id,
-            mode='waiting'
+            tournament_id=tournament_id
         )
         db.session.add(tv_session)
         db.session.commit()

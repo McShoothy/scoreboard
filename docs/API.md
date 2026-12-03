@@ -137,6 +137,9 @@ Modes: `waiting`, `scoreboard`, `bracket`, `winner`, `message`
 
 `tournament_id` is required, except for a tournament-scoped token, which defaults to its own tournament.
 
+This sets the tournament's display state, which every TV following that tournament shows
+(there is no per-TV display state).
+
 ---
 
 ### Timer Control

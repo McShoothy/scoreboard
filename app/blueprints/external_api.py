@@ -7,7 +7,7 @@ import logging
 
 from app import db, socketio
 from app.models import APIToken, Match, Tournament, Team, DisplayState
-from app.utils import sanitize_message, sanitize_text, parse_score, MAX_SCORE
+from app.utils import sanitize_message, sanitize_text, parse_score, MAX_SCORE, json_body, parse_id
 from app.brackets import complete_match_with_winner, MatchAlreadyCompleted
 from app.realtime import emit_score_update, emit_match_complete, emit_display_update
 
@@ -172,7 +172,7 @@ def update_match_score(match_id):
     if match.is_completed:
         return jsonify({'error': 'Match is already completed'}), 400
     
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     
     try:
         for key in ('team1_score', 'team2_score'):
@@ -209,7 +209,7 @@ def add_point(match_id):
     if match.is_completed:
         return jsonify({'error': 'Match is already completed'}), 400
     
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     team = data.get('team')
     
     if team not in [1, 2]:
@@ -252,7 +252,7 @@ def set_winner_auto(match_id):
     if match.is_completed:
         return jsonify({'error': 'Match is already completed'}), 400
     
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     force_team = data.get('force_team')
     
     # Determine winner
@@ -309,7 +309,7 @@ def complete_match(match_id):
     if match.is_completed:
         return jsonify({'error': 'Match is already completed'}), 400
     
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     winner_id = data.get('winner_id')
     try:
         winner_id = int(winner_id) if winner_id is not None else None
@@ -352,17 +352,18 @@ def set_display_mode():
     Body: {"mode": "scoreboard", "tournament_id": 1}
     Modes: waiting, scoreboard, bracket, winner, message
     """
-    data = request.get_json(silent=True) or {}
+    data = json_body()
     if data.get('tournament_id') is None and request.api_token.tournament_id is not None:
         data['tournament_id'] = request.api_token.tournament_id  # scoped token: its tournament
     if data.get('tournament_id') is None:
         return jsonify({'error': 'tournament_id is required'}), 400
+    tournament_id = parse_id(data.get('tournament_id'))
+    if tournament_id is None:
+        return jsonify({'error': 'Invalid tournament_id'}), 400
     # A tournament-scoped token may only point the display at its own tournament
-    if request.api_token.tournament_id is not None or 'tournament_id' in data:
-        if (err := _scope_error(data.get('tournament_id'))):
-            return err
-    tournament_id = int(data['tournament_id']) if data.get('tournament_id') is not None else None
-    if tournament_id is not None and not db.session.get(Tournament, tournament_id):
+    if (err := _scope_error(tournament_id)):
+        return err
+    if not db.session.get(Tournament, tournament_id):
         return jsonify({'error': 'Tournament not found'}), 404
     state = DisplayState.for_tournament(tournament_id)
     
@@ -394,12 +395,13 @@ def start_countdown():
     
     Body: {"tournament_id": 1, "duration": 150} (duration in seconds)
     """
-    data = request.get_json(silent=True) or {}
-    tournament_id = data.get('tournament_id')
+    data = json_body()
     duration = data.get('duration')
-    
-    if not tournament_id:
+    if data.get('tournament_id') in (None, ''):
         return jsonify({'error': 'tournament_id is required'}), 400
+    tournament_id = parse_id(data.get('tournament_id'))
+    if tournament_id is None:
+        return jsonify({'error': 'Invalid tournament_id'}), 400
     if (err := _scope_error(tournament_id)):
         return err
     

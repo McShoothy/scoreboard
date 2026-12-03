@@ -173,7 +173,9 @@
 <div class="control-panel">
     <div class="panel-title">
         <i class="bi bi-tv"></i> Connected TVs
-        <div class="screen-selector-wrapper ms-auto">
+        <!-- Hidden: every screen following this tournament shows the same thing,
+             so picking a single TV here had no effect (kept for the script's DOM lookups) -->
+        <div class="screen-selector-wrapper ms-auto d-none">
             <div class="dropdown">
                 <button class="btn btn-outline-secondary btn-sm dropdown-toggle" type="button" id="screenSelectorBtn"
                     data-bs-toggle="dropdown" aria-expanded="false">

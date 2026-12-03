@@ -11,7 +11,7 @@ from app import db, socketio
 from app.models import Match, TVSession
 from app.blueprints.auth import socket_login_required
 from app.realtime import emit_score_update
-from app.utils import parse_score
+from app.utils import parse_score, parse_id
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +31,16 @@ def handle_disconnect():
     logger.debug('Client disconnected')
 
 
+def _code(data, key):
+    """A TV code from a socket payload; '' for anything malformed."""
+    value = (data if isinstance(data, dict) else {}).get(key)
+    return value.strip().upper()[:6] if isinstance(value, str) else ''
+
+
 @socketio.on('join_tv')
 def handle_join_tv(data):
     """TV joins its own room for targeted updates."""
-    code = data.get('code', '').upper()
+    code = _code(data, 'code')
     if code:
         join_room(f'tv_{code}')
         logger.info(f'TV {code} joined room')
@@ -47,7 +53,7 @@ def handle_join_tv(data):
 @socketio.on('leave_tv')
 def handle_leave_tv(data):
     """TV leaves its room."""
-    code = data.get('code', '').upper()
+    code = _code(data, 'code')
     if code:
         leave_room(f'tv_{code}')
         logger.info(f'TV {code} left room')
@@ -56,7 +62,7 @@ def handle_leave_tv(data):
 @socketio.on('join_tournament')
 def handle_join_tournament(data):
     """Join a tournament room."""
-    tournament_id = (data or {}).get('tournament_id')
+    tournament_id = (data if isinstance(data, dict) else {}).get('tournament_id')
     if tournament_id is None:
         return
     room = f"tournament_{tournament_id}"
@@ -93,9 +99,11 @@ def start_countdown(tournament_id, duration):
 @socket_login_required
 def handle_start_countdown(data):
     """Start the 3-2-1 countdown and match clock on a tournament's monitors."""
-    data = data or {}
+    data = data if isinstance(data, dict) else {}
     try:
-        tournament_id = int(data.get('tournament_id'))
+        tournament_id = parse_id(data.get('tournament_id'))
+        if tournament_id is None:
+            raise ValueError
     except (TypeError, ValueError):
         return
     start_countdown(tournament_id, data.get('timer_duration'))
@@ -105,7 +113,7 @@ def handle_start_countdown(data):
 @socket_login_required
 def handle_score_update(data):
     """Handle score update from iPad."""
-    match_id = (data or {}).get('match_id')
+    match_id = parse_id((data if isinstance(data, dict) else {}).get('match_id'))
     match = db.session.get(Match, match_id) if match_id else None
     if match:
         try:
@@ -126,10 +134,12 @@ def handle_winner_pending(data):
     it from an active TV session or an admin, for a real, unfinished match."""
     if 'admin_id' not in session and not _tv_session():
         return
-    data = data or {}
+    data = data if isinstance(data, dict) else {}
     try:
-        match = db.session.get(Match, int(data.get('match_id')))
-        winner_id = int(data.get('winner_id'))
+        match_id, winner_id = parse_id(data.get('match_id')), parse_id(data.get('winner_id'))
+        if match_id is None or winner_id is None:
+            raise ValueError
+        match = db.session.get(Match, match_id)
     except (TypeError, ValueError):
         return
     if not match or match.is_completed or winner_id not in (match.team1_id, match.team2_id):
@@ -147,22 +157,25 @@ def handle_winner_pending(data):
     })
 
 
-@socketio.on('tv_command')
+@socketio.on('controller_ping')
 @socket_login_required
-def handle_tv_command(data):
-    """Send a command to a specific TV by code."""
-    tv_code = data.get('tv_code', '').upper()
-    command = data.get('command', {})
-    if tv_code:
-        emit('display_update', command, to=f'tv_{tv_code}')
-        logger.info(f'Sent command to TV {tv_code}: {command}')
+def handle_controller_ping(data):
+    """A logged-in controller (iPad) has this screen in its list: tell the
+    screen so it hides its pairing badge. Carries no display state."""
+    code = str((data if isinstance(data, dict) else {}).get('code', '')).upper()
+    if not code or not TVSession.query.filter_by(code=code, is_active=True).first():
+        return
+    socketio.emit('controller_connected', {
+        'code': code,
+        'admin': session.get('admin_username', 'Unknown'),
+    }, room=f'tv_{code}')
 
 
 @socketio.on('refresh_tv')
 @socket_login_required
 def handle_refresh_tv(data):
     """Send refresh command to a specific TV."""
-    tv_code = data.get('tv_code', '').upper()
+    tv_code = _code(data, 'tv_code')
     if tv_code:
         emit('refresh_display', {}, to=f'tv_{tv_code}')
         logger.info(f'Refresh sent to TV {tv_code}')
@@ -172,5 +185,5 @@ def handle_refresh_tv(data):
 @socket_login_required
 def handle_refresh_display(data=None):
     """Reload monitors: one tournament's (tournament_id) or all of them."""
-    tournament_id = (data or {}).get('tournament_id')
+    tournament_id = (data if isinstance(data, dict) else {}).get('tournament_id')
     socketio.emit('refresh_display', {'tournament_id': tournament_id})

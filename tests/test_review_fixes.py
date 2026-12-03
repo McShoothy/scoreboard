@@ -39,9 +39,10 @@ class TestMonitorPermissions:
         client.get(f'/display/live/{tid}')
         for body in ({'mode': 'message', 'custom_message': 'HACKED', 'tournament_id': tid},
                      {'mode': 'winner', 'tournament_id': tid},
-                     {'mode': 'scoreboard', 'tournament_id': tid, 'theme': 'neon'},
-                     {'mode': 'scoreboard'}):
+                     {'mode': 'scoreboard', 'tournament_id': tid, 'theme': 'neon'}):
             assert client.post('/api/display/mode', json=body).status_code == 403, body
+        # Without a tournament the request is rejected before anything else
+        assert client.post('/api/display/mode', json={'mode': 'scoreboard'}).status_code == 400
 
     def test_tv_cannot_touch_another_tournament(self, app, client):
         with app.app_context():
