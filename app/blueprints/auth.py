@@ -397,7 +397,11 @@ def pair_tv(code):
     tv_session = TVSession.query.filter_by(code=code.upper(), is_active=True).first()
     logger.info(f"Pairing attempt for code: {code.upper()}, found session: {tv_session}")
     if tv_session:
+        # Same as pairing by typing the code on /input
         session['tv_code'] = tv_session.code
+        tv_codes = session.get('tv_codes', [])
+        if tv_session.code not in tv_codes:
+            session['tv_codes'] = tv_codes + [tv_session.code]
 
         # Notify the TV that a controller has connected
         logger.info(f"Emitting controller_connected to room: tv_{tv_session.code}")
@@ -406,9 +410,8 @@ def pair_tv(code):
             'admin': session.get('admin_username', 'Unknown')
         }, room=f'tv_{tv_session.code}')
 
-        # Redirect to iPad control for this TV's tournament
-        if tv_session.tournament_id:
-            return redirect(url_for('input.input_ipad', tournament_id=tv_session.tournament_id))
-        return redirect(url_for('input.input_index'))
+        # The input page asks which tournament this TV shows (or keeps the
+        # one it shows and opens its iPad controls)
+        return redirect(url_for('input.input_index', pair=tv_session.code))
     flash('Invalid TV code', 'error')
     return redirect(url_for('input.input_index'))

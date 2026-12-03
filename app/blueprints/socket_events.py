@@ -10,7 +10,7 @@ from flask_socketio import emit, join_room, leave_room
 from app import db, presence, socketio
 from app.models import DisplayState, Match, Tournament, TVSession, as_utc, utc_now
 from app.blueprints.auth import socket_login_required
-from app.realtime import emit_score_update
+from app.realtime import emit_display_update, emit_score_update
 from app import audit, scoring
 from app.utils import parse_id
 
@@ -95,7 +95,13 @@ def _tv_session():
 
 
 def start_countdown(tournament_id, duration):
-    """Record the match clock on the server and tell every monitor."""
+    """Record the match clock on the server and tell every monitor.
+
+    The display mode becomes 'countdown' in the same commit as the clock, so
+    the screens can never be left on "Get ready" without a clock (the iPad
+    used to set the mode with a separate request that could succeed while
+    the start itself was refused). Monitors switch the mode to 'scoreboard'
+    when their 3-2-1 is over."""
     tournament = db.session.get(Tournament, tournament_id)
     if not tournament:
         return False
@@ -106,6 +112,7 @@ def start_countdown(tournament_id, duration):
     duration = max(1, min(duration, 24 * 3600))
     state = DisplayState.for_tournament(tournament_id)
     state.start_timer(duration, lead_seconds=COUNTDOWN_LEAD_SECONDS)
+    state.mode = 'countdown'
     current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
     if current:
         state.match_id = current.id  # the clock belongs to this match
@@ -117,6 +124,9 @@ def start_countdown(tournament_id, duration):
     db.session.commit()
     presence.note_activity(tournament_id)
     socketio.emit('start_countdown', {'tournament_id': tournament_id, 'timer_duration': duration})
+    # The mode and the new clock for every screen and iPad (after
+    # start_countdown, so a monitor already playing the 3-2-1 keeps it)
+    emit_display_update(state)
     return duration
 
 

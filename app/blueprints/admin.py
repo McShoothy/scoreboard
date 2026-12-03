@@ -466,7 +466,13 @@ def swiss_next_round(tournament_id):
         flash('Only Swiss tournaments have additional rounds', 'error')
         return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
 
+    was_finished = tournament.status == 'completed' or tournament.current_phase == 'completed'
     ok, message = create_next_swiss_round(tournament_id, commit=False)
+    if ok and was_finished:
+        # It had been finished: another round means it goes on
+        tournament.status = 'in_progress'
+        tournament.current_phase = 'group'
+        message += ' (the tournament is running again)'
     flash(message, 'success' if ok else 'error')
     if ok:
         new_round = db.session.query(db.func.max(Match.round_number)) \
@@ -479,6 +485,62 @@ def swiss_next_round(tournament_id):
         if current:
             emit_current_match_changed(current)
     return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
+
+
+@admin.route('/tournaments/<int:tournament_id>/finish', methods=['POST'])
+@login_required
+def finish_tournament(tournament_id):
+    """End a Swiss tournament after its last round (Swiss has no fixed number
+    of rounds, so it never ends by itself). Every match must be finished.
+    The TVs then show the final standings and the champion, the iPads say
+    the tournament is complete, and the health page lists it as finished.
+    'Next Swiss Round' still works afterwards and reopens it."""
+    tournament = db.get_or_404(Tournament, tournament_id)
+    back = redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
+    if tournament.format != 'swiss':
+        flash('Only Swiss tournaments are finished by hand; the others end with their last match',
+              'error')
+        return back
+    if tournament.status == 'completed':
+        flash(f'"{tournament.name}" is already finished', 'info')
+        return back
+    matches = Match.query.filter_by(tournament_id=tournament_id).all()
+    if not matches:
+        flash('This tournament has not started yet', 'error')
+        return back
+    open_count = sum(1 for m in matches if not m.is_completed)
+    if open_count:
+        flash(f'{open_count} match{"es are" if open_count != 1 else " is"} not finished yet. '
+              'Finish this round first, then finish the tournament.', 'error')
+        return back
+
+    state = DisplayState.for_tournament(tournament_id)
+    display_before = audit.display_snapshot(state)
+    tournament.status = 'completed'
+    tournament.current_phase = 'completed'
+    Match.query.filter_by(tournament_id=tournament_id, is_current=True).update({'is_current': False})
+    # The screens go to the end screen (champion and final standings)
+    state.mode = 'waiting'
+    state.clear_timer()
+    state.match_id = None
+    rounds = max(m.round_number for m in matches)
+    from app.tournament_state import outcome
+    db.session.flush()
+    result = outcome(tournament)
+    champion = result.get('champion')
+    audit.record('tournament.finish',
+                 f'Tournament "{tournament.name}" finished after round {rounds}'
+                 + (f': champion {champion["name"]}' if champion else ''),
+                 tournament_id=tournament_id,
+                 details={'rounds': rounds, 'champion_id': champion['id'] if champion else None})
+    audit.record_display_change(state, display_before)
+    db.session.commit()
+    emit_bracket_update(tournament_id)
+    emit_display_update(state)
+    flash(f'"{tournament.name}" is finished. '
+          + (f'Champion: {champion["name"]}. ' if champion else (result.get('message') or '') + ' ')
+          + 'The TVs show the final standings.', 'success')
+    return back
 
 
 # ==================== Match editor ====================
@@ -1143,8 +1205,9 @@ def _announce_team_change(team):
         (Match.team1_id == team.id) | (Match.team2_id == team.id)).distinct()}
     if team.tournament_id:
         tournament_ids.add(team.tournament_id)
-        socketio.emit('team_updated', {'tournament_id': team.tournament_id, 'team': team.to_dict()})
     for tid in tournament_ids:
+        # TVs and iPads showing this team update its name
+        socketio.emit('team_updated', {'tournament_id': tid, 'team': team.to_dict()})
         emit_bracket_update(tid)
         current = Match.query.filter_by(tournament_id=tid, is_current=True).first()
         if current and team.id in (current.team1_id, current.team2_id):

@@ -182,8 +182,9 @@ def outcome(tournament):
         message = 'Not started yet – start the tournament from its Registrations page in Admin'
         display_message = 'Tournament starts soon'
     elif waiting_for == 'next_swiss_round':
-        message = (f'Round {last_round} finished – an admin must generate the next Swiss round '
-                   '(Admin > tournament > Next Swiss Round)')
+        message = (f'Round {last_round} finished – an admin must pair the next Swiss round, or end '
+                   'the tournament after this round (Admin > tournament > Next Swiss Round or '
+                   'Finish tournament)')
         display_message = f'Round {last_round} complete – next round coming up'
     elif waiting_for == 'playoff_seeding':
         message = ('Group stage finished – an admin must start the playoffs '

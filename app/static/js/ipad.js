@@ -18,6 +18,8 @@
     let team2Score = PAGE.team2Score;
     let currentMode = 'scoreboard';
     let pendingWinner = null;
+    // An admin deleted this tournament (socket 'tournament_deleted')
+    let deleted = false;
 
     // ==================== Status banner and messages ====================
     // One persistent banner for "offline" / "logged out", and a short toast
@@ -669,6 +671,35 @@
         applyDisplayState(data);
     });
 
+    // An admin deleted this tournament: nothing here can be saved any more
+    socket.on('tournament_deleted', function (data) {
+        if (!data || Number(data.tournament_id) !== tournamentId) return;
+        tournamentDeleted();
+    });
+
+    // A team was renamed (or its players changed): show the new names
+    socket.on('team_updated', function (data) {
+        if (!data || Number(data.tournament_id) !== tournamentId || !data.team) return;
+        const team = data.team;
+        const id = Number(team.id);
+        [[team1Id, 1], [team2Id, 2]].forEach(([teamId, n]) => {
+            if (teamId == null || Number(teamId) !== id) return;
+            if (n === 1) team1Name = team.name; else team2Name = team.name;
+            document.getElementById('team' + n + '-name').textContent = team.name;
+            document.getElementById('team' + n + '-players').textContent = playersText(team);
+            document.getElementById('win-btn-' + n).textContent = team.name + ' Wins';
+            if (pendingWinner && pendingWinner.winner_id === teamId) pendingWinner.winner_name = team.name;
+        });
+        updateModeInfo();
+    });
+
+    // Results, a new Swiss round, playoffs or "Finish tournament": the
+    // tournament may be complete now, or waiting for a next step
+    socket.on('bracket_update', function (data) {
+        if (!data || Number(data.tournament_id) !== tournamentId) return;
+        loadOutcome();
+    });
+
     socket.on('start_countdown', function (data) {
         if (!data || Number(data.tournament_id) !== tournamentId) return;
         // Show the clock at once; the server's exact start follows
@@ -805,12 +836,35 @@
         return m ? (/[.!?]$/.test(m) ? m : m + '.') + ' ' : '';
     }
 
+    // 'Ann & Bob', 'Ann' or '' (never a lone '&')
+    function playersText(team) {
+        if (!team) return '';
+        if (typeof team.players === 'string') return team.players;
+        return [team.player1, team.player2]
+            .map(p => (typeof p === 'string' ? p.trim() : ''))
+            .filter(Boolean)
+            .join(' & ');
+    }
+
+    function tournamentDeleted() {
+        deleted = true;
+        currentMatchId = null;
+        pendingWinner = null;
+        hideConfirmation();
+        clearClock();
+        renderOutcome();
+        // Every control would only answer "not found" now
+        document.querySelectorAll('button').forEach(b => { b.disabled = true; });
+        document.querySelectorAll('.mode-btn').forEach(b => b.classList.add('disabled'));
+    }
+
     function renderOutcome() {
         const banner = document.getElementById('tournament-banner');
         const title = document.getElementById('tournament-banner-title');
         const text = document.getElementById('tournament-banner-text');
         const finished = tournamentFinished();
         const champion = finished && outcome.champion ? outcome.champion : null;
+        const link = document.getElementById('tournament-banner-link');
 
         // The champion screen button
         const winnerBtn = document.getElementById('mode-winner');
@@ -821,7 +875,16 @@
             winnerBtn.classList.add('d-none');
         }
 
-        if (finished) {
+        if (deleted) {
+            banner.classList.remove('d-none', 'tournament-finished');
+            title.textContent = 'This tournament was deleted';
+            text.textContent = 'Nothing can be scored here any more. Go back and pick another tournament.';
+            if (link) {
+                link.href = '/input/';
+                link.textContent = 'Back to the tournament list';
+            }
+            winnerBtn.classList.add('d-none');
+        } else if (finished) {
             banner.classList.remove('d-none');
             banner.classList.add('tournament-finished');
             title.textContent = 'Tournament complete' + (champion ? ' – Champion: ' + champion.name : '');
@@ -849,7 +912,7 @@
         }
 
         // Nothing to start or win without a current match
-        const noMatch = finished || !currentMatchId;
+        const noMatch = deleted || finished || !currentMatchId;
         ['start-match-btn', 'win-btn-1-wrap', 'win-btn-2-wrap', 'switch-sides-btn'].forEach(id => {
             document.getElementById(id).disabled = noMatch;
         });
@@ -886,28 +949,31 @@
         const seconds = parseInt(document.getElementById('timer-seconds').value) || 0;
         const timerDuration = minutes * 60 + seconds || PAGE.timerDuration;
 
+        if (loggedOut) {
+            showConnBanner();
+            showToast('Start NOT sent: you are logged out. Log in again.');
+            return;
+        }
+        if (!isConnected()) {
+            // A start sent while offline would go out later, by surprise
+            setOffline(true);
+            showToast('Offline: Start was NOT sent. Tap Start again when the red bar is gone.');
+            return;
+        }
+
+        // One request: the server starts the clock and switches the screens
+        // to the 3-2-1 together (display_update tells this iPad the mode)
         startBusy = true;
-        apiFetch('/api/display/mode', {
-            method: 'POST',
-            body: { mode: 'countdown', tournament_id: tournamentId },
-        }).then(res => {
-            if (!res.ok) {
-                startBusy = false;
-                showToast(failureText(res, 'Start'));
-                return;
+        emitWithAck('start_countdown', { tournament_id: tournamentId, timer_duration: timerDuration }, (err, ack) => {
+            startBusy = false;
+            if (err) {
+                showToast('The start was not confirmed by the server. Check the TV; tap Start again if it shows no 3-2-1.');
+            } else if (ack && ack.ok === false) {
+                if (ack.code === 'auth') setLoggedOut();
+                showToast('Start NOT sent: ' + (ack.error || 'the server refused it').replace(/\.+$/, '') +
+                          '. The TVs were not changed.');
+                loadDisplayState();
             }
-            emitWithAck('start_countdown', { tournament_id: tournamentId, timer_duration: timerDuration }, (err, ack) => {
-                startBusy = false;
-                if (err) {
-                    showToast('The start was not confirmed by the server. Check the TV; tap Start again if it shows no 3-2-1.');
-                } else if (ack && ack.ok === false) {
-                    if (ack.code === 'auth') setLoggedOut();
-                    showToast('Start NOT sent: ' + (ack.error || 'the server refused it') + '.');
-                }
-            });
-            currentMode = 'scoreboard';
-            updateModeButtons();
-            document.getElementById('current-mode-badge').textContent = 'Live Scoreboard';
         });
     }
 
@@ -1192,7 +1258,9 @@
 
         let mode = null;
         let text = '';
-        if (tournamentFinished() && outcome.champion) {
+        if (deleted) {
+            mode = null;  // nothing to show any more
+        } else if (tournamentFinished() && outcome.champion) {
             mode = 'winner';
             text = 'Tournament complete – show the champion on the TVs';
         } else if (!currentMatchId) {

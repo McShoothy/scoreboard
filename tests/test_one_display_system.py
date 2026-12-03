@@ -268,16 +268,19 @@ class TestIpadWithoutPairedTVs:
         assert page['alerts'] == []
         assert not [f for f in page['fetches'] if '/control' in f['url']]
         sent = [f for f in page['fetches'] if f['method'] == 'POST' and f['url'].startswith('/api/display/')]
+        # Start is one socket event: the server sets the countdown mode itself
         assert [(f['url'], f['body'].get('mode')) for f in sent] == [
             ('/api/display/mode', 'bracket'), ('/api/display/mode', 'message'),
-            ('/api/display/theme', None), ('/api/display/mode', 'countdown')]
+            ('/api/display/theme', None)]
         assert all(f['body']['tournament_id'] == tid for f in sent)
-        assert any(name == 'start_countdown' and payload['tournament_id'] == tid
-                   for name, payload in page['emits'])
+        starts = [payload for name, payload in page['emits'] if name == 'start_countdown']
+        assert len(starts) == 1 and starts[0]['tournament_id'] == tid
 
         # Replay the iPad's requests: they all succeed and reach the screen
         for f in sent:
             assert authenticated_client.post(f['url'], json=f['body']).status_code == 200, f
+        ipad = socketio.test_client(app, flask_test_client=authenticated_client)
+        assert ipad.emit('start_countdown', starts[0], callback=True)['ok'] is True
         modes = [u['mode'] for u in tv.events('display_update')]
         assert modes == ['bracket', 'message', 'countdown']
         assert [t['theme'] for t in tv.events('theme_change')] == ['neon']

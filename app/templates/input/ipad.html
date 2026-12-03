@@ -24,8 +24,8 @@
         <strong>{{ tournament.name }}</strong>
         <span class="ms-2 badge bg-secondary" id="current-mode-badge">Loading...</span>
     </div>
-    <a href="{{ url_for('display.display_live', tournament_id=tournament.id) }}" target="_blank"
-        class="btn btn-sm btn-outline-warning">
+    <a href="{{ url_for('display.display_live', tournament_id=tournament.id, view=1) }}" target="_blank"
+        class="btn btn-sm btn-outline-warning" title="Preview the TV page (not counted as a TV)">
         <i class="bi bi-tv"></i>
     </a>
 </div>
@@ -34,7 +34,8 @@
 <div class="tournament-banner {% if current_match %}d-none{% endif %}" id="tournament-banner">
     <div class="tournament-banner-title" id="tournament-banner-title">No match is being played</div>
     <div class="tournament-banner-text" id="tournament-banner-text">Pick a match under "Select Match", or open the Admin page to start the next round.</div>
-    <a href="{{ url_for('admin.view_tournament', tournament_id=tournament.id) }}" class="btn btn-sm btn-outline-light mt-2">
+    <a href="{{ url_for('admin.view_tournament', tournament_id=tournament.id) }}" class="btn btn-sm btn-outline-light mt-2"
+        id="tournament-banner-link">
         <i class="bi bi-gear me-1"></i>Open Admin page
     </a>
 </div>

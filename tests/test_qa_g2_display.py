@@ -510,7 +510,7 @@ class TestLivePage:
     def test_deleted_tournament_goes_back_to_pairing(self, tmp_path):
         out = run_live(tmp_path, [['timers']], {'/api/display/state': {'__status': 404, 'error': 'Tournament not found'}})
         assert out['activeViews'] == ['view-message']
-        assert 'no longer available' in _texts(out)['message-text']
+        assert 'was deleted' in _texts(out)['message-text']
         assert out['location'] == '/display/'
 
     def test_badge_hides_when_a_controller_is_online(self, tmp_path):

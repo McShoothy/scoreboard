@@ -4,6 +4,9 @@
 
 {% block navbar %}{% endblock %}
 
+{# The messages are shown inside the login card (below), not above it #}
+{% block flashes %}{% endblock %}
+
 {% block extra_css %}
 <style>
     body {
@@ -17,6 +20,7 @@
     .login-container {
         width: 100%;
         max-width: 400px;
+        margin: 0 auto;  /* centred inside base.html's <main class="container"> */
     }
 
     .login-card {
@@ -66,6 +70,15 @@
         background: #e55f00;
     }
 
+    .alert-note {
+        background: rgba(13, 202, 240, 0.12);
+        border: 1px solid rgba(13, 202, 240, 0.4);
+        color: #9eeaf9;
+        padding: 0.75rem 1rem;
+        border-radius: 8px;
+        margin-bottom: 1rem;
+    }
+
     .alert-error {
         background: rgba(220, 53, 69, 0.2);
         border: 1px solid rgba(220, 53, 69, 0.5);
@@ -92,9 +105,15 @@
         {% with messages = get_flashed_messages(with_categories=true) %}
         {% if messages %}
         {% for category, message in messages %}
+        {% if category == 'error' %}
         <div class="alert-error">
             <i class="bi bi-exclamation-circle me-2"></i>{{ message }}
         </div>
+        {% else %}
+        <div class="alert-note">
+            <i class="bi bi-info-circle me-2"></i>{{ message }}
+        </div>
+        {% endif %}
         {% endfor %}
         {% endif %}
         {% endwith %}

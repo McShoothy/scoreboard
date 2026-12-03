@@ -103,10 +103,31 @@ def display_scoreboard(tournament_id):
     return render_template('display/scoreboard.html', tournament=tournament, current_match=current_match)
 
 
+def _viewer_request():
+    """?view=1: a spectator watching (links on the public pages). Such a page
+    is not an event TV: it gets no TV session, so it is not counted on the
+    health page, not offered in the iPad's TV list and has no pairing code."""
+    return (request.args.get('view') or '').strip().lower() in ('1', 'true', 'yes')
+
+
+@display.route('/watch')
+def display_watch():
+    """Public page: pick a tournament to watch (spectators), or set this
+    browser up as an event TV (the pairing screen)."""
+    tournaments = Tournament.query.filter_by(is_active=True).order_by(Tournament.id.desc()).all()
+    order = {'in_progress': 0, 'ready': 1, 'registration': 2, 'completed': 3}
+    tournaments.sort(key=lambda t: order.get(t.status, 4))
+    return render_template('display/watch.html', tournaments=tournaments)
+
+
 @display.route('/live/<int:tournament_id>')
 def display_live(tournament_id):
-    """Dynamic TV display controlled by iPad remote."""
+    """Dynamic TV display controlled by iPad remote. With ?view=1 the same
+    page for a spectator (no TV session, see _viewer_request)."""
     tournament = db.get_or_404(Tournament, tournament_id)
+    if _viewer_request():
+        return render_template('display/live.html', tournament=tournament, tv_session=None,
+                               qr_code=None, pair_url=None, viewer=True)
     
     # Create or get TV session
     tv_session_id = session.get('tv_session_id')

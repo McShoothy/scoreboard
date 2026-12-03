@@ -42,6 +42,15 @@
     .tv-assign-select {
         max-width: 220px;
     }
+    /* A dark card (Bootstrap's light alert left this page's light text unreadable) */
+    .pair-banner {
+        background: #2a2416;
+        border: 2px solid #ffc107;
+        color: #fff3cd;
+    }
+    .pair-banner h5 {
+        color: #ffd43b;
+    }
     .pair-banner .tv-code {
         color: inherit;
     }
@@ -110,8 +119,15 @@
 <div class="alert alert-warning pair-banner mb-4" id="pair-banner">
     <h5 class="mb-2"><i class="bi bi-tv me-2"></i>TV <span class="tv-code">{{ pair_tv.code }}</span> is paired.
         {% if pair_tv.tournament %}It shows {{ pair_tv.tournament.name }}.{% else %}It shows no tournament yet.{% endif %}</h5>
+    {% if pair_tv.tournament %}
+    <p class="mb-2">
+        <a class="btn btn-success" href="{{ url_for('input.input_ipad', tournament_id=pair_tv.tournament.id) }}">
+            <i class="bi bi-tablet me-1"></i>Keep {{ pair_tv.tournament.name }}: open its iPad controls
+        </a>
+    </p>
+    {% endif %}
     {% if tournaments %}
-    <p class="mb-2">Choose what it shows:</p>
+    <p class="mb-2">{% if pair_tv.tournament %}Or move it to another tournament:{% else %}Choose what it shows:{% endif %}</p>
     <div class="d-flex flex-wrap gap-2">
         {% for t in tournaments %}
         <button type="button" class="btn btn-ru" onclick="assignTVTo('{{ pair_tv.code }}', {{ t.id }}, true)">

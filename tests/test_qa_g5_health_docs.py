@@ -110,7 +110,7 @@ class TestBreaksBetweenStages:
         assert card['phase'] == 'between_rounds'
         assert card['status'] == 'amber'
         step = ("Swiss Open: Swiss round 1 is complete. Press 'Next Swiss Round' on its "
-                "Manage page (ignore this if that was the last round)")
+                "Manage page, or 'Finish tournament' if that was the last round")
         assert card['warnings'][0] == step and step in data['warnings']
         # the TV check still runs during the break (amber, not an alarm)
         assert 'Swiss Open is running but no TV is connected' in card['warnings']

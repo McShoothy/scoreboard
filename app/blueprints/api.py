@@ -99,14 +99,19 @@ def complete_match(match_id):
     # row, which must not split the result from its audit entries
     state = DisplayState.for_tournament(match.tournament_id)
     display_before = audit.display_snapshot(state)
+    # A result for some other match (e.g. from the match list) while another
+    # match is live must not stop that match's clock or its scoreboard
+    is_live = match.is_current or not Match.query.filter_by(
+        tournament_id=match.tournament_id, is_current=True).first()
     try:
-        next_current = complete_match_with_winner(match, winner_id)
+        next_current = complete_match_with_winner(match, winner_id, stop_clock=is_live)
     except MatchAlreadyCompleted:
         return jsonify({'error': 'Match is already completed'}), 409
     audit.record_match_completed(match)
-    # Monitors go back to the "next match" screen (same commit as the result)
-    state.mode = 'waiting'
-    audit.record_display_change(state, display_before)
+    if is_live:
+        # Monitors go back to the "next match" screen (same commit as the result)
+        state.mode = 'waiting'
+        audit.record_display_change(state, display_before)
     db.session.commit()
     
     emit_match_complete(match, next_current)

@@ -313,8 +313,8 @@ def build_health():
                     phase = 'running'
                 if phase == 'between_rounds':
                     amber.append(f"{t.name}: Swiss round {max(rounds.get(t.id) or [0])} is complete. "
-                                 f"Press 'Next Swiss Round' on its Manage page "
-                                 f"(ignore this if that was the last round)")
+                                 f"Press 'Next Swiss Round' on its Manage page, "
+                                 f"or 'Finish tournament' if that was the last round")
                 elif phase == 'between_phases':
                     amber.append(f"{t.name}: the group stage is complete. "
                                  f"Press 'Advance Top 4 to Playoffs' on its Manage page")

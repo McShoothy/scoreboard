@@ -25,7 +25,8 @@ A real-time tournament management system for competitive events. Supports multip
 - Double Elimination (full losers bracket, grand final and bracket reset)
 - Round Robin
 - Round Robin with Playoffs (top 4 into semifinals; needs at least 4 teams)
-- Swiss System (rounds are paired by record, avoiding rematches: **Next Swiss Round** in the admin view)
+- Swiss System (rounds are paired by record, avoiding rematches: **Next Swiss Round** in the admin view;
+  Swiss has no fixed number of rounds, so end it with **Finish tournament** after the last one)
 
 ### Real-Time Display
 - TV-optimized display modes (scoreboard, bracket, countdown)
@@ -34,11 +35,16 @@ A real-time tournament management system for competitive events. Supports multip
 - A TV that reloads (or a new TV) picks up the current match, score, mode and running clock
 - Multiple theme options (dark, hacker, neon, princess)
 - QR code pairing for controllers
+- Spectators watch from **Display** (`/display/watch`); those pages are not counted as event TVs
 
 ### Score Input
 - iPad-optimized touch interface
 - One iPad drives every TV of its tournament (no TV needs to be paired for that)
-- Timer countdown with customizable duration
+- Each tap is sent as +1 / −1 and confirmed by the server: taps from two iPads add up, and a
+  tap that was not saved (offline, logged out, match already finished) is shown as such
+- Timer countdown with customizable duration, overtime (next point wins) when level at time-up
+- **Undo last result**, team **Withdraw** (remaining matches forfeited) and team **Edit**
+  (rename; TVs and iPads update) during the event
 
 ### Team Registration
 - Public registration with tournament codes
@@ -153,10 +159,13 @@ Access at `/admin` after logging in.
 - Manage API tokens
 
 ### Match Control
-- Edit match scores
-- Force complete matches
-- Reset match state
-- Swap teams
+- Edit match scores and teams, complete a match with a chosen winner, make a match the live one
+- Reset a match to 0–0 (a finished one is pulled back out of the bracket)
+- Swap teams (iPad **Switch sides**)
+- Withdraw a team (Registrations / **Teams & check-in** page): its remaining matches are
+  forfeited to the opponent
+- Delete a tournament: a running one asks you to type its name; its open TVs show "This
+  tournament was deleted" and go back to the pairing screen, its iPads say so too
 
 ---
 
@@ -206,10 +215,13 @@ TVs show a tournament's live page, `/display/live/<tournament id>` (see
 | Bracket | **Bracket** button: the tournament bracket, updates live |
 | Message | **Message** button: your text (or a quick message such as "Break") |
 | Countdown | **Start Match (3-2-1)**: the 3-2-1, then the scoreboard with the clock running |
-| Winner | Shown automatically when a match is decided (the iPad has no Winner button; the TV Remote page `/input/tournament/<id>/remote` has one) |
+| Match winner | Shown automatically when a match is decided, then the next match |
+| Champion | Shown automatically when the tournament is decided (the final, the last round-robin match, or **Finish tournament** for Swiss), with the final standings for group formats. When the tournament is complete the iPad shows "Tournament complete – Champion: …" and a **Champion** button to show it again |
 
-Spectators' phones: share the read-only bracket page `/display/bracket/<tournament id>`.
-It does not count as a TV on the Health page.
+Spectators: send them to **Display** in the menu (`/display/watch`): it lists the tournaments
+and opens their live page in watch-only mode (`/display/live/<id>?view=1`). The read-only
+bracket page `/display/bracket/<tournament id>` works too. Neither counts as a TV on the
+Health page or shows up in the iPad's TV list.
 
 Every TV following a tournament shows that tournament's display state (mode, message,
 winner, theme, match clock). There is no per-TV display state: changing the mode from the
@@ -220,7 +232,10 @@ tournament's TVs at once. The internal display endpoints (`/api/display/mode`,
 A TV is just a device with a 6-character code. Pairing (entering the code on the iPad, the
 QR code, or **Discover**) only assigns the TV to a tournament and sends it to
 `/display/live/<tournament id>`; `POST /api/tv/<code>/control` accepts
-`{"tournament_id": N, "redirect_to_live": true}` and nothing else.
+`{"tournament_id": N, "redirect_to_live": true}` and nothing else. A TV that already shows
+another tournament is only moved after you confirm it. Scanning a TV's QR code with a
+logged-in phone or iPad opens **Input** with that TV at the top: pick the tournament it should
+show (or keep its tournament and open its iPad controls).
 
 TV screens don't need to log in. They can only report that their 3-2-1 countdown finished
 and that the match clock ran out (which asks the iPad to confirm the winner); every other
@@ -237,36 +252,51 @@ Open the tournament in **Admin → Tournaments**. Its page has the two buttons y
 2. **iPad Input** opens the iPad controller, `/input/tournament/<tournament id>/ipad`.
    Log in on the iPad first. (Also reachable from **Input → iPad Control**.)
 3. **Start Match (3-2-1)** starts the countdown and clock on every TV for that tournament.
-4. Tap **+ / −** for points; the TVs update instantly.
-5. When the clock runs out the iPad asks you to confirm the winner (tied: overtime).
+   If the server refuses (no match selected, logged out) the iPad says why and the TVs
+   are not changed.
+4. Tap **+ / −** for points; the TVs update instantly. A dimmed score is still being
+   saved; a red message means the tap was NOT saved.
+5. When the clock runs out the iPad asks you to confirm the winner. With level scores the
+   TVs show OVERTIME and the iPad says "Scores are level – overtime: next point wins, or
+   pick the winner"; after the golden point it asks you to confirm that team.
    **Team X Wins** ends the match at any time. The bracket advances and the TVs show
-   the winner, then the next match.
+   the winner, then the next match; after the last match, the champion.
 6. A wrong result: press **Undo last result** on the iPad. The match reopens with its
    scores so you can pick the right winner. It's refused, with the reason, once the
    bracket has moved on (the next match started, the next Swiss round or the playoffs
    were already built). Admins can also reset any match from the admin view.
 7. Swiss: when every match of a round is done, press **Next Swiss Round** on the
-   tournament page. Round Robin + Playoffs: when the group stage is done, press
-   **Advance Top 4 to Playoffs**. Health shows these breaks as "Next round?" and
-   "Seed playoffs".
+   tournament page, or **Finish tournament** after the last round (Swiss never ends by
+   itself): the TVs then show the champion and the final standings, the iPads say the
+   tournament is complete. (**Next Swiss Round** afterwards reopens it.) Round Robin +
+   Playoffs: when the group stage is done, press **Advance Top 4 to Playoffs**. Health
+   shows these breaks as "Next round?" and "Seed playoffs". Round robin and the
+   elimination formats finish by themselves with their last match.
 8. Keep **Admin → Health** open on a laptop: it shows per tournament which TVs and
    iPads are connected, the current match, the clock and warnings (e.g. a running
-   tournament with no TV). **Admin → Audit log** shows every change and who made it
+   tournament with no TV). A finished tournament stays listed there (grey) for 12 hours
+   after its last result. **Admin → Audit log** shows every change and who made it
    (score taps are hidden there unless you tick "Show score taps").
+9. A team name is wrong: **Edit** on the tournament's Registrations / Teams & check-in page
+   (also after the start); TVs and iPads show the new name at once. A team must leave:
+   **Withdraw** on the same page.
 
 ### If something goes wrong
 
 | Problem | What to do |
 |---------|------------|
-| A TV is stuck on "3 / Get Ready" or shows the wrong screen | Press **Scoreboard** (or the mode you want) on the iPad. Every TV of the tournament follows. **Refresh TV** only reloads the TV page; it does not change what the TVs show. Health warns "TVs are stuck on the 3-2-1 countdown" when this happens. |
+| A TV is stuck on "3 / Get Ready" or shows the wrong screen | Press **Scoreboard** (or the mode you want) on the iPad. Every TV of the tournament follows. **Refresh TV** only reloads the TV page; it does not change what the TVs show. Health warns "TVs are stuck on the 3-2-1 countdown" when this happens (e.g. no TV was on to finish the 3-2-1). |
+| A TV says "This tournament was deleted" | It goes back to its pairing code by itself; type that code on the right tournament's iPad page (**Add**). |
 | A TV is blank, frozen or shows "Waiting for controller" | Press **Refresh TV** on the iPad, or reload the TV's browser. It keeps its code. If it shows the pairing code again, type that code on the iPad and press **Add**. |
 | A TV shows another tournament | On the right tournament's iPad page type the TV's code, press **Add** and confirm the move. |
 | The server restarted, or the Wi-Fi dropped | TVs and the iPad reconnect by themselves within a few seconds. Then check the score and clock on **Admin → Health**; fix a score with **+ / −**. |
 | The iPad says it is logged out | Log in again, then check the score: taps made while logged out were **not** saved. |
 | A wrong result was entered | **Undo last result** on the iPad (see step 6). |
-| Health lists a TV "(phone, not a TV?)" | Someone opened the TV page on a phone. It does not count as a TV; ignore it. |
+| Health lists a TV "(phone, not a TV?)" | Someone opened the TV page on a phone. It does not count as a TV; ignore it. Send spectators to **Display** (watch-only pages) instead of the TV address. |
+| A Swiss tournament stays amber on Health after its last round | Press **Finish tournament** on its admin page. |
 | Health shows the database as TEMPORARY | The app runs on SQLite on the Heroku dyno and loses everything at the next restart. Add Heroku Postgres right away (see [Deployment](#deployment)). |
 | Nobody can log in | `flask --app run set-admin-password admin` (on Heroku: `heroku run ...`), see [First login](#first-login). |
+| "Too many failed logins. Wait …" | Logins are locked for a minute (longer if it goes on) after 5 wrong passwords from one network address. At the venue every device usually shares one address, so wait, then type the password carefully. Devices already logged in keep working. |
 
 What the Health colours mean: **red** means something is broken for the audience (a
 running tournament with no TV connected, the database is failing or temporary); **amber**
@@ -299,10 +329,15 @@ curl -X GET http://localhost:5001/ext/v1/tournament/1/current \
 | `/ext/v1/display/mode` | POST | Change TV display |
 | `/ext/v1/countdown/start` | POST | Start timer |
 
+Scores (`add-point`, `score`) are only accepted for the tournament's current, unfinished
+match, and `add-point` is atomic (points from the robot and an iPad at the same moment all count).
+
 Responses worth handling:
 - `403`: the token lacks the permission, or is scoped to a different tournament.
-- `409`: the match was already completed (e.g. two devices pressed "winner" at once).
-- `400`: invalid input, e.g. a score that isn't a whole number from 0 to 9999.
+- `409`: the match was already completed (e.g. two devices pressed "winner" at once), or a
+  score was sent for a match that is not the current one (`"code": "not_current"`).
+- `400`: invalid input, e.g. a score that isn't a whole number from 0 to 9999, or a score
+  for a finished match.
 
 ### Permission Scopes
 - `tournament:read` - Read tournament info

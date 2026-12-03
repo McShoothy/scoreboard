@@ -86,6 +86,10 @@ Content-Type: application/json
 ```
 **Scope**: `score:write`
 
+Sets the scores. `{"team1_delta": 1}` (or `-1`) changes a score instead, in one atomic step,
+like the iPad's taps. Only the tournament's current, unfinished match can be scored: a
+finished match answers `400`, any other match `409` with `"code": "not_current"`.
+
 #### Add Point
 ```http
 POST /ext/v1/match/{id}/add-point
@@ -95,7 +99,8 @@ Content-Type: application/json
 ```
 **Scope**: `score:write`
 
-Increments the score for team 1 or 2 by 1.
+Increments the score for team 1 or 2 by 1, atomically: points sent at the same moment by
+the robot and an iPad all count. Same rules as Update Score (current match only).
 
 #### Auto-Determine Winner
 ```http
@@ -201,11 +206,13 @@ print(r.json())
 {"error": "Match not found"}  // 404
 {"error": "Match is already completed"}  // 400
 {"error": "Match is already completed"}  // 409 (completed by another request at the same moment)
+{"error": "This match is no longer the current match. Reload.", "code": "not_current"}  // 409
 ```
 
 - `400`: invalid input. Scores must be whole numbers from 0 to 9999, and a winner must be one of the match's two teams.
 - `403`: the token lacks the permission, or is scoped to a different tournament.
-- `409`: two requests tried to complete the same match at the same moment; only the first one counts.
+- `409`: two requests tried to complete the same match at the same moment (only the first one
+  counts), or a score was sent for a match that is not the tournament's current match.
 
 ---
 

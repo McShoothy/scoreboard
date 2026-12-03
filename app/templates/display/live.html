@@ -172,6 +172,6 @@
 {% endblock %}
 
 {% block extra_js %}
-<script id="page-config" type="application/json">{{ { 'tournamentId': tournament.id, 'tvCode': (tv_session.code if tv_session else ""), 'timerDuration': tournament.timer_duration, 'format': tournament.format or 'single_elimination' }|tojson }}</script>
+<script id="page-config" type="application/json">{{ { 'tournamentId': tournament.id, 'tvCode': (tv_session.code if tv_session else ""), 'timerDuration': tournament.timer_duration, 'format': tournament.format or 'single_elimination', 'viewer': viewer|default(false) }|tojson }}</script>
 <script src="{{ asset_url('js/live.js') }}"></script>
 {% endblock %}

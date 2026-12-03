@@ -222,7 +222,7 @@
                         <a class="nav-link" href="/input"><i class="bi bi-tablet me-1"></i>Input</a>
                     </li>
                     <li class="nav-item">
-                        <a class="nav-link" href="/display"><i class="bi bi-tv me-1"></i>Display</a>
+                        <a class="nav-link" href="{{ url_for('display.display_watch') }}"><i class="bi bi-tv me-1"></i>Display</a>
                     </li>
                     {% if session.admin_id %}
                     <li class="nav-item">
@@ -264,6 +264,9 @@
     {% endblock %}
 
     <main class="container py-4">
+        {# Pages that show the messages themselves (login) override this block:
+           each message must appear once #}
+        {% block flashes %}
         {% with messages = get_flashed_messages(with_categories=true) %}
         {% for category, message in messages %}
         <div class="alert alert-{{ {'error': 'danger', 'message': 'info'}.get(category, category) }} alert-dismissible fade show" role="alert">
@@ -272,6 +275,7 @@
         </div>
         {% endfor %}
         {% endwith %}
+        {% endblock %}
         {% block content %}{% endblock %}
     </main>
 

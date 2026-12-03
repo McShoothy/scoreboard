@@ -605,7 +605,8 @@ class TestClock:
         assert out['confirms'] == ['The match clock is running (0:50 left). Restart the 3-2-1 and reset the clock?']
         assert not posts(out, '/api/display/mode') and not emitted(out, 'start_countdown')
         out = run(tmp_path, cfg(), [['call', 'startCountdown', []]], responses={'/api/display/state': running})
-        assert posts(out, '/api/display/mode')[0]['body'] == {'mode': 'countdown', 'tournament_id': 1}
+        # One request: the server sets the countdown mode together with the clock
+        assert not posts(out, '/api/display/mode')
         assert emitted(out, 'start_countdown') == [{'tournament_id': 1, 'timer_duration': 60}]
 
     def test_first_start_does_not_ask(self, tmp_path):
@@ -619,10 +620,11 @@ class TestClock:
         out = run(tmp_path, cfg(), [['call', 'startCountdown', []],
                                     ['ack', 'start_countdown', {'ok': False, 'code': 'auth', 'error': 'You are logged out.'}]])
         assert 'conn-auth' in el(out, 'conn-banner')['classes']
-        out = run(tmp_path, cfg(), [['call', 'startCountdown', []]],
-                  responses={'/api/display/mode': {'__status': 401, 'error': 'Authentication required'}})
-        assert not emitted(out, 'start_countdown')
-        assert 'Start NOT saved' in el(out, 'ipad-toast-text')['text']
+        out = run(tmp_path, cfg(), [['call', 'startCountdown', []],
+                                    ['ack', 'start_countdown', {'ok': False, 'code': 'invalid',
+                                                                'error': 'There is no match to start'}]])
+        assert 'Start NOT sent: There is no match to start' in el(out, 'ipad-toast-text')['text']
+        assert not posts(out, '/api/display/mode')
 
     def test_overtime_and_time_up(self, tmp_path):
         expired = state(started_ms=NOW - 70_000, duration=60)

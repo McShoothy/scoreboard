@@ -12,6 +12,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     let timerRemaining = timerDuration;
     let timerInterval = null;
     let isOvertime = false;
+    let overtimePromptTimer = null;
 
     // The server's match clock (DisplayState.timer_started_at): which one this
     // screen is running, and the server clock it was last seen with
@@ -276,15 +277,20 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     }
 
     // The tournament was deleted: say so, then go back to the pairing screen
-    // so the TV can be given another tournament
+    // so the TV can be given another tournament (a spectator's page goes back
+    // to the list of tournaments to watch)
     function tournamentGone() {
         if (tournamentGoneShown) return;
         tournamentGoneShown = true;
         stopTimer();
+        cancelWinnerScreenTimeout();
+        if (countdownInterval) clearInterval(countdownInterval);
+        countdownInterval = null;
+        countdownRunning = false;
         showView('view-message');
         hideLiveExtras();
-        setText('message-text', 'This tournament is no longer available');
-        setTimeout(() => { window.location.href = '/display/'; }, 8000);
+        setText('message-text', 'This tournament was deleted');
+        setTimeout(() => { window.location.href = tvCode ? '/display/' : '/display/watch'; }, 8000);
     }
 
     // Apply theme CSS to the page
@@ -329,9 +335,11 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             state.mode, state.custom_message, state.winner_team_id, state.theme,
             state.timer_started_at, state.timer_duration,
             m ? [m.id, m.team1 && m.team1.id, m.team2 && m.team2.id, m.team1_score, m.team2_score,
-                m.team1 && m.team1.name, m.team2 && m.team2.name] : null,
+                m.team1 && m.team1.name, m.team2 && m.team2.name, playersText(m.team1), playersText(m.team2)] : null,
             state.next_match ? [state.next_match.match_id, state.next_match.team1 && state.next_match.team1.id,
-                state.next_match.team2 && state.next_match.team2.id] : null,
+                state.next_match.team2 && state.next_match.team2.id,
+                state.next_match.team1 && state.next_match.team1.name,
+                state.next_match.team2 && state.next_match.team2.name] : null,
             state.tournament ? state.tournament.status : null,
         ]);
     }
@@ -365,6 +373,8 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         const signature = stateSignature(state);
         if (opts.quiet && signature === lastSignature) return;
         lastSignature = signature;
+        // The match this tournament is about now, whatever the mode shows
+        if (state.current_match) currentMatchId = state.current_match.id;
 
         // Apply theme if present
         if (state.theme_css) {
@@ -699,9 +709,11 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         if (isOtherTournament(data)) return;
         if (data.tournament_id != null) noteController();
         if (data.match_id !== currentMatchId) {
-            // A match in this tournament changed that we aren't showing:
-            // our view is stale (e.g. loaded before the match started), resync.
-            if (data.tournament_id != null) loadDisplayState();
+            // A match in this tournament changed that we aren't showing (an
+            // admin correcting an old result, or our view is stale): resync
+            // quietly, which redraws only if what this screen shows changed,
+            // and never over a running 3-2-1 or a result announcement
+            if (data.tournament_id != null) resyncInBackground();
             return;
         }
         {
@@ -730,22 +742,38 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             score1.textContent = data.team1_score;
             score2.textContent = data.team2_score;
 
-            // Overtime: the first point that breaks the tie wins
+            // Overtime: the first point that breaks the tie wins. Overtime
+            // lasts until the result is saved (a point taken back makes it
+            // level again, and the next point must prompt again).
             if (isOvertime && data.team1_score !== data.team2_score) {
                 console.log('Overtime winner!');
-                isOvertime = false;
                 // Show celebration briefly then ask the iPad to confirm
-                setTimeout(() => {
-                    checkAndCompleteMatch(true);
+                if (overtimePromptTimer) clearTimeout(overtimePromptTimer);
+                overtimePromptTimer = setTimeout(() => {
+                    overtimePromptTimer = null;
+                    if (isOvertime) checkAndCompleteMatch(true);
                 }, 2000);
             }
         }
     });
 
+    // Something changed that may affect this screen, but it isn't about the
+    // match shown: check quietly (only redraws when something changed)
+    function resyncInBackground() {
+        if (countdownRunning || matchWinnerShowing) return;
+        loadDisplayState({ quiet: true });
+    }
+
     socket.on('match_complete', function (data) {
         if (isOtherTournament(data)) return;
         console.log('Match complete:', data);
         noteController();
+        if (currentMatchId !== null && data.match_id != null && data.match_id !== currentMatchId) {
+            // Another match's result (an old match finished from the match
+            // list, an admin correction): the match shown and its clock go on
+            resyncInBackground();
+            return;
+        }
 
         // The match clock stops with the match
         stopTimer();
@@ -778,6 +806,9 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     // Show match winner announcement with next teams
     function showMatchWinner(winner, nextMatch) {
         cancelWinnerScreenTimeout();
+        // From now on this screen is about the next match (its result may
+        // come before this announcement is over); none left: any result counts
+        currentMatchId = nextMatch && nextMatch.match_id != null ? nextMatch.match_id : null;
         // Update winner info
         setText('match-winner-name', winner.name);
         setText('match-winner-players', playersText(winner));
@@ -802,6 +833,9 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             matchWinnerShowing = false;
             if (nextMatch) {
                 showWaitingWithNextMatch(nextMatch);
+                // ... and whatever changed meanwhile (another result, a mode)
+                lastSignature = null;
+                loadDisplayState({ quiet: true });
             } else {
                 loadDisplayState();
             }
@@ -810,6 +844,8 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
 
     // Show waiting screen with next match info
     function showWaitingWithNextMatch(nextMatch) {
+        // The match this screen is about now (its result is the next one shown)
+        if (nextMatch.match_id != null) currentMatchId = nextMatch.match_id;
         [[nextMatch.team1, 'next-team1'], [nextMatch.team2, 'next-team2']].forEach(([team, key]) => {
             setText(key + '-name', team ? team.name : 'TBD');
             setText(key + '-players', playersText(team));
@@ -868,6 +904,30 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         // running countdown finish (they reload the state themselves)
         if (matchWinnerShowing || countdownRunning) return;
         loadDisplayState();
+    });
+
+    // An admin deleted this tournament
+    socket.on('tournament_deleted', function (data) {
+        if (!data || Number(data.tournament_id) !== tournamentId) return;
+        tournamentGone();
+    });
+
+    // A team was renamed (or its players changed): show the new names
+    socket.on('team_updated', function (data) {
+        if (isOtherTournament(data) || !data || !data.team) return;
+        const team = data.team;
+        // At once where the team is on screen (also during a 3-2-1)...
+        ['team1', 'team2'].forEach(key => {
+            const nameEl = el(key + '-name');
+            if (nameEl && nameEl.dataset && String(nameEl.dataset.teamId) === String(team.id)) {
+                nameEl.textContent = team.name;
+                setText(key + '-players', playersText(team));
+                fitText(nameEl);
+            }
+        });
+        // ... then everything else (next match, standings) from the server
+        lastSignature = null;  // standings aren't in the signature: redraw
+        resyncInBackground();
     });
 
     socket.on('refresh_display', function (data) {

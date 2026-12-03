@@ -213,9 +213,20 @@
         }
     }
 
-    // Join the TV room
+    // Keep this screen listed as on (iPad TV list, /input, health page) while
+    // it waits to be paired, like the live page does
+    function sendHeartbeat() {
+        fetch('/api/tv/' + tvCode + '/heartbeat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }
+        }).catch(err => console.log('Heartbeat failed:', err));
+    }
+    setInterval(sendHeartbeat, 30000);
+
+    // Join the TV room (again after every reconnect)
     socket.on('connect', function () {
         socket.emit('join_tv', { code: tvCode });
+        sendHeartbeat();
     });
 
     // Listen for controller connection

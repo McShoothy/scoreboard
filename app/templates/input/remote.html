@@ -490,19 +490,16 @@
         const seconds = parseInt(document.getElementById('timer-seconds').value) || 0;
         const timerDuration = minutes * 60 + seconds;
         
-        // Set mode to countdown and broadcast with timer
-        fetch('/api/display/mode', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                mode: 'countdown',
-                tournament_id: tournamentId
-            })
-        }).then(() => {
-            socket.emit('start_countdown', { 
-                tournament_id: tournamentId,
-                timer_duration: timerDuration
-            });
+        // The server starts the clock and switches the screens to the 3-2-1
+        // together; a refusal (no match to start, logged out) changes nothing
+        socket.emit('start_countdown', {
+            tournament_id: tournamentId,
+            timer_duration: timerDuration
+        }, function (ack) {
+            if (ack && ack.ok === false) {
+                alert('Start NOT sent: ' + (ack.error || 'the server refused it'));
+                return;
+            }
             document.getElementById('current-mode').textContent = 'Countdown → Live Score';
         });
     }

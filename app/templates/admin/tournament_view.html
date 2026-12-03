@@ -83,11 +83,25 @@
                     style="display: inline;">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-warning" {% if swiss_open %}disabled title="Finish every match of this round first"{% endif %}
-                        onclick="return confirm({{ ('Pair Swiss round ' ~ swiss_next ~ ' from the current standings? Check the results first: pairings cannot be undone (an admin can still correct an earlier result).')|tojson|forceescape }})">
+                        onclick="return confirm({{ (('This tournament is finished: pairing another round reopens it. ' if tournament.status == 'completed' else '') ~ 'Pair Swiss round ' ~ swiss_next ~ ' from the current standings? Check the results first: pairings cannot be undone (an admin can still correct an earlier result).')|tojson|forceescape }})">
                         <i class="bi bi-shuffle me-1"></i>Next Swiss Round
                     </button>
                     {% if swiss_open %}<small class="text-muted ms-2">{{ swiss_open }} match{{ 'es' if swiss_open != 1 else '' }} left in this round</small>{% endif %}
                 </form>
+                {% if tournament.status == 'completed' %}
+                <span class="badge bg-success fs-6 ms-2"><i class="bi bi-flag-fill me-1"></i>Finished</span>
+                {% elif matches %}
+                {% set leader = standings[0] if standings else none %}
+                {% set leader_name = leader.team.name if leader and leader.team else '' %}
+                <form method="POST" action="{{ url_for('admin.finish_tournament', tournament_id=tournament.id) }}"
+                    style="display: inline;" class="ms-2">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-success" {% if swiss_open %}disabled title="Finish every match of this round first"{% endif %}
+                        onclick="return confirm({{ ('End the tournament after round ' ~ (swiss_next - 1) ~ '?' ~ ((' ' ~ leader_name ~ ' is first' ~ (' (TIED for first: decide the winner first)' if standings|length > 1 and standings[1].rank == leader.rank else '') ~ '.') if leader_name else '') ~ ' The TVs show the final standings and the champion, and the iPads say the tournament is complete. (Next Swiss Round would reopen it.)')|tojson|forceescape }})">
+                        <i class="bi bi-flag-fill me-1"></i>Finish tournament
+                    </button>
+                </form>
+                {% endif %}
                 {% endif %}
             </div>
             <div class="card-body">
