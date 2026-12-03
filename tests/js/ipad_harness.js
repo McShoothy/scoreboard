@@ -135,6 +135,8 @@ const socket = {
         };
     },
     io: { on(name, fn) { ioHandlers[name] = fn; } },
+    // For "eval" steps that need a server event in the middle of a call
+    _fire(name, payload) { if (handlers[name]) handlers[name](payload); },
 };
 
 class FakeDate extends Date {

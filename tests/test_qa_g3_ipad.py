@@ -479,6 +479,57 @@ class TestConfirmWinner:
         ])
         assert 'Zeta won 0–2' in el(out, 'ipad-toast-text')['text'] and out['reloaded']
 
+    def test_own_result_broadcast_before_the_answer_is_not_called_another_device(self, tmp_path):
+        """The server broadcasts match_complete before the HTTP answer of the
+        same request arrives: the confirming iPad must not flash 'Already
+        decided / recorded by another device' for its own result."""
+        mc = json.dumps({'match_id': 10, 'tournament_id': 1, 'winner': {'name': 'Delta Force'},
+                         'team1_score': 3, 'team2_score': 1})
+        out = run(tmp_path, cfg(team1Score=3, team2Score=1), [
+            ['call', 'declareWinner', [1]],
+            ['eval', f"(confirmWinner(), socket._fire('match_complete', {mc}), "
+                     "document.getElementById('confirm-title').textContent)"],
+            ['timers'],
+        ], responses={'/api/match/10/complete': {'id': 10, 'is_completed': True}})
+        assert out['evals'] == ['Confirm Winner?']
+        assert el(out, 'confirm-error')['text'] == ''
+        assert 'Result saved' in el(out, 'ipad-toast-text')['text']
+        assert out['reloaded']
+
+    def test_current_match_switched_while_dialog_open_explains_instead_of_reloading(self, tmp_path):
+        out = run(tmp_path, cfg(team1Score=3, team2Score=1), [
+            ['call', 'declareWinner', [1]],
+            ['event', 'current_match_changed', {'match_id': 11, 'tournament_id': 1}],
+            ['timers'],
+        ])
+        assert not out['reloaded']
+        assert 'active' in el(out, 'confirm-overlay')['classes']
+        assert el(out, 'confirm-title')['text'] == 'Match changed'
+        assert el(out, 'confirm-error')['text'].startswith('The current match was changed on another device.')
+        assert 'd-none' in el(out, 'confirm-winner-btn')['classes']
+        assert 'd-none' not in el(out, 'confirm-reload-btn')['classes']
+
+    def test_teams_of_the_current_match_changed_reloads(self, tmp_path):
+        out = run(tmp_path, cfg(), [
+            ['event', 'current_match_changed', {'match_id': 10, 'tournament_id': 1, 'team1_id': 101, 'team2_id': 102}],
+            ['timers'],
+        ])
+        assert not out['reloaded']  # same match, same teams: nothing to do
+        out = run(tmp_path, cfg(), [
+            ['event', 'current_match_changed', {'match_id': 10, 'tournament_id': 1, 'team1_id': 101, 'team2_id': 105}],
+            ['timers'],
+        ])
+        assert out['reloaded']
+
+    def test_switched_sides_elsewhere_reloads_even_with_a_tap_in_flight(self, tmp_path):
+        out = run(tmp_path, cfg(team1Score=2, team2Score=5), [
+            ['call', 'updateScore', [1, 1]],
+            ['event', 'score_update', {'match_id': 10, 'tournament_id': 1, 'team1_score': 5, 'team2_score': 2,
+                                       'swap': True}],
+            ['timers'],
+        ])
+        assert out['reloaded']
+
     def test_lower_scoring_winner_is_flagged_and_scores_are_labelled(self, tmp_path):
         out = run(tmp_path, cfg(team1Score=3, team2Score=1), [['call', 'declareWinner', [2]]])
         assert el(out, 'confirm-team1-name')['text'] == 'Delta Force'
@@ -638,6 +689,23 @@ class TestOutcome:
         assert el(out, 'tournament-banner-text')['text'].startswith(
             'Round 2 finished – an admin must generate the next Swiss round')
         assert 'Admin page' in el(out, 'tournament-banner-text')['text']
+
+    def test_messages_read_as_sentences(self, tmp_path):
+        config = cfg(currentMatchId=None, team1Id=None, team2Id=None, team1Name='', team2Name='')
+        outcome = {'finished': False, 'champion': None, 'waiting_for': 'next_swiss_round',
+                   'message': 'Round 1 finished – an admin must generate the next Swiss round '
+                              '(Admin > tournament > Next Swiss Round)'}
+        out = run(tmp_path, config, [], responses={'/display/outcome/1': outcome})
+        assert el(out, 'tournament-banner-text')['text'] == (
+            'Round 1 finished – an admin must generate the next Swiss round (Admin > tournament > Next Swiss Round). '
+            'Open the Admin page to do it, then come back here.')
+        tied = {'finished': True, 'champion': None, 'waiting_for': None,
+                'message': 'Tournament complete – A and B are tied for first. Decide the winner (e.g. a tiebreak match).'}
+        out = run(tmp_path, config, [], responses={'/display/outcome/1': tied})
+        assert el(out, 'tournament-banner-title')['text'] == 'Tournament complete'
+        assert el(out, 'tournament-banner-text')['text'].startswith(
+            'Tournament complete – A and B are tied for first. Decide the winner (e.g. a tiebreak match). Show')
+        assert 'd-none' in el(out, 'mode-winner')['classes']
 
     def test_live_match_hides_the_banner(self, tmp_path):
         out = run(tmp_path, cfg(), [], responses={'/display/outcome/1': {'finished': False, 'waiting_for': None}})

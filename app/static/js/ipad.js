@@ -535,7 +535,8 @@
             if (matchId !== currentMatchId) return;
             if (!err && res && res.ok) {
                 // Acks may overtake each other: never step back to an older one
-                if (seq > lastAppliedSeq) {
+                if (seq > lastAppliedSeq && typeof res.team1_score === 'number' &&
+                    typeof res.team2_score === 'number') {
                     lastAppliedSeq = seq;
                     serverScores = [res.team1_score, res.team2_score];
                 } else {
@@ -609,20 +610,26 @@
     // Score changes from any source (this iPad, other iPads, admin, API)
     socket.on('score_update', function (data) {
         if (!data || data.match_id !== currentMatchId) return;
+        if (data.swap) {
+            // Teams changed sides: this page's team 1/team 2 are now wrong
+            reloadOrExplain('The teams were switched on another device.');
+            return;
+        }
         if (inflight > 0) {
             // A tap of ours is on its way; its answer carries the newer score
             scoresDirty = true;
             return;
         }
         setServerScores(data.team1_score, data.team2_score);
-        if (data.swap) reloadPage();
     });
 
     // Listen for match completion
     socket.on('match_complete', function (data) {
         if (!data || data.match_id !== currentMatchId) return;
         clearClock();
-        if (completedHere) return;  // our own result; the reload is scheduled
+        // Our own result (saved, or its answer still on the way: that answer
+        // decides what this iPad shows, see confirmWinner)
+        if (completedHere || confirmBusy) return;
         const winner = data.winner && data.winner.name ? data.winner.name : 'A team';
         const text = 'Result recorded by another device: ' + winner + ' won ' +
             data.team1_score + '–' + data.team2_score + '.';
@@ -636,11 +643,24 @@
 
     // Someone else (admin panel, API) changed this tournament's current match
     socket.on('current_match_changed', function (data) {
-        if (data && Number(data.tournament_id) === tournamentId && data.match_id !== currentMatchId) {
-            if (completedHere || resultRecordedElsewhere) return;
-            setTimeout(reloadPage, 300);
-        }
+        if (!data || Number(data.tournament_id) !== tournamentId) return;
+        const teamsChanged = data.match_id === currentMatchId &&
+            (('team1_id' in data && data.team1_id !== team1Id) || ('team2_id' in data && data.team2_id !== team2Id));
+        if (data.match_id === currentMatchId && !teamsChanged) return;
+        if (completedHere || resultRecordedElsewhere || confirmBusy) return;
+        reloadOrExplain(teamsChanged ? 'The teams of this match were changed on another device.'
+                                     : 'The current match was changed on another device.');
     });
+
+    // The page no longer matches the server: reload, unless the winner
+    // dialog is open (say so there and let the operator tap OK)
+    function reloadOrExplain(message) {
+        if (isOverlayOpen()) {
+            showRecordedElsewhere(message + ' Nothing was saved from this dialog.', 'Match changed');
+            return;
+        }
+        setTimeout(reloadPage, 300);
+    }
 
     // What the tournament's screens show changed (this or another iPad, the
     // admin page, a monitor finishing its 3-2-1)
@@ -779,6 +799,12 @@
         });
     }
 
+    // The server's message as a sentence ("…round." ) to put text after it
+    function sentence(message) {
+        const m = (message || '').trim();
+        return m ? (/[.!?]$/.test(m) ? m : m + '.') + ' ' : '';
+    }
+
     function renderOutcome() {
         const banner = document.getElementById('tournament-banner');
         const title = document.getElementById('tournament-banner-title');
@@ -799,18 +825,23 @@
             banner.classList.remove('d-none');
             banner.classList.add('tournament-finished');
             title.textContent = 'Tournament complete' + (champion ? ' – Champion: ' + champion.name : '');
-            text.textContent = outcome.runner_up ? 'Runner-up: ' + outcome.runner_up.name +
-                '. Show the champion on the TVs with the Champion button below.'
-                : 'Show the final result on the TVs with the buttons below.';
+            if (champion) {
+                text.textContent = (outcome.runner_up ? 'Runner-up: ' + outcome.runner_up.name + '. ' : '') +
+                    'Show the champion on the TVs with the Champion button below.';
+            } else {
+                // e.g. a tie for first place: the server's message says so
+                text.textContent = (outcome.message && outcome.message !== 'Tournament complete'
+                    ? sentence(outcome.message) : '') + 'Show the final result on the TVs with the buttons below.';
+            }
         } else if (!currentMatchId) {
             banner.classList.remove('d-none', 'tournament-finished');
             if (outcome && outcome.waiting_for) {
                 title.textContent = 'Waiting for the next step';
-                text.textContent = (outcome.message || 'No match is ready to play.') +
-                    ' Open the Admin page to do it, then come back here.';
+                text.textContent = sentence(outcome.message || 'No match is ready to play') +
+                    'Open the Admin page to do it, then come back here.';
             } else {
                 title.textContent = 'No match is being played';
-                text.textContent = (outcome && outcome.message ? outcome.message + ' ' : '') +
+                text.textContent = sentence(outcome && outcome.message) +
                     'Pick a match under "Select Match", or open the Admin page to start the next round.';
             }
         } else {
@@ -1000,10 +1031,10 @@
     }
 
     // Another device recorded the result: show it in the dialog and wait for OK
-    function showRecordedElsewhere(message) {
+    function showRecordedElsewhere(message, title) {
         resultRecordedElsewhere = true;
         setConfirmError(message);
-        document.getElementById('confirm-title').textContent = 'Already decided';
+        document.getElementById('confirm-title').textContent = title || 'Already decided';
         // The choice made here was not saved: don't keep showing it
         document.getElementById('confirm-winner-name').textContent = '';
         document.getElementById('confirm-score-warning').style.display = 'none';
