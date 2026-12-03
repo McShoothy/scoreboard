@@ -32,13 +32,23 @@
         <div class="card">
             <div class="card-header d-flex justify-content-between align-items-center">
                 <h5 class="mb-0"><i class="bi bi-list-ol me-2"></i>Standings</h5>
-                {% if tournament.format == 'round_robin_playoffs' and tournament.current_phase == 'group' %}
+                {% if tournament.format == 'round_robin_playoffs' and tournament.current_phase != 'playoffs' %}
                 <form method="POST" action="{{ url_for('admin.advance_to_playoffs', tournament_id=tournament.id) }}"
                     style="display: inline;">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-warning"
                         onclick="return confirm('Advance top 4 teams to playoffs?')">
                         <i class="bi bi-arrow-right-circle me-1"></i>Advance Top 4 to Playoffs
+                    </button>
+                </form>
+                {% endif %}
+                {% if tournament.format == 'swiss' %}
+                <form method="POST" action="{{ url_for('admin.swiss_next_round', tournament_id=tournament.id) }}"
+                    style="display: inline;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-warning"
+                        onclick="return confirm('Pair the next Swiss round from the current standings?')">
+                        <i class="bi bi-shuffle me-1"></i>Next Swiss Round
                     </button>
                 </form>
                 {% endif %}
@@ -116,16 +126,8 @@
                         {% for round_num in rounds|sort %}
                         <div class="round-column" style="min-width: 250px;">
                             <h6 class="text-center text-warning mb-3">
-                                {% if round_num >= 200 %}
-                                Grand Finals
-                                {% elif round_num >= 101 %}
-                                Finals
-                                {% elif round_num == 100 %}
-                                Semifinals
-                                {% elif tournament.format in ['round_robin', 'round_robin_playoffs'] and round_num < 100
-                                    %} Round {{ round_num }} {% elif tournament.format=='swiss' %} Swiss Round {{
-                                    round_num }} {% elif loop.last %} Finals {% elif loop.index==loop.length - 1 %}
-                                    Semi-Finals {% else %} Round {{ round_num }} {% endif %} </h6>
+                                {{ round_title(tournament, round_num, rounds) }}
+                            </h6>
                                     {% for match in matches if match.round_number == round_num %}
                                     <div
                                         class="match-card card mb-3 {% if match.is_current %}border-warning{% endif %}">
@@ -152,13 +154,13 @@
                                             </div>
 
                                             <div
-                                                class="team-row d-flex justify-content-between align-items-center py-1 {% if match.winner_id == match.team1_id %}text-success{% endif %}">
+                                                class="team-row d-flex justify-content-between align-items-center py-1 {% if match.winner_id and match.winner_id == match.team1_id %}text-success{% endif %}">
                                                 <span>{{ match.team1.name if match.team1 else 'TBD' }}</span>
                                                 <strong>{{ match.team1_score }}</strong>
                                             </div>
                                             <hr class="my-1">
                                             <div
-                                                class="team-row d-flex justify-content-between align-items-center py-1 {% if match.winner_id == match.team2_id %}text-success{% endif %}">
+                                                class="team-row d-flex justify-content-between align-items-center py-1 {% if match.winner_id and match.winner_id == match.team2_id %}text-success{% endif %}">
                                                 <span>{{ match.team2.name if match.team2 else 'TBD' }}</span>
                                                 <strong>{{ match.team2_score }}</strong>
                                             </div>

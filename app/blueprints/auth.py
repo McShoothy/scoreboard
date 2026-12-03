@@ -21,7 +21,7 @@ def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if 'admin_id' not in session:
-            return redirect(url_for('auth.login', next=request.url))
+            return redirect(url_for('auth.login', next=request.full_path.rstrip('?')))
         return f(*args, **kwargs)
     return decorated_function
 
@@ -87,14 +87,22 @@ def login():
         
         admin_user = Admin.query.filter_by(username=username, is_active=True).first()
         if admin_user and admin_user.check_password(password):
+            # Start a fresh session on login (prevents session fixation).
+            # Keep the TV session id so a browser that is also a display keeps working.
+            tv_session_id = session.get('tv_session_id')
+            session.clear()
+            if tv_session_id:
+                session['tv_session_id'] = tv_session_id
             session['admin_id'] = admin_user.id
             session['admin_username'] = admin_user.username
             next_page = request.args.get('next')
             if next_page:
                 # Validate redirect URL to prevent open redirect attacks
-                parsed = urlparse(next_page)
-                # Only allow relative URLs or same-host URLs
-                if not parsed.netloc or parsed.netloc == urlparse(request.url).netloc:
+                parsed = urlparse(next_page.replace('\\', '/'))
+                # Only allow relative paths on this host ("//evil.com" and
+                # "/\\evil.com" are protocol-relative URLs to another host)
+                if not parsed.scheme and not parsed.netloc and next_page.startswith('/') \
+                        and not next_page.startswith(('//', '/\\')):
                     return redirect(next_page)
             return redirect(url_for('admin.admin_index'))
         flash('Invalid username or password', 'error')
@@ -105,9 +113,8 @@ def login():
 @auth.route('/logout')
 def logout():
     """Handle user logout."""
-    session.pop('admin_id', None)
-    session.pop('admin_username', None)
-    session.pop('tv_code', None)
+    for key in ('admin_id', 'admin_username', 'tv_code', 'tv_codes', 'control_all_tvs'):
+        session.pop(key, None)
     return redirect(url_for('main.index'))
 
 

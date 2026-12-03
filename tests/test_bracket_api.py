@@ -29,7 +29,7 @@ class TestBracketAPI:
         db.drop_all()
         self.app_context.pop()
 
-    def test_generate_brackets_endpoint(self):
+    def test_generate_brackets_endpoint(self, tmp_path):
         response = self.client.post('/api/test/generate-brackets')
         assert response.status_code == 200
         
@@ -57,6 +57,6 @@ class TestBracketAPI:
                     assert match_count > 0, f"No matches generated for {fmt} with {count} teams"
 
         # Output full JSON for user inspection (creating a file artifact)
-        with open('bracket_test_output.json', 'w') as f:
-            json.dump(data, f, indent=2)
-        print("\nFull output saved to bracket_test_output.json")
+        out = tmp_path / 'bracket_test_output.json'
+        out.write_text(json.dumps(data, indent=2))
+        print(f"\nFull output saved to {out}")

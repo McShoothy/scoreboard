@@ -277,6 +277,9 @@
     
     // Listen for winner pending event
     socket.on('winner_pending', function(data) {
+        // Only this tournament's matches; several monitors send the same prompt
+        if (data.tournament_id != null && Number(data.tournament_id) !== tournamentId) return;
+        if (pendingWinner && pendingWinner.match_id === data.match_id) return;
         console.log('Winner pending:', data);
         pendingWinner = data;
         showWinnerConfirmation(data);
@@ -334,7 +337,7 @@
     }
     
     // Load current state
-    fetch('/api/display/state')
+    fetch('/api/display/state?tournament_id=' + tournamentId)
         .then(r => r.json())
         .then(data => {
             currentMode = data.mode;
@@ -418,7 +421,7 @@
     }
     
     function refreshTV() {
-        socket.emit('refresh_display');
+        socket.emit('refresh_display', { tournament_id: tournamentId });
         alert('TV refresh signal sent!');
     }
     

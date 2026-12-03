@@ -1,6 +1,12 @@
 import os
 import secrets
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:  # python-dotenv is optional
+    pass
+
 basedir = os.path.abspath(os.path.dirname(__file__))
 
 
@@ -24,8 +30,20 @@ def get_secret_key():
     return key
 
 
+def get_database_url():
+    url = os.environ.get('DATABASE_URL')
+    if not url:
+        return 'sqlite:///' + os.path.join(basedir, 'tournament.db')
+    # Heroku still hands out "postgres://", which SQLAlchemy 1.4+ rejects
+    if url.startswith('postgres://'):
+        url = 'postgresql://' + url[len('postgres://'):]
+    return url
+
+
 class Config:
     SECRET_KEY = get_secret_key()
-    SQLALCHEMY_DATABASE_URI = os.environ.get('DATABASE_URL') or \
-        'sqlite:///' + os.path.join(basedir, 'tournament.db')
+    SQLALCHEMY_DATABASE_URI = get_database_url()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    # Blocks cross-site form posts riding on the admin's login cookie
+    SESSION_COOKIE_SAMESITE = 'Lax'
+    SESSION_COOKIE_HTTPONLY = True

@@ -1,0 +1,114 @@
+"""
+Real-time (Socket.IO) broadcasts to monitors and controllers.
+
+Every scoreboard-affecting change goes through these helpers so all monitors
+receive the same payload no matter which path made the change (iPad socket,
+internal API, external token API or the admin match editor).
+
+Events are broadcast to every client; each payload carries ``tournament_id``
+so a display can ignore other tournaments, and resync itself when it sees an
+update for a match in its tournament that it is not currently showing.
+"""
+from app import socketio
+
+
+def _team(team):
+    return team.to_dict() if team else None
+
+
+def _round_label(match):
+    from app.brackets import round_title
+    from app.models import Match
+    rounds = [r for (r,) in Match.query.with_entities(Match.round_number)
+              .filter_by(tournament_id=match.tournament_id).distinct()]
+    return round_title(match.tournament, match.round_number, rounds)
+
+
+def match_summary(match):
+    """Compact match payload used for 'next match' announcements."""
+    if not match:
+        return None
+    return {
+        'match_id': match.id,
+        'round': match.round_number,
+        'round_label': _round_label(match),
+        'match_type': match.match_type,
+        'team1': _team(match.team1),
+        'team2': _team(match.team2),
+    }
+
+
+def emit_score_update(match, **extra):
+    socketio.emit('score_update', {
+        'match_id': match.id,
+        'tournament_id': match.tournament_id,
+        'team1_score': match.team1_score,
+        'team2_score': match.team2_score,
+        **extra,
+    })
+
+
+def emit_match_complete(match, next_current=None, **extra):
+    socketio.emit('match_complete', {
+        'match_id': match.id,
+        'tournament_id': match.tournament_id,
+        'winner_id': match.winner_id,
+        'winner': _team(match.winner),
+        'team1_score': match.team1_score,
+        'team2_score': match.team2_score,
+        'next_match_id': match.next_match_id,
+        'next_match': match_summary(next_current),
+        **extra,
+    })
+    emit_bracket_update(match.tournament_id)
+
+
+def emit_current_match_changed(match):
+    socketio.emit('current_match_changed', {
+        'match_id': match.id,
+        'tournament_id': match.tournament_id,
+    })
+
+
+def emit_bracket_update(tournament_id):
+    socketio.emit('bracket_update', {'tournament_id': tournament_id})
+
+
+# ==================== Display state ====================
+
+def display_payload(state):
+    """Full display state for a monitor: mode, theme, current/next match."""
+    from app import db
+    from app.models import Match, Team, Tournament
+    from app.utils import generate_theme_css
+
+    result = state.to_dict()
+    tournament = db.session.get(Tournament, state.tournament_id) if state.tournament_id else None
+    if tournament:
+        result['tournament'] = tournament.to_dict()
+        current = Match.query.filter_by(tournament_id=tournament.id, is_current=True).first()
+        if current:
+            result['current_match'] = current.to_dict()
+            if state.mode == 'waiting':
+                result['next_match'] = match_summary(current)
+            elif state.mode == 'scoreboard':
+                upcoming = Match.query.filter(
+                    Match.tournament_id == tournament.id,
+                    Match.is_completed == False,  # noqa: E712
+                    Match.is_current == False,  # noqa: E712
+                    Match.team1_id.isnot(None),
+                    Match.team2_id.isnot(None),
+                ).order_by(Match.round_number, Match.match_number).first()
+                if upcoming:
+                    result['next_match'] = {**match_summary(upcoming),
+                                            'is_finals': upcoming.next_match_id is None}
+    if state.winner_team_id:
+        winner = db.session.get(Team, state.winner_team_id)
+        if winner:
+            result['winner_team'] = winner.to_dict()
+    result['theme_css'] = generate_theme_css(result['theme'])
+    return result
+
+
+def emit_display_update(state):
+    socketio.emit('display_update', display_payload(state))

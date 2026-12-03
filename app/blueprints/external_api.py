@@ -7,6 +7,9 @@ import logging
 
 from app import db, socketio
 from app.models import APIToken, Match, Tournament, Team, DisplayState
+from app.utils import sanitize_message, sanitize_text, parse_score, MAX_SCORE
+from app.brackets import complete_match_with_winner, MatchAlreadyCompleted
+from app.realtime import emit_score_update, emit_match_complete, emit_display_update
 
 logger = logging.getLogger(__name__)
 
@@ -51,14 +54,29 @@ def require_token(scope=None):
     return decorator
 
 
-def get_or_create_display_state():
-    """Get or create the singleton display state."""
-    state = DisplayState.query.first()
-    if not state:
-        state = DisplayState(mode='waiting')
-        db.session.add(state)
-        db.session.commit()
-    return state
+def _scope_error(tournament_id):
+    """Return a 403 response if the current token may not access this tournament."""
+    try:
+        tournament_id = int(tournament_id) if tournament_id is not None else None
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Invalid tournament_id'}), 400
+    if not request.api_token.can_access_tournament(tournament_id):
+        return jsonify({'error': 'Token is not authorized for this tournament'}), 403
+    return None
+
+
+def _get_match_in_scope(match_id):
+    """Fetch a match and check the token's tournament scope.
+
+    Returns (match, None) or (None, error_response).
+    """
+    match = db.session.get(Match, match_id)
+    if not match:
+        return None, (jsonify({'error': 'Match not found'}), 404)
+    err = _scope_error(match.tournament_id)
+    if err:
+        return None, err
+    return match, None
 
 
 # ==================== Tournament Endpoints ====================
@@ -67,6 +85,8 @@ def get_or_create_display_state():
 @require_token('tournament:read')
 def get_tournament(tournament_id):
     """Get tournament information."""
+    if (err := _scope_error(tournament_id)):
+        return err
     tournament = db.session.get(Tournament, tournament_id)
     if not tournament:
         return jsonify({'error': 'Tournament not found'}), 404
@@ -81,6 +101,8 @@ def get_tournament(tournament_id):
 @require_token('match:read')
 def get_current_match(tournament_id):
     """Get the current active match for a tournament."""
+    if (err := _scope_error(tournament_id)):
+        return err
     tournament = db.session.get(Tournament, tournament_id)
     if not tournament:
         return jsonify({'error': 'Tournament not found'}), 404
@@ -104,6 +126,8 @@ def get_current_match(tournament_id):
 @require_token('team:read')
 def get_tournament_teams(tournament_id):
     """Get all teams in a tournament."""
+    if (err := _scope_error(tournament_id)):
+        return err
     tournament = db.session.get(Tournament, tournament_id)
     if not tournament:
         return jsonify({'error': 'Tournament not found'}), 404
@@ -122,9 +146,9 @@ def get_tournament_teams(tournament_id):
 @require_token('match:read')
 def get_match(match_id):
     """Get match details."""
-    match = db.session.get(Match, match_id)
-    if not match:
-        return jsonify({'error': 'Match not found'}), 404
+    match, err = _get_match_in_scope(match_id)
+    if err:
+        return err
     
     return jsonify({
         'match': match.to_dict(),
@@ -141,29 +165,26 @@ def update_match_score(match_id):
     
     Body: {"team1_score": 5, "team2_score": 3}
     """
-    match = db.session.get(Match, match_id)
-    if not match:
-        return jsonify({'error': 'Match not found'}), 404
+    match, err = _get_match_in_scope(match_id)
+    if err:
+        return err
     
     if match.is_completed:
         return jsonify({'error': 'Match is already completed'}), 400
     
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     
-    if 'team1_score' in data:
-        match.team1_score = int(data['team1_score'])
-    if 'team2_score' in data:
-        match.team2_score = int(data['team2_score'])
+    try:
+        for key in ('team1_score', 'team2_score'):
+            if key in data:
+                setattr(match, key, parse_score(data[key]))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
     
     db.session.commit()
     
     # Emit real-time update
-    socketio.emit('score_update', {
-        'match_id': match_id,
-        'team1_score': match.team1_score,
-        'team2_score': match.team2_score,
-        'source': 'external_api'
-    })
+    emit_score_update(match, source='external_api')
     
     logger.info(f"External API score update: match={match_id}, score={match.team1_score}-{match.team2_score}")
     
@@ -181,33 +202,31 @@ def add_point(match_id):
     
     Body: {"team": 1} or {"team": 2}
     """
-    match = db.session.get(Match, match_id)
-    if not match:
-        return jsonify({'error': 'Match not found'}), 404
+    match, err = _get_match_in_scope(match_id)
+    if err:
+        return err
     
     if match.is_completed:
         return jsonify({'error': 'Match is already completed'}), 400
     
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     team = data.get('team')
     
     if team not in [1, 2]:
         return jsonify({'error': 'Invalid team, must be 1 or 2'}), 400
     
+    if not (match.team1_id and match.team2_id):
+        return jsonify({'error': 'Match does not have two teams yet'}), 400
+    
     if team == 1:
-        match.team1_score += 1
+        match.team1_score = min((match.team1_score or 0) + 1, MAX_SCORE)
     else:
-        match.team2_score += 1
+        match.team2_score = min((match.team2_score or 0) + 1, MAX_SCORE)
     
     db.session.commit()
     
     # Emit real-time update
-    socketio.emit('score_update', {
-        'match_id': match_id,
-        'team1_score': match.team1_score,
-        'team2_score': match.team2_score,
-        'source': 'external_api'
-    })
+    emit_score_update(match, source='external_api')
     
     logger.info(f"External API add-point: match={match_id}, team={team}, score={match.team1_score}-{match.team2_score}")
     
@@ -226,14 +245,14 @@ def set_winner_auto(match_id):
     
     Body: {} (empty) or {"force_team": 1} to force a specific winner
     """
-    match = db.session.get(Match, match_id)
-    if not match:
-        return jsonify({'error': 'Match not found'}), 404
+    match, err = _get_match_in_scope(match_id)
+    if err:
+        return err
     
     if match.is_completed:
         return jsonify({'error': 'Match is already completed'}), 400
     
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     force_team = data.get('force_team')
     
     # Determine winner
@@ -251,39 +270,19 @@ def set_winner_auto(match_id):
             'hint': 'Use force_team to pick a winner'
         }), 400
     
-    # Complete the match
-    match.winner_id = winner_id
-    match.is_completed = True
-    match.is_current = False
+    if not winner_id:
+        return jsonify({'error': 'That slot has no team assigned yet'}), 400
     
-    # Advance winner to next match
-    if match.next_match_id:
-        next_match = Match.query.with_for_update().get(match.next_match_id)
-        if next_match:
-            if next_match.team1_id is None:
-                next_match.team1_id = winner_id
-            else:
-                next_match.team2_id = winner_id
-    
-    # Set next match as current
-    next_current = Match.query.filter_by(
-        tournament_id=match.tournament_id,
-        is_completed=False
-    ).filter(Match.team1_id.isnot(None), Match.team2_id.isnot(None)).first()
-    
-    if next_current:
-        next_current.is_current = True
-    
+    # Complete the match, advance the winner, pick the next current match
+    try:
+        next_current = complete_match_with_winner(match, winner_id)
+    except MatchAlreadyCompleted:
+        return jsonify({'error': 'Match is already completed'}), 409
     db.session.commit()
     
     # Emit real-time update
     winner_team = db.session.get(Team, winner_id)
-    socketio.emit('match_complete', {
-        'match_id': match_id,
-        'winner_id': winner_id,
-        'winner': winner_team.to_dict() if winner_team else None,
-        'source': 'external_api'
-    })
+    emit_match_complete(match, next_current, source='external_api')
     
     logger.info(f"External API set-winner: match={match_id}, winner={winner_id}")
     
@@ -303,15 +302,19 @@ def complete_match(match_id):
     
     Body: {"winner_id": 5}
     """
-    match = db.session.get(Match, match_id)
-    if not match:
-        return jsonify({'error': 'Match not found'}), 404
+    match, err = _get_match_in_scope(match_id)
+    if err:
+        return err
     
     if match.is_completed:
         return jsonify({'error': 'Match is already completed'}), 400
     
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     winner_id = data.get('winner_id')
+    try:
+        winner_id = int(winner_id) if winner_id is not None else None
+    except (TypeError, ValueError):
+        winner_id = None
     
     if not winner_id:
         return jsonify({'error': 'winner_id is required'}), 400
@@ -319,39 +322,16 @@ def complete_match(match_id):
     if winner_id not in [match.team1_id, match.team2_id]:
         return jsonify({'error': 'winner_id must be one of the teams in this match'}), 400
     
-    # Complete the match
-    match.winner_id = winner_id
-    match.is_completed = True
-    match.is_current = False
-    
-    # Advance winner
-    if match.next_match_id:
-        next_match = Match.query.with_for_update().get(match.next_match_id)
-        if next_match:
-            if next_match.team1_id is None:
-                next_match.team1_id = winner_id
-            else:
-                next_match.team2_id = winner_id
-    
-    # Set next match as current
-    next_current = Match.query.filter_by(
-        tournament_id=match.tournament_id,
-        is_completed=False
-    ).filter(Match.team1_id.isnot(None), Match.team2_id.isnot(None)).first()
-    
-    if next_current:
-        next_current.is_current = True
-    
+    # Complete the match, advance the winner, pick the next current match
+    try:
+        next_current = complete_match_with_winner(match, winner_id)
+    except MatchAlreadyCompleted:
+        return jsonify({'error': 'Match is already completed'}), 409
     db.session.commit()
     
     # Emit real-time update
     winner_team = db.session.get(Team, winner_id)
-    socketio.emit('match_complete', {
-        'match_id': match_id,
-        'winner_id': winner_id,
-        'winner': winner_team.to_dict() if winner_team else None,
-        'source': 'external_api'
-    })
+    emit_match_complete(match, next_current, source='external_api')
     
     logger.info(f"External API complete: match={match_id}, winner={winner_id}")
     
@@ -365,29 +345,38 @@ def complete_match(match_id):
 
 @external_api.route('/display/mode', methods=['POST'])
 @require_token('display:write')
-def set_display_mode(match_id=None):
+def set_display_mode():
     """
     Set TV display mode.
     
     Body: {"mode": "scoreboard", "tournament_id": 1}
     Modes: waiting, scoreboard, bracket, winner, message
     """
-    data = request.get_json() or {}
-    state = get_or_create_display_state()
+    data = request.get_json(silent=True) or {}
+    if data.get('tournament_id') is None and request.api_token.tournament_id is not None:
+        data['tournament_id'] = request.api_token.tournament_id  # scoped token: its tournament
+    if data.get('tournament_id') is None:
+        return jsonify({'error': 'tournament_id is required'}), 400
+    # A tournament-scoped token may only point the display at its own tournament
+    if request.api_token.tournament_id is not None or 'tournament_id' in data:
+        if (err := _scope_error(data.get('tournament_id'))):
+            return err
+    tournament_id = int(data['tournament_id']) if data.get('tournament_id') is not None else None
+    if tournament_id is not None and not db.session.get(Tournament, tournament_id):
+        return jsonify({'error': 'Tournament not found'}), 404
+    state = DisplayState.for_tournament(tournament_id)
     
     if 'mode' in data:
-        state.mode = data['mode']
-    if 'tournament_id' in data:
-        state.tournament_id = data['tournament_id']
+        state.mode = sanitize_text(data['mode'], max_length=50)
     if 'custom_message' in data:
-        state.custom_message = data['custom_message']
+        state.custom_message = sanitize_message(data['custom_message'])
     if 'winner_team_id' in data:
         state.winner_team_id = data['winner_team_id']
     
     db.session.commit()
     
     # Emit to all displays
-    socketio.emit('display_update', state.to_dict())
+    emit_display_update(state)
     
     return jsonify({
         'success': True,
@@ -405,27 +394,22 @@ def start_countdown():
     
     Body: {"tournament_id": 1, "duration": 150} (duration in seconds)
     """
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     tournament_id = data.get('tournament_id')
     duration = data.get('duration')
     
     if not tournament_id:
         return jsonify({'error': 'tournament_id is required'}), 400
+    if (err := _scope_error(tournament_id)):
+        return err
     
     # Get tournament for default duration
     tournament = db.session.get(Tournament, tournament_id)
     if not tournament:
         return jsonify({'error': 'Tournament not found'}), 404
     
-    if not duration:
-        duration = tournament.timer_duration
-    
-    # Emit countdown start
-    socketio.emit('start_countdown', {
-        'tournament_id': tournament_id,
-        'timer_duration': duration,
-        'source': 'external_api'
-    })
+    from app.blueprints.socket_events import start_countdown as _start
+    duration = _start(tournament.id, duration)
     
     logger.info(f"External API countdown start: tournament={tournament_id}, duration={duration}")
     

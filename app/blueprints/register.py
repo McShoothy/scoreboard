@@ -5,6 +5,7 @@ from flask import Blueprint, render_template, request, redirect, url_for, flash
 
 from app import db, socketio
 from app.models import Tournament, Team
+from app.registration import register_team as register_team_for
 
 register = Blueprint('register', __name__)
 
@@ -53,62 +54,22 @@ def register_join():
 def register_team():
     """Register a team for a tournament."""
     code = request.form.get('tournament_code', '').strip().upper()
-    team_name = request.form.get('team_name', '').strip()
-    player1 = request.form.get('player1', '').strip()
-    player2 = request.form.get('player2', '').strip()
-    email = request.form.get('email', '').strip() or None
-    phone = request.form.get('phone', '').strip() or None
-    
-    tournament = Tournament.query.filter_by(registration_code=code).first()
+    tournament = Tournament.query.filter_by(registration_code=code).first() if code else None
     if not tournament:
         flash('Invalid tournament code', 'error')
         return redirect(url_for('register.register_index'))
     
-    can_register, message = tournament.can_register()
-    if not can_register:
-        flash(message, 'error')
+    team, error = register_team_for(tournament, request.form, ip=request.remote_addr)
+    if error:
+        flash(error, 'error')
         return redirect(url_for('register.register_tournament', code=code))
     
-    if not team_name or len(team_name) > 20:
-        flash('Team name is required (max 20 characters)', 'error')
-        return redirect(url_for('register.register_tournament', code=code))
-    
-    if tournament.require_player_names:
-        if not player1 or len(player1) > 30:
-            flash('Player 1 name is required (max 30 characters)', 'error')
-            return redirect(url_for('register.register_tournament', code=code))
-        
-        if not player2 or len(player2) > 30:
-            flash('Player 2 name is required (max 30 characters)', 'error')
-            return redirect(url_for('register.register_tournament', code=code))
-    
-    if tournament.require_email and not email:
-        flash('Email is required for this tournament', 'error')
-        return redirect(url_for('register.register_tournament', code=code))
-    
-    existing = Team.query.filter_by(tournament_id=tournament.id, name=team_name).first()
-    if existing:
-        flash('A team with this name is already registered', 'error')
-        return redirect(url_for('register.register_tournament', code=code))
-    
-    team = Team(
-        name=team_name,
-        player1=player1,
-        player2=player2,
-        tournament_id=tournament.id,
-        email=email,
-        phone=phone,
-        registration_ip=request.remote_addr,
-        is_confirmed=not tournament.require_confirmation
-    )
-    
-    db.session.add(team)
-    db.session.commit()
+    socketio.emit('team_registered', {'tournament_id': tournament.id, 'team': team.to_dict()})
     
     if tournament.require_confirmation:
-        flash(f'Team "{team_name}" registered! Awaiting admin confirmation.', 'success')
+        flash(f'Team "{team.name}" registered! Awaiting admin confirmation.', 'success')
     else:
-        flash(f'Team "{team_name}" successfully registered!', 'success')
+        flash(f'Team "{team.name}" successfully registered!', 'success')
     
     return redirect(url_for('register.register_success', code=code, team_id=team.id))
 

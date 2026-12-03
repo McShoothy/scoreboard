@@ -15,6 +15,9 @@ Authorization: Bearer <your-token>
 
 Create tokens in the Admin Panel: **Admin → API Tokens**
 
+A token can be limited to one tournament. Such a token gets `403` for any other
+tournament's matches, teams, display or timer.
+
 ---
 
 ## Permission Scopes
@@ -132,6 +135,8 @@ Content-Type: application/json
 
 Modes: `waiting`, `scoreboard`, `bracket`, `winner`, `message`
 
+`tournament_id` is required, except for a tournament-scoped token, which defaults to its own tournament.
+
 ---
 
 ### Timer Control
@@ -148,7 +153,8 @@ Content-Type: application/json
 ```
 **Scope**: `timer:write`
 
-Duration in seconds. Omit to use tournament default.
+Duration in seconds (1 to 86400). Omit to use tournament default.
+The clock is stored on the server, so a TV that reloads mid-match resumes it.
 
 ---
 
@@ -191,7 +197,12 @@ print(r.json())
 {"error": "Token lacks required permission: score:write"}  // 403
 {"error": "Match not found"}  // 404
 {"error": "Match is already completed"}  // 400
+{"error": "Match is already completed"}  // 409 (completed by another request at the same moment)
 ```
+
+- `400`: invalid input. Scores must be whole numbers from 0 to 9999, and a winner must be one of the match's two teams.
+- `403`: the token lacks the permission, or is scoped to a different tournament.
+- `409`: two requests tried to complete the same match at the same moment; only the first one counts.
 
 ---
 

@@ -3,6 +3,7 @@ Input blueprint - iPad controller routes.
 """
 from flask import Blueprint, render_template, session
 
+from app import db
 from app.models import Tournament, Match, Team, TVSession
 from app.blueprints.auth import login_required
 
@@ -41,7 +42,7 @@ def input_tournament(tournament_id):
 def input_remote(tournament_id):
     """Remote control for a tournament."""
     tournament = db.get_or_404(Tournament, tournament_id)
-    teams = Team.query.all()
+    teams = Team.query.filter_by(tournament_id=tournament_id).all()
     return render_template('input/remote.html', tournament=tournament, teams=teams)
 
 

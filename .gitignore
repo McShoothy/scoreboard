@@ -48,3 +48,6 @@ htmlcov/
 
 # AI Agent Documentation
 .agent/
+
+# Generated test output
+bracket_test_output.json

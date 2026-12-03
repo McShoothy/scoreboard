@@ -231,7 +231,7 @@
                                             <i class="bi bi-person-check"></i>
                                         </button>
                                         <button class="btn btn-outline-danger"
-                                            onclick="rejectTeam({{ team.id }}, '{{ team.name }}')" title="Remove">
+                                            data-team-name="{{ team.name }}" onclick="rejectTeam({{ team.id }}, this.dataset.teamName)" title="Remove">
                                             <i class="bi bi-trash"></i>
                                         </button>
                                     </div>

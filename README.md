@@ -2,18 +2,32 @@
 
 A real-time tournament management system for competitive events. Supports multiple tournament formats, live TV displays, iPad score input, and team registration.
 
+![Live TV scoreboard](docs/images/tv-scoreboard.png)
+
+## Screenshots
+
+| | |
+|---|---|
+| ![iPad controller](docs/images/ipad-controller.png) **iPad controller**: scores, 3-2-1 start, winner, TV control | ![Match winner on TV](docs/images/tv-match-winner.png) **Match winner** with the next match |
+| ![Bracket on TV](docs/images/tv-bracket.png) **Bracket display**, updates live | ![Admin tournament view](docs/images/admin-tournament.png) **Admin**: bracket with per-match editing |
+| ![Registration management](docs/images/admin-registrations.png) **Registration management** | ![Public registration](docs/images/registration.png) **Public team registration** by code / QR |
+
+![Landing page](docs/images/landing.png)
+
 ## Features
 
 ### Tournament Formats
-- Single Elimination
-- Double Elimination  
+- Single Elimination (byes go to the top seeds and are resolved automatically)
+- Double Elimination (full losers bracket, grand final and bracket reset)
 - Round Robin
-- Round Robin with Playoffs
-- Swiss System
+- Round Robin with Playoffs (top 4 into semifinals; needs at least 4 teams)
+- Swiss System (rounds are paired by record, avoiding rematches: **Next Swiss Round** in the admin view)
 
 ### Real-Time Display
 - TV-optimized display modes (scoreboard, bracket, countdown)
-- WebSocket-powered live updates
+- WebSocket-powered live updates: a score tap reaches the TVs in a few milliseconds
+- Several tournaments can run side by side; each has its own display state, theme and TVs
+- A TV that reloads (or a new TV) picks up the current match, score, mode and running clock
 - Multiple theme options (dark, hacker, neon, princess)
 - QR code pairing for controllers
 
@@ -57,8 +71,9 @@ flask run
 Open `http://localhost:5000` in your browser.
 
 ### Default Login
-- Username: `admin`
-- Password: `password`
+On first start, if no admin exists, an `admin` user is created.
+Set `ADMIN_PASSWORD` (environment or `.env`) **before the first start** to choose its password;
+otherwise a built-in default is used and a warning is logged. Change it right away under Admin → Users.
 
 ---
 
@@ -77,10 +92,15 @@ scoreboard/
 │   │   └── register.py   # Public registration
 │   ├── templates/        # Jinja2 templates
 │   ├── static/           # CSS, JS, images
+│   ├── brackets.py       # Bracket generation and progression (all formats)
+│   ├── realtime.py       # Socket.IO broadcasts to displays and controllers
+│   ├── registration.py   # Team validation and registration rules
+│   ├── schema.py         # Adds new columns to existing databases on startup
 │   ├── models.py         # Database models
 │   └── utils.py          # Helper functions
 ├── docs/
-│   └── API.md            # External API documentation
+│   ├── API.md            # External API documentation
+│   └── images/           # README screenshots
 ├── tests/                # pytest test suite
 ├── config.py             # Configuration
 ├── requirements.txt      # Python dependencies
@@ -168,6 +188,22 @@ TVs can be controlled via:
 - Admin panel
 - External API
 
+TV screens don't need to log in. They can only report that their 3-2-1 countdown finished
+and that the match clock ran out (which asks the iPad to confirm the winner); every other
+display change needs an admin login or an API token.
+
+### Running the event
+
+1. Open `/display/live/<tournament id>` on each TV (full screen).
+2. Open `/input/tournament/<tournament id>/ipad` on the iPad (logged in).
+3. **Start Match (3-2-1)** starts the countdown and clock on every TV for that tournament.
+4. Tap **+ / −** for points; the TVs update instantly.
+5. When the clock runs out the iPad asks you to confirm the winner (tied: overtime).
+   **Team X Wins** ends the match at any time. The bracket advances and the TVs show
+   the winner, then the next match.
+6. A wrong result can be undone in the admin view (edit match → Reset) as long as the
+   next match hasn't been played yet.
+
 ---
 
 ## External API
@@ -192,6 +228,11 @@ curl -X GET http://localhost:5000/ext/v1/tournament/1/current \
 | `/ext/v1/match/{id}/set-winner` | POST | Complete match |
 | `/ext/v1/display/mode` | POST | Change TV display |
 | `/ext/v1/countdown/start` | POST | Start timer |
+
+Responses worth handling:
+- `403`: the token lacks the permission, or is scoped to a different tournament.
+- `409`: the match was already completed (e.g. two devices pressed "winner" at once).
+- `400`: invalid input, e.g. a score that isn't a whole number from 0 to 9999.
 
 ### Permission Scopes
 - `tournament:read` - Read tournament info
@@ -224,9 +265,14 @@ git push heroku main
 
 | Variable | Description | Required |
 |----------|-------------|----------|
-| `SECRET_KEY` | Flask secret key | Yes |
-| `DATABASE_URL` | Database connection string | No (defaults to SQLite) |
+| `SECRET_KEY` | Flask secret key. Without it, a key file on disk is used, which Heroku wipes on restart (everyone is logged out) | Yes |
+| `DATABASE_URL` | Database connection string (`postgres://` is accepted). Defaults to SQLite, which Heroku also wipes on restart | Yes on Heroku |
+| `ADMIN_PASSWORD` | Password for the `admin` account created on first start | Recommended |
+| `SOCKETIO_ASYNC_MODE` | Force `gevent` / `eventlet` / `threading`; detected automatically | No |
 | `FLASK_DEBUG` | Enable debug mode | No |
+
+Run with one gunicorn worker (as in the `Procfile`): live updates are broadcast from memory.
+New database columns are added automatically on startup, so an existing database keeps working after an update.
 
 ---
 
@@ -244,6 +290,10 @@ pytest
 # Run with coverage
 pytest --cov=app
 ```
+
+The suite plays every format to completion for 2–33 teams, checks the real-time events,
+permissions, input limits and concurrent completion, and syntax-checks the JavaScript on
+every page (that one needs Node.js and is skipped without it).
 
 ### Code Structure
 
@@ -263,9 +313,9 @@ The application uses Flask Blueprints for modularity:
 
 - Password hashing with scrypt
 - CSRF protection on all forms
-- Session-based authentication for admin
-- Token-based authentication for API
-- Input sanitization
+- Session-based authentication for admin (`SameSite=Lax`, `HttpOnly` cookies)
+- Token-based authentication for API; tokens can be limited to one tournament
+- User text is stored as typed and escaped on output
 
 ---
 

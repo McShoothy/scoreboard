@@ -2,15 +2,19 @@
 Utility functions for the RobotUprising Tournament app
 """
 import re
-import html
-from markupsafe import Markup, escape
+
+
+# NOTE: these functions clean *input* (trim, length, control characters,
+# allowed character sets). They deliberately do NOT HTML-escape: text is stored
+# as typed and escaped on *output* (Jinja autoescaping, textContent in JS).
+# Escaping on input double-escapes ("R&D" shows as "R&amp;D") and overflows
+# column lengths ("&" becomes 5 characters).
 
 
 def sanitize_text(text, max_length=100):
     """
-    Sanitize text input to prevent XSS attacks.
-    - Escapes HTML entities
-    - Removes potentially dangerous characters
+    Clean free text input.
+    - Removes control characters
     - Limits length
     """
     if text is None:
@@ -29,49 +33,29 @@ def sanitize_text(text, max_length=100):
     # Remove null bytes and other control characters (except newline/tab)
     text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text)
     
-    # HTML escape to prevent XSS
-    text = html.escape(text, quote=True)
-    
     return text
 
 
-def sanitize_team_name(name):
-    """Sanitize team name - alphanumeric, spaces, and common punctuation only. Max 8 chars."""
-    if name is None:
-        return ""
-    
-    name = str(name).strip()[:8]  # Max 8 characters for team names
-    
-    # Allow only safe characters for team names
-    # Alphanumeric, spaces, hyphens, underscores, dots, apostrophes
-    name = re.sub(r'[^\w\s\-_.\'&!]', '', name, flags=re.UNICODE)
-    
-    # Remove multiple consecutive spaces
-    name = re.sub(r'\s+', ' ', name)
-    
-    # HTML escape
-    name = html.escape(name, quote=True)
-    
-    return name
+MAX_SCORE = 9999
 
 
-def sanitize_player_name(name):
-    """Sanitize player name - more permissive than team names. Max 10 chars."""
-    if name is None:
-        return ""
-    
-    name = str(name).strip()[:10]  # Max 10 characters for player names
-    
-    # Allow alphanumeric, spaces, hyphens, underscores, dots
-    name = re.sub(r'[^\w\s\-_.]', '', name, flags=re.UNICODE)
-    
-    # Remove multiple consecutive spaces
-    name = re.sub(r'\s+', ' ', name)
-    
-    # HTML escape
-    name = html.escape(name, quote=True)
-    
-    return name
+def parse_score(value):
+    """Parse a score from user/API input: an integer from 0 to MAX_SCORE.
+
+    Raises ValueError with a readable message otherwise (bools are rejected:
+    JSON true would otherwise count as 1).
+    """
+    if isinstance(value, bool):
+        raise ValueError('Scores must be whole numbers')
+    try:
+        score = int(value)
+    except (TypeError, ValueError):
+        raise ValueError('Scores must be whole numbers')
+    if isinstance(value, float) and value != score:
+        raise ValueError('Scores must be whole numbers')
+    if not 0 <= score <= MAX_SCORE:
+        raise ValueError(f'Scores must be between 0 and {MAX_SCORE}')
+    return score
 
 
 def sanitize_message(message):
@@ -79,13 +63,7 @@ def sanitize_message(message):
     if message is None:
         return ""
     
-    message = str(message).strip()[:500]
-    
-    # Remove potentially dangerous tags but keep basic formatting intent
-    # HTML escape everything
-    message = html.escape(message, quote=True)
-    
-    return message
+    return sanitize_text(message, max_length=500)
 
 
 # Theme definitions - Complete visual overhauls

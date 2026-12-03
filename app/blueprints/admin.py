@@ -7,13 +7,47 @@ import logging
 import json
 
 from app import db, socketio
-from app.models import Team, Tournament, Match, Admin, APIToken
-from app.utils import sanitize_team_name, sanitize_player_name, sanitize_text
+from app.models import Team, Tournament, Match, Admin, APIToken, TVSession, DisplayState
+from app.utils import sanitize_text, parse_score
+from app.registration import validate_team, name_taken
 from app.blueprints.auth import login_required
+from app.brackets import (
+    FORMATS, generate_bracket, calculate_standings, seed_playoffs, create_next_swiss_round,
+    complete_match_with_winner, MatchAlreadyCompleted, undo_match_result, set_next_current_match,
+)
+from app.realtime import (
+    emit_score_update, emit_match_complete, emit_current_match_changed, emit_bracket_update,
+)
 
 logger = logging.getLogger(__name__)
 
 admin = Blueprint('admin', __name__)
+
+VALID_FORMATS = set(FORMATS)
+
+
+def _int_or(value, default):
+    """Parse an int from form/JSON input, falling back to default on bad input."""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _team_in_matches(team_id):
+    return Match.query.filter(
+        (Match.team1_id == team_id) | (Match.team2_id == team_id) | (Match.winner_id == team_id)
+    ).first() is not None
+
+
+def _clear_display_refs(team_id):
+    """Displays showing this team as winner must let go before it is deleted."""
+    DisplayState.query.filter_by(winner_team_id=team_id).update({'winner_team_id': None})
+    TVSession.query.filter_by(winner_team_id=team_id).update({'winner_team_id': None})
+
+
+def _min_teams_for(format_type):
+    return 4 if format_type == 'round_robin_playoffs' else 2
 
 
 # ==================== Dashboard ====================
@@ -34,23 +68,17 @@ def admin_index():
 def manage_teams():
     """Manage global teams."""
     if request.method == 'POST':
-        name = sanitize_team_name(request.form.get('name'))
-        player1 = sanitize_player_name(request.form.get('player1'))
-        player2 = sanitize_player_name(request.form.get('player2'))
-        
-        if not name or not player1 or not player2:
-            flash('All fields are required', 'error')
+        fields, error = validate_team(request.form.get('name'), request.form.get('player1'),
+                                      request.form.get('player2'))
+        if error:
+            flash(error, 'error')
             return redirect(url_for('admin.manage_teams'))
         
-        existing_team = Team.query.filter(
-            db.func.lower(Team.name) == name.lower(),
-            Team.tournament_id == None
-        ).first()
-        if existing_team:
-            flash(f'Team name "{name}" already exists. Please choose a unique name.', 'error')
+        if name_taken(fields['name'], None):
+            flash(f'Team name "{fields["name"]}" already exists. Please choose a unique name.', 'error')
             return redirect(url_for('admin.manage_teams'))
         
-        team = Team(name=name, player1=player1, player2=player2)
+        team = Team(name=fields['name'], player1=fields['player1'], player2=fields['player2'])
         db.session.add(team)
         db.session.commit()
         return redirect(url_for('admin.manage_teams'))
@@ -64,6 +92,10 @@ def manage_teams():
 def delete_team(team_id):
     """Delete a team."""
     team = db.get_or_404(Team, team_id)
+    if _team_in_matches(team_id):
+        flash(f'Team "{team.name}" is part of a tournament bracket and cannot be deleted', 'error')
+        return redirect(url_for('admin.manage_teams'))
+    _clear_display_refs(team_id)
     db.session.delete(team)
     db.session.commit()
     return redirect(url_for('admin.manage_teams'))
@@ -75,21 +107,18 @@ def delete_team(team_id):
 @login_required
 def manage_tournaments():
     """Create and manage tournaments."""
-    from app.blueprints.bracket import (
-        create_single_elimination_bracket, create_double_elimination_bracket,
-        create_round_robin, create_round_robin_playoffs, create_swiss_round
-    )
-    
     if request.method == 'POST':
         name = sanitize_text(request.form.get('name'), max_length=100)
         if not name:
             flash('Tournament name is required', 'error')
             return redirect(url_for('admin.manage_tournaments'))
             
-        timer_minutes = int(request.form.get('timer_minutes', 2))
-        timer_seconds = int(request.form.get('timer_seconds', 30))
-        timer_duration = timer_minutes * 60 + timer_seconds
+        timer_minutes = max(0, _int_or(request.form.get('timer_minutes'), 2))
+        timer_seconds = max(0, _int_or(request.form.get('timer_seconds'), 30))
+        timer_duration = timer_minutes * 60 + timer_seconds or 150
         format_type = request.form.get('format', 'single_elimination')
+        if format_type not in VALID_FORMATS:
+            format_type = 'single_elimination'
         registration_mode = request.form.get('registration_mode', 'open')
         
         tournament = Tournament(
@@ -102,17 +131,19 @@ def manage_tournaments():
         if registration_mode == 'open':
             custom_code = request.form.get('registration_code', '').strip()
             if custom_code:
-                tournament.registration_code = custom_code.upper()
+                custom_code = custom_code.upper()[:20]
+                if Tournament.query.filter_by(registration_code=custom_code).first():
+                    flash('That registration code is already in use', 'error')
+                    return redirect(url_for('admin.manage_tournaments'))
+                tournament.registration_code = custom_code
             else:
                 tournament.registration_code = Tournament.generate_registration_code()
             
             tournament.registration_open = True
             tournament.status = 'registration'
             
-            max_teams_str = request.form.get('max_teams', '').strip()
-            min_teams_str = request.form.get('min_teams', '').strip()
-            tournament.max_teams = int(max_teams_str) if max_teams_str else 16
-            tournament.min_teams = int(min_teams_str) if min_teams_str else 4
+            tournament.max_teams = max(2, _int_or(request.form.get('max_teams'), 16))
+            tournament.min_teams = max(2, _int_or(request.form.get('min_teams'), 4))
             
             tournament.require_confirmation = 'require_confirmation' in request.form
             tournament.require_email = 'require_email' in request.form
@@ -129,20 +160,15 @@ def manage_tournaments():
             db.session.add(tournament)
             db.session.commit()
             
-            team_ids = request.form.getlist('teams')
-            
-            if format_type == 'single_elimination':
-                create_single_elimination_bracket(tournament.id, team_ids)
-            elif format_type == 'double_elimination':
-                create_double_elimination_bracket(tournament.id, team_ids)
-            elif format_type == 'round_robin':
-                create_round_robin(tournament.id, team_ids)
-            elif format_type == 'round_robin_playoffs':
-                create_round_robin_playoffs(tournament.id, team_ids)
-            elif format_type == 'swiss':
-                create_swiss_round(tournament.id, team_ids, round_num=1)
-            else:
-                create_single_elimination_bracket(tournament.id, team_ids)
+            team_ids = list(dict.fromkeys(  # de-duplicate, keep order
+                tid for tid in (_int_or(t, None) for t in request.form.getlist('teams'))
+                if tid is not None and db.session.get(Team, tid)))
+            if len(team_ids) < _min_teams_for(format_type):
+                db.session.delete(tournament)
+                db.session.commit()
+                flash(f'Select at least {_min_teams_for(format_type)} teams for this format', 'error')
+                return redirect(url_for('admin.manage_tournaments'))
+            generate_bracket(tournament.id, format_type, team_ids)
             
             return redirect(url_for('admin.view_tournament', tournament_id=tournament.id))
     
@@ -166,52 +192,14 @@ def view_tournament(tournament_id):
     if tournament.format in ['round_robin', 'round_robin_playoffs', 'swiss']:
         standings = calculate_standings(tournament_id)
     
-    all_teams = Team.query.filter_by(tournament_id=tournament_id).order_by(Team.name).all()
+    # Teams registered to the tournament plus any (global) teams in its matches,
+    # otherwise the match editor's dropdowns can't show them and saving clears them
+    in_matches = {t for m in matches for t in (m.team1_id, m.team2_id) if t}
+    all_teams = Team.query.filter(
+        (Team.tournament_id == tournament_id) | Team.id.in_(in_matches or [0])
+    ).order_by(Team.name).all()
     
     return render_template('admin/tournament_view.html', tournament=tournament, matches=matches, standings=standings, all_teams=all_teams)
-
-
-def calculate_standings(tournament_id):
-    """Calculate team standings based on completed matches."""
-    matches = Match.query.filter_by(tournament_id=tournament_id, is_completed=True).all()
-    
-    team_stats = {}
-    
-    for match in matches:
-        if match.team1_id:
-            if match.team1_id not in team_stats:
-                team_stats[match.team1_id] = {'wins': 0, 'losses': 0, 'points_for': 0, 'points_against': 0, 'matches_played': 0, 'team': match.team1}
-            team_stats[match.team1_id]['points_for'] += match.team1_score
-            team_stats[match.team1_id]['points_against'] += match.team2_score if match.team2_id else 0
-            team_stats[match.team1_id]['matches_played'] += 1
-            if match.winner_id == match.team1_id:
-                team_stats[match.team1_id]['wins'] += 1
-            elif match.winner_id:
-                team_stats[match.team1_id]['losses'] += 1
-        
-        if match.team2_id:
-            if match.team2_id not in team_stats:
-                team_stats[match.team2_id] = {'wins': 0, 'losses': 0, 'points_for': 0, 'points_against': 0, 'matches_played': 0, 'team': match.team2}
-            team_stats[match.team2_id]['points_for'] += match.team2_score
-            team_stats[match.team2_id]['points_against'] += match.team1_score
-            team_stats[match.team2_id]['matches_played'] += 1
-            if match.winner_id == match.team2_id:
-                team_stats[match.team2_id]['wins'] += 1
-            elif match.winner_id:
-                team_stats[match.team2_id]['losses'] += 1
-    
-    standings = []
-    for team_id, stats in team_stats.items():
-        stats['team_id'] = team_id
-        stats['point_diff'] = stats['points_for'] - stats['points_against']
-        standings.append(stats)
-    
-    standings.sort(key=lambda x: (x['wins'], x['point_diff'], x['points_for']), reverse=True)
-    
-    for i, entry in enumerate(standings):
-        entry['rank'] = i + 1
-    
-    return standings
 
 
 @admin.route('/tournaments/<int:tournament_id>/delete', methods=['POST'])
@@ -219,7 +207,23 @@ def calculate_standings(tournament_id):
 def delete_tournament(tournament_id):
     """Delete a tournament."""
     tournament = db.get_or_404(Tournament, tournament_id)
+    team_ids = [t.id for t in Team.query.filter_by(tournament_id=tournament_id)]
+    DisplayState.query.filter_by(tournament_id=tournament_id).delete()
+    if team_ids:
+        DisplayState.query.filter(DisplayState.winner_team_id.in_(team_ids)).update(
+            {'winner_team_id': None}, synchronize_session=False)
+        TVSession.query.filter(TVSession.winner_team_id.in_(team_ids)).update(
+            {'winner_team_id': None}, synchronize_session=False)
+    # Self-referencing links first, then the matches
+    Match.query.filter_by(tournament_id=tournament_id).update(
+        {'next_match_id': None, 'loser_next_match_id': None}, synchronize_session=False)
     Match.query.filter_by(tournament_id=tournament_id).delete()
+    # Teams that registered for this tournament belong to it
+    Team.query.filter_by(tournament_id=tournament_id).delete()
+    # Detach displays; disable tokens scoped to it (setting their scope to
+    # NULL would silently widen them to every tournament)
+    TVSession.query.filter_by(tournament_id=tournament_id).update({'tournament_id': None})
+    APIToken.query.filter_by(tournament_id=tournament_id).update({'is_active': False})
     db.session.delete(tournament)
     db.session.commit()
     return redirect(url_for('admin.manage_tournaments'))
@@ -234,28 +238,39 @@ def advance_to_playoffs(tournament_id):
     if tournament.format != 'round_robin_playoffs':
         return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
     
-    standings = calculate_standings(tournament_id)
+    if Match.query.filter_by(tournament_id=tournament_id, match_type='group', is_completed=False).first():
+        flash('Some group-stage matches are not finished yet; standings may change', 'warning')
     
-    if len(standings) < 4:
+    ok, error = seed_playoffs(tournament_id)
+    if not ok:
+        flash(error, 'error')
         return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
     
-    semifinals = Match.query.filter_by(tournament_id=tournament_id, round_number=100).order_by(Match.match_number).all()
-    
-    if len(semifinals) >= 2:
-        semifinals[0].team1_id = standings[0]['team_id']
-        semifinals[0].team2_id = standings[3]['team_id']
-        
-        semifinals[1].team1_id = standings[1]['team_id']
-        semifinals[1].team2_id = standings[2]['team_id']
-        
-        tournament.current_phase = 'playoffs'
-        semifinals[0].is_current = True
-        
-        db.session.commit()
-    
+    tournament.current_phase = 'playoffs'
+    db.session.commit()
+    emit_bracket_update(tournament_id)
+    current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
+    if current:
+        emit_current_match_changed(current)
     return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
 
 
+@admin.route('/tournaments/<int:tournament_id>/swiss/next-round', methods=['POST'])
+@login_required
+def swiss_next_round(tournament_id):
+    """Pair the next Swiss round from the current standings."""
+    tournament = db.get_or_404(Tournament, tournament_id)
+    if tournament.format != 'swiss':
+        flash('Only Swiss tournaments have additional rounds', 'error')
+        return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
+    
+    ok, message = create_next_swiss_round(tournament_id)
+    flash(message, 'success' if ok else 'error')
+    if ok:
+        emit_bracket_update(tournament_id)
+        current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
+        if current:
+            emit_current_match_changed(current)
     return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
 
 
@@ -264,58 +279,69 @@ def advance_to_playoffs(tournament_id):
 def edit_match(match_id):
     """Manually edit match details (teams, scores, state)."""
     match = db.get_or_404(Match, match_id)
+    back = redirect(url_for('admin.view_tournament', tournament_id=match.tournament_id))
+    action = request.form.get('action')
     
-    # 1. Update Teams
+    # Reopening must happen before anything else changes, so the winner and
+    # loser can be pulled back out of the matches they advanced into.
+    if action == 'reset' or (action == 'mark_complete' and match.is_completed):
+        ok, error = undo_match_result(match)
+        if not ok:
+            db.session.rollback()
+            flash(f'Cannot change match {match.match_number}: {error}', 'error')
+            return back
+    
+    # 1. Update Teams (empty string clears the slot)
     team1_id = request.form.get('team1_id')
     team2_id = request.form.get('team2_id')
+    if team1_id is not None:
+        match.team1_id = _int_or(team1_id, None) if team1_id.strip() else None
+    if team2_id is not None:
+        match.team2_id = _int_or(team2_id, None) if team2_id.strip() else None
     
-    # Allow setting to None if empty string passed, otherwise int
-    match.team1_id = int(team1_id) if team1_id and team1_id.strip() else None
-    match.team2_id = int(team2_id) if team2_id and team2_id.strip() else None
+    # 2. Update Scores (invalid numbers keep the current value)
+    if action != 'reset':
+        for key in ('team1_score', 'team2_score'):
+            try:
+                setattr(match, key, parse_score(request.form.get(key)))
+            except ValueError:
+                pass  # keep the current score on invalid input
     
-    # 2. Update Scores
-    try:
-        match.team1_score = int(request.form.get('team1_score', 0))
-        match.team2_score = int(request.form.get('team2_score', 0))
-    except ValueError:
-        pass # Ignore invalid numbers
-        
-    # 3. Update State (e.g. force complete or reset)
-    action = request.form.get('action')
+    # 3. Update State
+    next_current = None
     if action == 'mark_complete':
-        match.is_completed = True
-        match.is_current = False
-        winner_id = request.form.get('winner_id')
-        match.winner_id = int(winner_id) if winner_id and winner_id.strip() else None
-        
-        # Trigger basic progression logic if needed? 
-        # For manual edit, we might trust the admin set everything correctly, 
-        # but if they want auto-progression they should use the normal flow.
-        # Here we just save the state.
-        
-    elif action == 'reset':
-        match.is_completed = False
-        match.winner_id = None
-        match.team1_score = 0
-        match.team2_score = 0
-        
+        winner_id = _int_or(request.form.get('winner_id'), None)
+        if winner_id is None or winner_id not in (match.team1_id, match.team2_id):
+            db.session.rollback()
+            flash('Pick a winner from the two teams in this match', 'error')
+            return back
+        # Same path as a normal result: advances winner/loser, resolves byes,
+        # picks the next current match.
+        try:
+            next_current = complete_match_with_winner(match, winner_id)
+        except MatchAlreadyCompleted:
+            flash('That match was just completed by someone else; reload and check', 'error')
+            return back
     elif action == 'set_current':
-        # Reset other current matches in tournament
         Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).update({'is_current': False})
         match.is_current = True
-        match.is_completed = False
-        
+    
+    if action != 'mark_complete':
+        set_next_current_match(match.tournament_id)
     db.session.commit()
     
-    # Emit update for displays
-    socketio.emit('score_update', {
-        'match_id': match.id,
-        'team1_score': match.team1_score,
-        'team2_score': match.team2_score
-    })
+    # Tell the monitors
+    if action == 'mark_complete':
+        emit_match_complete(match, next_current, source='admin')
+    else:
+        emit_score_update(match, source='admin')
+        emit_bracket_update(match.tournament_id)
+        current = Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).first()
+        if current:
+            emit_current_match_changed(current)
     
     flash(f"Match {match.match_number} updated successfully", "success")
-    return redirect(url_for('admin.view_tournament', tournament_id=match.tournament_id))
+    return back
 
 
 # ==================== User Management ====================
@@ -332,8 +358,15 @@ def manage_users():
 @login_required
 def add_user():
     """Add an admin user."""
-    username = request.form.get('username')
-    password = request.form.get('password')
+    username = (request.form.get('username') or '').strip()
+    password = request.form.get('password') or ''
+    
+    if not username or len(username) > 80:
+        flash('Username is required (max 80 characters)', 'error')
+        return redirect(url_for('admin.manage_users'))
+    if len(password) < 8:
+        flash('Password must be at least 8 characters', 'error')
+        return redirect(url_for('admin.manage_users'))
     
     if Admin.query.filter_by(username=username).first():
         flash('Username already exists', 'error')
@@ -367,7 +400,10 @@ def delete_user(user_id):
 def change_user_password(user_id):
     """Change an admin user's password."""
     admin_user = db.get_or_404(Admin, user_id)
-    new_password = request.form.get('password')
+    new_password = request.form.get('password') or ''
+    if len(new_password) < 8:
+        flash('Password must be at least 8 characters', 'error')
+        return redirect(url_for('admin.manage_users'))
     admin_user.set_password(new_password)
     db.session.commit()
     flash(f'Password changed for {admin_user.username}', 'success')
@@ -408,34 +444,23 @@ def admin_confirm_team(tournament_id, team_id):
 @admin.route('/tournament/<int:tournament_id>/team/add', methods=['POST'])
 @login_required
 def admin_add_team_to_tournament(tournament_id):
-    """Manually add a team to a tournament."""
+    """Manually add a team to a tournament (works even with registration closed)."""
     tournament = db.get_or_404(Tournament, tournament_id)
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     
-    name = sanitize_team_name(data.get('name', ''))
-    player1 = sanitize_player_name(data.get('player1', ''))
-    player2 = sanitize_player_name(data.get('player2', ''))
+    if Match.query.filter_by(tournament_id=tournament_id).first():
+        return jsonify({'success': False, 'error': 'The bracket has already been generated'}), 400
     
-    if not name or not player1 or not player2:
-        return jsonify({'success': False, 'error': 'All fields are required'}), 400
-    
-    existing = Team.query.filter(
-        db.func.lower(Team.name) == name.lower(),
-        Team.tournament_id == tournament_id
-    ).first()
-    if existing:
-        return jsonify({'success': False, 'error': f'Team name "{name}" already exists in this tournament'}), 400
-    
-    if tournament.get_registered_team_count() >= tournament.max_teams:
+    fields, error = validate_team(data.get('name'), data.get('player1'), data.get('player2'),
+                                  require_players=bool(tournament.require_player_names))
+    if error:
+        return jsonify({'success': False, 'error': error}), 400
+    if name_taken(fields['name'], tournament_id):
+        return jsonify({'success': False, 'error': f'Team name "{fields["name"]}" already exists in this tournament'}), 400
+    if tournament.max_teams and tournament.get_registered_team_count() >= tournament.max_teams:
         return jsonify({'success': False, 'error': 'Tournament is full'}), 400
     
-    team = Team(
-        name=name,
-        player1=player1,
-        player2=player2,
-        tournament_id=tournament_id,
-        is_confirmed=True
-    )
+    team = Team(tournament_id=tournament_id, is_confirmed=True, **fields)
     db.session.add(team)
     db.session.commit()
     
@@ -454,8 +479,12 @@ def admin_reject_team(tournament_id, team_id):
     team = db.get_or_404(Team, team_id)
     if team.tournament_id != tournament_id:
         return jsonify({'success': False, 'error': 'Team not in this tournament'}), 400
+    if _team_in_matches(team_id):
+        return jsonify({'success': False,
+                        'error': 'This team is already in the bracket; edit the match instead'}), 400
     
     team_name = team.name
+    _clear_display_refs(team_id)
     db.session.delete(team)
     db.session.commit()
     
@@ -505,41 +534,28 @@ def admin_toggle_registration(tournament_id):
 @login_required
 def admin_start_tournament(tournament_id):
     """Start the tournament (close registration, generate bracket)."""
-    from app.blueprints.bracket import (
-        create_single_elimination_bracket, create_double_elimination_bracket,
-        create_round_robin, create_round_robin_playoffs, create_swiss_round
-    )
-    
     tournament = db.get_or_404(Tournament, tournament_id)
+    
+    if tournament.status not in ('registration', 'ready') or \
+            Match.query.filter_by(tournament_id=tournament_id).first():
+        return jsonify({'success': False, 'error': 'Tournament has already been started'}), 400
     
     teams = Team.query.filter_by(tournament_id=tournament_id, is_confirmed=True).all()
     team_ids = [t.id for t in teams]
     
-    if len(teams) < (tournament.min_teams or 2):
+    needed = max(tournament.min_teams or 2, _min_teams_for(tournament.format))
+    if len(teams) < needed:
         return jsonify({
             'success': False, 
-            'error': f'Need at least {tournament.min_teams or 2} confirmed teams to start'
+            'error': f'Need at least {needed} confirmed teams to start'
         }), 400
     
     tournament.registration_open = False
     tournament.status = 'in_progress'
-    tournament.current_phase = 'bracket'
+    tournament.current_phase = 'group' if tournament.format in ('round_robin', 'round_robin_playoffs', 'swiss') else 'bracket'
     db.session.commit()
     
-    format_type = tournament.format or 'single_elimination'
-    
-    if format_type == 'single_elimination':
-        create_single_elimination_bracket(tournament_id, team_ids)
-    elif format_type == 'double_elimination':
-        create_double_elimination_bracket(tournament_id, team_ids)
-    elif format_type == 'round_robin':
-        create_round_robin(tournament_id, team_ids)
-    elif format_type == 'round_robin_playoffs':
-        create_round_robin_playoffs(tournament_id, team_ids)
-    elif format_type == 'swiss':
-        create_swiss_round(tournament_id, team_ids, round_num=1)
-    else:
-        create_single_elimination_bracket(tournament_id, team_ids)
+    generate_bracket(tournament_id, tournament.format or 'single_elimination', team_ids)
     
     socketio.emit('tournament_started', {
         'tournament_id': tournament_id,
@@ -589,18 +605,16 @@ def manage_api_tokens():
 def create_api_token():
     """Create a new API token."""
     admin_id = session.get('admin_id')
-    data = request.get_json() or request.form.to_dict()
+    data = request.get_json(silent=True) or request.form.to_dict()
     
-    name = data.get('name', 'Unnamed Token').strip()
+    name = str(data.get('name') or 'Unnamed Token').strip()[:80]
     if not name:
         name = 'Unnamed Token'
     
     # Get tournament scope (optional)
-    tournament_id = data.get('tournament_id')
-    if tournament_id:
-        tournament_id = int(tournament_id) if tournament_id != '' else None
-    else:
-        tournament_id = None
+    tournament_id = _int_or(data.get('tournament_id'), None)
+    if tournament_id is not None and not db.session.get(Tournament, tournament_id):
+        return jsonify({'success': False, 'error': 'Tournament not found'}), 400
     
     # Get permissions
     permissions = data.get('permissions')
@@ -611,13 +625,19 @@ def create_api_token():
             permissions = APIToken.SCOPES
     elif not permissions:
         permissions = APIToken.SCOPES
+    # Only keep known scopes
+    if not isinstance(permissions, list):
+        permissions = [permissions]
+    permissions = [p for p in permissions if p in APIToken.SCOPES]
+    if not permissions:
+        return jsonify({'success': False, 'error': 'No valid permissions selected'}), 400
     
     # Get expiration
     expires_at = None
-    expires_days = data.get('expires_days')
-    if expires_days:
+    expires_days = _int_or(data.get('expires_days'), None)
+    if expires_days and expires_days > 0:
         from datetime import timedelta
-        expires_at = datetime.now(timezone.utc) + timedelta(days=int(expires_days))
+        expires_at = datetime.now(timezone.utc) + timedelta(days=expires_days)
     
     # Create token
     token, raw_token = APIToken.create_token(

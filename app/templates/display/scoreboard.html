@@ -156,9 +156,24 @@
         socket.emit('join_tournament', { tournament_id: tournamentId });
         console.log('Connected to tournament room');
     });
+
+    // Only react to this tournament's events; coalesce bursts into one reload
+    const isMine = d => !d || d.tournament_id == null || Number(d.tournament_id) === tournamentId;
+    let reloadTimer = null;
+    function scheduleReload(delay) {
+        if (reloadTimer) return;
+        reloadTimer = setTimeout(() => location.reload(), delay || 300);
+    }
+
     
     socket.on('score_update', function(data) {
-        if (matchId && data.match_id === matchId) {
+        if (!isMine(data)) return;
+        if (data.match_id !== matchId) {
+            // The current match changed since this page loaded
+            if (data.tournament_id != null) scheduleReload();
+            return;
+        }
+        {
             document.getElementById('team1-score').textContent = data.team1_score;
             document.getElementById('team2-score').textContent = data.team2_score;
             
@@ -174,11 +189,11 @@
     
     socket.on('match_complete', function(data) {
         // Reload to show next match
-        setTimeout(() => location.reload(), 2000);
+        if (isMine(data)) scheduleReload(2000);
     });
     
     socket.on('current_match_changed', function(data) {
-        location.reload();
+        if (isMine(data)) scheduleReload();
     });
     
     // Auto-refresh every 60 seconds as backup

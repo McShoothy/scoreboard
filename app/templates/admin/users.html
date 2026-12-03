@@ -65,7 +65,7 @@
                                     {% if admin.id != session.admin_id %}
                                     <form action="{{ url_for('admin.delete_user', user_id=admin.id) }}" method="POST"
                                         class="d-inline"
-                                        onsubmit="return confirm('Delete admin {{ admin.username }}?')">
+                                        data-username="{{ admin.username }}" onsubmit="return confirm('Delete admin ' + this.dataset.username + '?')">
                                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
                                         <button type="submit" class="btn btn-sm btn-outline-danger">
                                             <i class="bi bi-trash"></i>
@@ -91,7 +91,7 @@
                                                 <div class="mb-3">
                                                     <label class="form-label">New Password</label>
                                                     <input type="password" name="password" class="form-control" required
-                                                        minlength="4">
+                                                        minlength="8">
                                                 </div>
                                             </div>
                                             <div class="modal-footer border-secondary">
@@ -125,7 +125,7 @@
                     </div>
                     <div class="mb-3">
                         <label class="form-label">Password</label>
-                        <input type="password" name="password" class="form-control" required minlength="4">
+                        <input type="password" name="password" class="form-control" required minlength="8">
                     </div>
                     <button type="submit" class="btn btn-ru w-100">
                         <i class="bi bi-plus-circle me-2"></i>Add Admin

@@ -1180,7 +1180,7 @@
 
     // Load initial state
     function loadDisplayState() {
-        fetch('/api/display/state')
+        fetch('/api/display/state?tournament_id=' + tournamentId)
             .then(r => r.json())
             .then(data => {
                 updateDisplay(data);
@@ -1221,6 +1221,7 @@
 
     // Update display based on state
     function updateDisplay(state) {
+        cancelWinnerScreenTimeout();
         // Apply theme if present
         if (state.theme_css) {
             applyThemeCSS(state.theme_css);
@@ -1262,8 +1263,25 @@
         }
 
         // Show next match info in waiting mode
-        if (state.mode === 'waiting' && state.next_match) {
-            showWaitingWithNextMatch(state.next_match);
+        if (state.mode === 'waiting') {
+            if (state.next_match) {
+                showWaitingWithNextMatch(state.next_match);
+            } else {
+                // Nothing left to play: don't keep advertising the last match
+                ['next-team1-name', 'next-team2-name'].forEach(id => document.getElementById(id).textContent = '—');
+                ['next-team1-players', 'next-team2-players'].forEach(id => document.getElementById(id).textContent = '');
+                document.getElementById('next-match-label').textContent = 'All matches complete';
+            }
+        }
+
+        // Resume a running match clock (e.g. after this monitor was reloaded)
+        if (state.mode === 'scoreboard' && state.timer_started_at && state.timer_duration && !timerInterval && !isOvertime) {
+            const elapsed = (Date.parse(state.server_time) - Date.parse(state.timer_started_at)) / 1000;
+            const remaining = Math.round(state.timer_duration - elapsed);
+            if (elapsed >= 0 && remaining > 0) {
+                timerDuration = state.timer_duration;
+                startTimer(remaining);
+            }
         }
     }
 
@@ -1305,7 +1323,13 @@
     }
 
     // Socket event handlers
+    // Every broadcast carries tournament_id; ignore other tournaments' events
+    function isOtherTournament(data) {
+        return data && data.tournament_id != null && Number(data.tournament_id) !== tournamentId;
+    }
+
     socket.on('display_update', function (data) {
+        if (isOtherTournament(data)) return;
         console.log('Display update received:', data);
         // If data contains mode directly (from targeted TV command)
         if (data && data.mode) {
@@ -1323,13 +1347,25 @@
     });
 
     socket.on('score_update', function (data) {
-        if (data.match_id === currentMatchId) {
+        if (isOtherTournament(data)) return;
+        if (data.match_id !== currentMatchId) {
+            // A match in this tournament changed that we aren't showing:
+            // our view is stale (e.g. loaded before the match started), resync.
+            if (data.tournament_id != null) loadDisplayState();
+            return;
+        }
+        {
             const score1 = document.getElementById('team1-score');
             const score2 = document.getElementById('team2-score');
             const oldScore1 = parseInt(score1.textContent);
             const oldScore2 = parseInt(score2.textContent);
 
-            // Check which team scored
+            // Check which team scored (a side swap moves scores, nobody scored)
+            if (data.swap) {
+                score1.textContent = data.team1_score;
+                score2.textContent = data.team2_score;
+                return;
+            }
             if (data.team1_score > oldScore1) {
                 score1.classList.add('score-changed');
                 setTimeout(() => score1.classList.remove('score-changed'), 300);
@@ -1361,6 +1397,7 @@
     });
 
     socket.on('match_complete', function (data) {
+        if (isOtherTournament(data)) return;
         console.log('Match complete:', data);
 
         // Stop any running timer
@@ -1377,8 +1414,19 @@
         }
     });
 
+    // Pending "go back to waiting screen" after a result; cancelled when the
+    // operator moves on (countdown, new mode) so it can't hijack the next match
+    let winnerScreenTimeout = null;
+    function cancelWinnerScreenTimeout() {
+        if (winnerScreenTimeout) {
+            clearTimeout(winnerScreenTimeout);
+            winnerScreenTimeout = null;
+        }
+    }
+
     // Show match winner announcement with next teams
     function showMatchWinner(winner, nextMatch) {
+        cancelWinnerScreenTimeout();
         // Update winner info
         document.getElementById('match-winner-name').textContent = winner.name;
         document.getElementById('match-winner-players').textContent =
@@ -1398,9 +1446,11 @@
         document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
         document.getElementById('view-match-winner').classList.add('active');
         document.getElementById('live-badge').style.display = 'none';
+        document.getElementById('playing-next-indicator').classList.remove('visible');
 
         // After 10 seconds, transition to waiting screen
-        setTimeout(() => {
+        winnerScreenTimeout = setTimeout(() => {
+            winnerScreenTimeout = null;
             if (nextMatch) {
                 showWaitingWithNextMatch(nextMatch);
             } else {
@@ -1431,8 +1481,9 @@
         }
 
         // Update round label if available
-        if (nextMatch.round) {
-            document.getElementById('next-match-label').textContent = 'Round ' + nextMatch.round + ' - Next Match';
+        if (nextMatch.round_label || nextMatch.round) {
+            document.getElementById('next-match-label').textContent =
+                (nextMatch.round_label || ('Round ' + nextMatch.round)) + ' - Next Match';
         }
 
         // Hide all views and show waiting
@@ -1442,21 +1493,29 @@
     }
 
     socket.on('start_countdown', function(data) {
+        if (isOtherTournament(data)) return;
         console.log('Countdown started!', data);
         timerDuration = data.timer_duration || {{ tournament.timer_duration }};
+        isOvertime = false;
         startCountdown();
+        fetch('/api/display/state?tournament_id=' + tournamentId)
+            .then(r => r.json())
+            .then(state => { if (state.current_match) updateMatch(state.current_match); });
     });
 
     socket.on('current_match_changed', function (data) {
+        if (isOtherTournament(data)) return;
         loadDisplayState();
     });
 
-    socket.on('refresh_display', function () {
+    socket.on('refresh_display', function (data) {
+        if (isOtherTournament(data)) return;
         location.reload();
     });
 
     // Listen for theme changes
     socket.on('theme_change', function (data) {
+        if (isOtherTournament(data)) return;
         console.log('Theme change received:', data);
         if (data.theme_css) {
             applyThemeCSS(data.theme_css);
@@ -1618,13 +1677,13 @@
     }
 
     // Start the match timer
-    function startTimer() {
+    function startTimer(remaining) {
         // Initialize glitch bars if needed
         if (glitchBars.length === 0) {
             initGlitchBars();
         }
 
-        timerRemaining = timerDuration;
+        timerRemaining = (remaining > 0 && remaining < timerDuration) ? remaining : timerDuration;
         updateTimerDisplay();
 
         if (timerInterval) clearInterval(timerInterval);
@@ -1785,6 +1844,7 @@
 
     // Countdown animation
     function startCountdown() {
+        cancelWinnerScreenTimeout();
         const countdownView = document.getElementById('view-countdown');
         const countdownNumber = document.getElementById('countdown-number');
 
@@ -1857,7 +1917,7 @@
             fetch('/api/display/mode', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ mode: 'scoreboard' })
+                body: JSON.stringify({ mode: 'scoreboard', tournament_id: tournamentId })
             });
         }, 300);
     }

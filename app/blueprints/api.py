@@ -1,29 +1,23 @@
 """
 API blueprint - REST API routes for matches, display, TV, and registration.
 """
-from flask import Blueprint, request, jsonify, session, url_for
+from flask import Blueprint, request, jsonify, session, url_for, current_app
 from datetime import datetime, timezone, timedelta
 import logging
 
 from app import db, socketio
-from app.models import Match, Tournament, Team, DisplayState, TVSession
-from app.utils import sanitize_text, generate_theme_css, THEMES
-from app.utils import sanitize_text, generate_theme_css, THEMES
+from app.models import Match, Tournament, Team, DisplayState, TVSession, as_utc, utc_now
+from app.utils import sanitize_text, sanitize_message, generate_theme_css, THEMES
+from app.registration import register_team
+from app.utils import parse_score
+from app.brackets import complete_match_with_winner, MatchAlreadyCompleted
+from app.realtime import (emit_score_update, emit_match_complete, emit_current_match_changed,
+                          emit_display_update, display_payload)
 from app.blueprints.auth import login_required, api_login_required, admin_or_tv_required
 
 logger = logging.getLogger(__name__)
 
 api = Blueprint('api', __name__)
-
-
-def get_or_create_display_state():
-    """Get or create the singleton display state."""
-    state = DisplayState.query.first()
-    if not state:
-        state = DisplayState(mode='waiting')
-        db.session.add(state)
-        db.session.commit()
-    return state
 
 
 # ==================== Match API ====================
@@ -41,20 +35,17 @@ def get_match(match_id):
 def update_score(match_id):
     """Update match score."""
     match = db.get_or_404(Match, match_id)
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     
-    if 'team1_score' in data:
-        match.team1_score = data['team1_score']
-    if 'team2_score' in data:
-        match.team2_score = data['team2_score']
+    try:
+        for key in ('team1_score', 'team2_score'):
+            if key in data:
+                setattr(match, key, parse_score(data[key]))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
     
     db.session.commit()
-    
-    socketio.emit('score_update', {
-        'match_id': match_id,
-        'team1_score': match.team1_score,
-        'team2_score': match.team2_score
-    })
+    emit_score_update(match)
     
     return jsonify(match.to_dict())
 
@@ -64,6 +55,8 @@ def update_score(match_id):
 def swap_teams(match_id):
     """Swap team 1 and team 2 (ids and scores)."""
     match = db.get_or_404(Match, match_id)
+    if match.is_completed:
+        return jsonify({'error': 'Cannot swap teams in a completed match'}), 400
     
     # Swap IDs
     temp_id = match.team1_id
@@ -77,14 +70,9 @@ def swap_teams(match_id):
     
     db.session.commit()
     
-    # Emit update using the standard score_update event (or full match update)
-    # Using 'match_swap' as a specific event might be clearer for clients
-    socketio.emit('score_update', {
-        'match_id': match_id,
-        'team1_score': match.team1_score,
-        'team2_score': match.team2_score,
-        'swap': True
-    })
+    # Team names moved too, so displays must reload the match, not just scores
+    emit_score_update(match, swap=True)
+    emit_current_match_changed(match)
     
     return jsonify(match.to_dict())
 
@@ -94,60 +82,29 @@ def swap_teams(match_id):
 def complete_match(match_id):
     """Complete a match with a winner."""
     match = db.get_or_404(Match, match_id)
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     
-    winner_id = data.get('winner_id')
-    match.winner_id = winner_id
-    match.is_completed = True
-    match.is_current = False
+    if match.is_completed:
+        return jsonify({'error': 'Match is already completed'}), 400
     
-    # Advance winner to next match
-    if match.next_match_id:
-        next_match = db.session.get(Match, match.next_match_id, with_for_update=True)
-        if next_match:
-            if next_match.team1_id is None:
-                next_match.team1_id = winner_id
-            else:
-                next_match.team2_id = winner_id
+    try:
+        winner_id = int(data.get('winner_id'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'winner_id is required'}), 400
+    if winner_id not in (match.team1_id, match.team2_id):
+        return jsonify({'error': 'winner_id must be one of the teams in this match'}), 400
     
-    # Set next incomplete match as current
-    next_current = Match.query.filter_by(
-        tournament_id=match.tournament_id,
-        is_completed=False
-    ).filter(Match.team1_id.isnot(None), Match.team2_id.isnot(None)).first()
-    
-    if next_current:
-        next_current.is_current = True
-    
+    try:
+        next_current = complete_match_with_winner(match, winner_id)
+    except MatchAlreadyCompleted:
+        return jsonify({'error': 'Match is already completed'}), 409
     db.session.commit()
     
-    # Update display state
-    state = get_or_create_display_state()
-    state.mode = 'waiting'
+    # Monitors go back to the "next match" screen
+    DisplayState.for_tournament(match.tournament_id).mode = 'waiting'
     db.session.commit()
     
-    # Prepare response data
-    next_match_data = None
-    if next_current:
-        team1 = db.session.get(Team, next_current.team1_id) if next_current.team1_id else None
-        team2 = db.session.get(Team, next_current.team2_id) if next_current.team2_id else None
-        next_match_data = {
-            'match_id': next_current.id,
-            'round': next_current.round_number,
-            'team1': team1.to_dict() if team1 else None,
-            'team2': team2.to_dict() if team2 else None
-        }
-    
-    winner_team = db.session.get(Team, winner_id) if winner_id else None
-    winner_data = winner_team.to_dict() if winner_team else None
-    
-    socketio.emit('match_complete', {
-        'match_id': match_id,
-        'winner_id': winner_id,
-        'winner': winner_data,
-        'next_match_id': match.next_match_id,
-        'next_match': next_match_data
-    })
+    emit_match_complete(match, next_current)
     
     return jsonify(match.to_dict())
 
@@ -157,12 +114,16 @@ def complete_match(match_id):
 def set_current_match(match_id):
     """Set a match as the current match."""
     match = db.get_or_404(Match, match_id)
+    if match.is_completed:
+        return jsonify({'error': 'Match is already completed'}), 400
+    if not (match.team1_id and match.team2_id):
+        return jsonify({'error': 'Match does not have two teams yet'}), 400
     
     Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).update({'is_current': False})
     match.is_current = True
     db.session.commit()
     
-    socketio.emit('current_match_changed', {'match_id': match_id})
+    emit_current_match_changed(match)
     
     return jsonify(match.to_dict())
 
@@ -250,13 +211,20 @@ def get_tournament_stats(tournament_id):
 
 
 @api.route('/tournament/<int:tournament_id>/timer', methods=['POST'])
+@api_login_required
 def update_tournament_timer(tournament_id):
     """Update tournament timer duration."""
     tournament = db.get_or_404(Tournament, tournament_id)
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     
     if 'timer_duration' in data:
-        tournament.timer_duration = data['timer_duration']
+        try:
+            duration = int(data['timer_duration'])
+        except (TypeError, ValueError):
+            return jsonify({'error': 'timer_duration must be an integer (seconds)'}), 400
+        if not 1 <= duration <= 24 * 3600:
+            return jsonify({'error': 'timer_duration out of range'}), 400
+        tournament.timer_duration = duration
         db.session.commit()
     
     return jsonify({'success': True, 'timer_duration': tournament.timer_duration})
@@ -277,82 +245,62 @@ def api_get_tournament_teams(tournament_id):
 
 # ==================== Display API ====================
 
+def _tournament_arg(value):
+    """Parse an optional tournament id from query/JSON input."""
+    try:
+        return int(value) if value not in (None, '') else None
+    except (TypeError, ValueError):
+        return None
+
+
 @api.route('/display/state', methods=['GET'])
 def get_display_state():
-    """Get current display state."""
-    state = get_or_create_display_state()
-    result = state.to_dict()
-    
-    if state.tournament_id:
-        tournament = db.session.get(Tournament, state.tournament_id)
-        if tournament:
-            result['tournament'] = tournament.to_dict()
-            current_match = Match.query.filter_by(tournament_id=state.tournament_id, is_current=True).first()
-            if current_match:
-                result['current_match'] = current_match.to_dict()
-                
-                if state.mode == 'waiting':
-                    team1 = db.session.get(Team, current_match.team1_id) if current_match.team1_id else None
-                    team2 = db.session.get(Team, current_match.team2_id) if current_match.team2_id else None
-                    result['next_match'] = {
-                        'match_id': current_match.id,
-                        'round': current_match.round_number,
-                        'team1': team1.to_dict() if team1 else None,
-                        'team2': team2.to_dict() if team2 else None
-                    }
-                
-                if state.mode == 'scoreboard':
-                    next_upcoming = Match.query.filter(
-                        Match.tournament_id == state.tournament_id,
-                        Match.is_completed == False,
-                        Match.is_current == False,
-                        Match.team1_id.isnot(None),
-                        Match.team2_id.isnot(None)
-                    ).order_by(Match.round_number, Match.match_number).first()
-                    
-                    if next_upcoming:
-                        result['next_match'] = {
-                            'match_id': next_upcoming.id,
-                            'round': next_upcoming.round_number,
-                            'team1': next_upcoming.team1.to_dict() if next_upcoming.team1 else None,
-                            'team2': next_upcoming.team2.to_dict() if next_upcoming.team2 else None,
-                            'is_finals': next_upcoming.next_match_id is None
-                        }
-    
-    if hasattr(state, 'winner_team_id') and state.winner_team_id:
-        winner = db.session.get(Team, state.winner_team_id)
-        if winner:
-            result['winner_team'] = winner.to_dict()
-    
-    result['theme_css'] = generate_theme_css(result.get('theme', 'dark-orange'))
-    
-    return jsonify(result)
+    """Current display state. Pass ?tournament_id= to get that tournament's
+    state (monitors always should); without it the most recent state is used."""
+    state = DisplayState.for_tournament(_tournament_arg(request.args.get('tournament_id')))
+    return jsonify(display_payload(state))
 
 
 @api.route('/display/mode', methods=['POST'])
+@admin_or_tv_required
 def set_display_mode():
-    """Set display mode."""
-    data = request.get_json()
-    state = get_or_create_display_state()
+    """Set display mode for a tournament's monitors."""
+    data = request.get_json(silent=True) or {}
+    tournament_id = _tournament_arg(data.get('tournament_id'))
+    if tournament_id is not None and not db.session.get(Tournament, tournament_id):
+        return jsonify({'error': 'Tournament not found'}), 404
+    
+    if 'admin_id' not in session:
+        # A monitor (TV session, not logged in) only reports that its 3-2-1
+        # countdown finished. Anything else would let any visitor who opens
+        # /display take over every screen.
+        tv = db.session.get(TVSession, session.get('tv_session_id'))
+        if tv is None or set(data) - {'mode', 'tournament_id'} or data.get('mode') != 'scoreboard' \
+                or tournament_id is None or tv.tournament_id != tournament_id:
+            return jsonify({'error': 'Monitors may only switch to the scoreboard'}), 403
+        state = DisplayState.for_tournament(tournament_id)
+        if state.mode != 'countdown':
+            return jsonify(state.to_dict())  # already moved on; nothing to do
+        state.mode = 'scoreboard'
+        db.session.commit()
+        emit_display_update(state)
+        return jsonify(state.to_dict())
+    
+    state = DisplayState.for_tournament(tournament_id)
     
     if 'mode' in data:
         state.mode = sanitize_text(data['mode'], max_length=50)
-    if 'tournament_id' in data:
-        state.tournament_id = data['tournament_id']
     if 'custom_message' in data:
         state.custom_message = sanitize_message(data['custom_message'])
     if 'winner_team_id' in data:
-        state.winner_team_id = data['winner_team_id']
+        state.winner_team_id = _tournament_arg(data['winner_team_id'])
     if 'show_players' in data:
-        state.show_players = data['show_players']
-    if 'theme' in data:
-        theme_id = data['theme']
-        if theme_id in THEMES:
-            state.theme = theme_id
+        state.show_players = bool(data['show_players'])
+    if 'theme' in data and data['theme'] in THEMES:
+        state.theme = data['theme']
     
     db.session.commit()
-    
-    socketio.emit('display_update', state.to_dict())
+    emit_display_update(state)
     
     return jsonify(state.to_dict())
 
@@ -360,8 +308,8 @@ def set_display_mode():
 @api.route('/display/theme', methods=['POST'])
 @login_required
 def set_display_theme():
-    """Set display theme."""
-    data = request.get_json()
+    """Set the display theme for one tournament (tournament_id) or for all."""
+    data = request.get_json(silent=True)
     if not data:
         return jsonify({'error': 'No JSON data received'}), 400
     
@@ -373,12 +321,17 @@ def set_display_theme():
     if theme_id not in THEMES:
         return jsonify({'error': f'Invalid theme: {theme_id}', 'valid_themes': list(THEMES.keys())}), 400
     
-    state = get_or_create_display_state()
-    state.theme = theme_id
+    tournament_id = _tournament_arg(data.get('tournament_id'))
+    if tournament_id is not None:
+        DisplayState.for_tournament(tournament_id).theme = theme_id
+    else:
+        DisplayState.for_tournament(None)  # make sure at least one row exists
+        DisplayState.query.update({'theme': theme_id})
     db.session.commit()
     
     socketio.emit('theme_change', {
         'theme': theme_id,
+        'tournament_id': tournament_id,
         'theme_css': generate_theme_css(theme_id)
     })
     
@@ -405,8 +358,8 @@ def get_themes():
 @login_required
 def pair_tv_api():
     """Pair with a TV using its code."""
-    data = request.get_json()
-    code = data.get('code', '').upper()
+    data = request.get_json(silent=True) or {}
+    code = str(data.get('code', '')).upper()
     
     tv_session = TVSession.query.filter_by(code=code, is_active=True).first()
     if tv_session:
@@ -478,20 +431,20 @@ def unpair_tv_api():
 @login_required
 def validate_tv_codes():
     """Validate TV codes."""
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     codes = data.get('codes', [])
     
     if not codes:
         return jsonify({'active': [], 'inactive': []})
     
-    stale_threshold = datetime.utcnow() - timedelta(minutes=2)
+    stale_threshold = utc_now() - timedelta(minutes=2)
     
     active = []
     inactive = []
     
     for code in codes:
-        tv = TVSession.query.filter_by(code=code.upper(), is_active=True).first()
-        if tv and tv.last_seen and tv.last_seen > stale_threshold:
+        tv = TVSession.query.filter_by(code=str(code).upper(), is_active=True).first()
+        if tv and tv.last_seen and as_utc(tv.last_seen) > stale_threshold:
             active.append(code)
         else:
             inactive.append(code)
@@ -504,10 +457,15 @@ def validate_tv_codes():
 def get_tv_sessions():
     """Get all active TV sessions."""
     cutoff_time = datetime.now(timezone.utc) - timedelta(minutes=30)
-    sessions = TVSession.query.filter(
-        TVSession.is_active == True,
+    query = TVSession.query.filter(
+        TVSession.is_active == True,  # noqa: E712
         TVSession.last_seen >= cutoff_time
-    ).all()
+    )
+    tournament_id = _tournament_arg(request.args.get('tournament_id'))
+    if tournament_id is not None:
+        # Don't grab monitors that are showing another tournament
+        query = query.filter((TVSession.tournament_id == tournament_id) | TVSession.tournament_id.is_(None))
+    sessions = query.all()
     return jsonify([s.to_dict() for s in sessions])
 
 
@@ -527,7 +485,7 @@ def tv_heartbeat(code):
     """TV heartbeat to stay active."""
     tv_session = TVSession.query.filter_by(code=code.upper(), is_active=True).first()
     if tv_session:
-        tv_session.last_seen = datetime.utcnow()
+        tv_session.last_seen = utc_now()
         db.session.commit()
         return jsonify({'success': True, 'last_seen': tv_session.last_seen.isoformat()})
     return jsonify({'error': 'TV not found'}), 404
@@ -541,7 +499,7 @@ def control_tv(code):
     if not tv_session:
         return jsonify({'error': 'TV not found'}), 404
     
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     
     if 'mode' in data:
         tv_session.mode = sanitize_text(data['mode'], max_length=50)
@@ -578,8 +536,8 @@ def control_tv(code):
 @api.route('/register/validate-code', methods=['POST'])
 def api_validate_code():
     """Validate a tournament registration code."""
-    data = request.get_json()
-    code = data.get('code', '').strip().upper()
+    data = request.get_json(silent=True) or {}
+    code = str(data.get('code', '')).strip().upper()
     
     tournament = Tournament.query.filter_by(registration_code=code).first()
     if not tournament:
@@ -598,52 +556,16 @@ def api_validate_code():
 @api.route('/register/team', methods=['POST'])
 def api_register_team():
     """API endpoint to register a team."""
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     
-    code = data.get('code', '').strip().upper()
-    team_name = data.get('team_name', '').strip()
-    player1 = data.get('player1', '').strip()
-    player2 = data.get('player2', '').strip()
-    email = data.get('email', '').strip() or None
-    phone = data.get('phone', '').strip() or None
-    
-    tournament = Tournament.query.filter_by(registration_code=code).first()
+    code = str(data.get('code', '')).strip().upper()
+    tournament = Tournament.query.filter_by(registration_code=code).first() if code else None
     if not tournament:
         return jsonify({'success': False, 'error': 'Invalid tournament code'}), 400
     
-    can_register, message = tournament.can_register()
-    if not can_register:
-        return jsonify({'success': False, 'error': message}), 400
-    
-    if not team_name or len(team_name) > 20:
-        return jsonify({'success': False, 'error': 'Team name is required (max 20 characters)'}), 400
-    
-    if not player1 or len(player1) > 30:
-        return jsonify({'success': False, 'error': 'Player 1 name is required (max 30 characters)'}), 400
-    
-    if not player2 or len(player2) > 30:
-        return jsonify({'success': False, 'error': 'Player 2 name is required (max 30 characters)'}), 400
-    
-    if tournament.require_email and not email:
-        return jsonify({'success': False, 'error': 'Email is required for this tournament'}), 400
-    
-    existing = Team.query.filter_by(tournament_id=tournament.id, name=team_name).first()
-    if existing:
-        return jsonify({'success': False, 'error': 'A team with this name is already registered'}), 400
-    
-    team = Team(
-        name=team_name,
-        player1=player1,
-        player2=player2,
-        tournament_id=tournament.id,
-        email=email,
-        phone=phone,
-        registration_ip=request.remote_addr,
-        is_confirmed=not tournament.require_confirmation
-    )
-    
-    db.session.add(team)
-    db.session.commit()
+    team, error = register_team(tournament, data, ip=request.remote_addr)
+    if error:
+        return jsonify({'success': False, 'error': error}), 400
     
     socketio.emit('team_registered', {
         'tournament_id': tournament.id,
@@ -663,8 +585,14 @@ def api_register_team():
 @api.route('/test/generate-brackets', methods=['POST'])
 @api_login_required
 def test_generate_brackets():
-    """Test bracket generation for all formats and team counts."""
-    from app.blueprints.bracket import (
+    """Test bracket generation for all formats and team counts.
+
+    Development/testing only: it writes (and deletes) tournaments in the
+    database, so it is disabled on a production server.
+    """
+    if not (current_app.config.get('TESTING') or current_app.debug):
+        return jsonify({'error': 'Not found'}), 404
+    from app.brackets import (
         create_single_elimination_bracket,
         create_double_elimination_bracket,
         create_round_robin,

@@ -869,8 +869,8 @@
     let currentMatchId = {{ current_match.id if current_match else 'null' }};
     let team1Id = {{ current_match.team1.id if current_match and current_match.team1 else 'null' }};
     let team2Id = {{ current_match.team2.id if current_match and current_match.team2 else 'null' }};
-    let team1Name = '{{ current_match.team1.name if current_match and current_match.team1 else "" }}';
-    let team2Name = '{{ current_match.team2.name if current_match and current_match.team2 else "" }}';
+    let team1Name = {{ (current_match.team1.name if current_match and current_match.team1 else "")|tojson }};
+    let team2Name = {{ (current_match.team2.name if current_match and current_match.team2 else "")|tojson }};
     let team1Score = {{ current_match.team1_score if current_match else 0 }};
     let team2Score = {{ current_match.team2_score if current_match else 0 }};
     let currentMode = 'scoreboard';
@@ -902,7 +902,7 @@
 
     // Fetch active TVs for this tournament from server
     function fetchActiveTVs() {
-        return fetch('/api/tv/sessions')
+        return fetch('/api/tv/sessions?tournament_id=' + tournamentId)
             .then(r => {
                 if (!r.ok) {
                     throw new Error('Failed to fetch TV sessions: ' + r.status);
@@ -926,7 +926,7 @@
 
     // Discover and add all active TVs for this tournament
     function discoverTVs() {
-        fetch('/api/tv/sessions')
+        fetch('/api/tv/sessions?tournament_id=' + tournamentId)
             .then(r => {
                 if (!r.ok) throw new Error('Failed to fetch');
                 return r.json();
@@ -1263,10 +1263,10 @@
 
     // Update win button labels
     {% if current_match and current_match.team1 %}
-    document.getElementById('win-btn-1').textContent = '{{ current_match.team1.name }} Wins';
+    document.getElementById('win-btn-1').textContent = {{ current_match.team1.name|tojson }} + ' Wins';
     {% endif %}
     {% if current_match and current_match.team2 %}
-    document.getElementById('win-btn-2').textContent = '{{ current_match.team2.name }} Wins';
+    document.getElementById('win-btn-2').textContent = {{ current_match.team2.name|tojson }} + ' Wins';
     {% endif %}
 
     // Socket connection
@@ -1276,6 +1276,9 @@
 
     // Listen for winner pending event
     socket.on('winner_pending', function (data) {
+        // Only this tournament's matches; several monitors send the same prompt
+        if (data.tournament_id != null && Number(data.tournament_id) !== tournamentId) return;
+        if (pendingWinner && pendingWinner.match_id === data.match_id) return;
         console.log('Winner pending:', data);
         pendingWinner = data;
         showWinnerConfirmation(data);
@@ -1299,8 +1302,15 @@
         }
     });
 
+    // Someone else (admin panel, API) changed this tournament's current match
+    socket.on('current_match_changed', function (data) {
+        if (Number(data.tournament_id) === tournamentId && data.match_id !== currentMatchId) {
+            setTimeout(() => location.reload(), 300);
+        }
+    });
+
     // Load current display state
-    fetch('/api/display/state')
+    fetch('/api/display/state?tournament_id=' + tournamentId)
         .then(r => r.json())
         .then(data => {
             currentMode = data.mode;
@@ -1348,11 +1358,14 @@
                 tournament_id: tournamentId
             })
         }).then(() => {
+            socket.emit('start_countdown', {
+                tournament_id: tournamentId,
+                timer_duration: timerDuration
+            });
+            currentMode = 'scoreboard';
+            updateModeButtons();
+            document.getElementById('current-mode-badge').textContent = 'Live Scoreboard';
         });
-        currentMode = 'scoreboard';
-        updateModeButtons();
-        document.getElementById('current-mode-badge').textContent = 'Live Scoreboard';
-    });
     }
 
     async function switchSides() {
@@ -1707,7 +1720,7 @@
         fetch('/api/display/theme', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ theme: themeId })
+            body: JSON.stringify({ theme: themeId, tournament_id: tournamentId })
         }).then(r => r.json()).then(data => {
             if (data.success) {
                 console.log('Theme updated:', themeId);
@@ -1722,7 +1735,7 @@
 
     // Initialize theme on page load
     function initTheme() {
-        fetch('/api/display/state')
+        fetch('/api/display/state?tournament_id=' + tournamentId)
             .then(r => r.json())
             .then(data => {
                 if (data.theme) {

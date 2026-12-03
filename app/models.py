@@ -1,6 +1,7 @@
 from app import db
 from datetime import datetime, timezone
 from werkzeug.security import generate_password_hash, check_password_hash
+import json
 import secrets
 import string
 
@@ -8,6 +9,20 @@ import string
 def utc_now():
     """Get current UTC time (timezone-aware)"""
     return datetime.now(timezone.utc)
+
+
+def as_utc(dt):
+    """Normalize a datetime to aware UTC.
+
+    SQLite (and Postgres "timestamp without time zone") hand back naive
+    datetimes even when an aware one was stored, so comparing them directly
+    against utc_now() raises TypeError. Naive values are assumed to be UTC.
+    """
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 class Admin(db.Model):
@@ -87,7 +102,7 @@ class Team(db.Model):
     player2 = db.Column(db.String(30), nullable=False)  # Player 2 name
     
     # Tournament association
-    tournament_id = db.Column(db.Integer, db.ForeignKey('tournament.id'), nullable=True)
+    tournament_id = db.Column(db.Integer, db.ForeignKey('tournament.id'), nullable=True, index=True)
     
     # Registration metadata
     email = db.Column(db.String(100), nullable=True)  # Contact email (for future notifications)
@@ -184,9 +199,9 @@ class Tournament(db.Model):
             return False, "Registration is closed"
         if self.status != 'registration':
             return False, "Tournament has already started"
-        if self.registration_deadline and utc_now() > self.registration_deadline:
+        if self.registration_deadline and utc_now() > as_utc(self.registration_deadline):
             return False, "Registration deadline has passed"
-        if self.get_registered_team_count() >= self.max_teams:
+        if self.max_teams and self.get_registered_team_count() >= self.max_teams:
             return False, "Tournament is full"
         return True, "OK"
     
@@ -223,7 +238,8 @@ class Tournament(db.Model):
             'registration_open': self.registration_open,
             'max_teams': self.max_teams,
             'registered_teams': self.get_registered_team_count(),
-            'spots_remaining': max(0, self.max_teams - self.get_registered_team_count()),
+            'spots_remaining': (max(0, self.max_teams - self.get_registered_team_count())
+                                if self.max_teams else None),
             'require_email': self.require_email,
             'event_date': self.event_date.isoformat() if self.event_date else None,
             'location': self.location
@@ -232,7 +248,7 @@ class Tournament(db.Model):
 
 class Match(db.Model):
     id = db.Column(db.Integer, primary_key=True)
-    tournament_id = db.Column(db.Integer, db.ForeignKey('tournament.id'), nullable=False)
+    tournament_id = db.Column(db.Integer, db.ForeignKey('tournament.id'), nullable=False, index=True)
     round_number = db.Column(db.Integer, nullable=False)
     match_number = db.Column(db.Integer, nullable=False)
     team1_id = db.Column(db.Integer, db.ForeignKey('team.id'), nullable=True)
@@ -243,18 +259,35 @@ class Match(db.Model):
     is_current = db.Column(db.Boolean, default=False)
     is_completed = db.Column(db.Boolean, default=False)
     next_match_id = db.Column(db.Integer, db.ForeignKey('match.id'), nullable=True)
-    match_type = db.Column(db.String(50), default='bracket')  # bracket, group, losers_bracket, finals
+    # Which slot (1/2) the winner takes in next_match. NULL = legacy parity rule
+    # (odd match_number -> team1, even -> team2).
+    next_slot = db.Column(db.Integer, nullable=True)
+    # Double elimination: where the loser goes (losers bracket / grand final)
+    loser_next_match_id = db.Column(db.Integer, db.ForeignKey('match.id'), nullable=True)
+    loser_next_slot = db.Column(db.Integer, nullable=True)
+    # bracket, group, losers_bracket, finals, finals_reset
+    match_type = db.Column(db.String(50), default='bracket')
     group_name = db.Column(db.String(50), nullable=True)  # For round robin: 'Group A', etc.
     
     team1 = db.relationship('Team', foreign_keys=[team1_id])
     team2 = db.relationship('Team', foreign_keys=[team2_id])
     winner = db.relationship('Team', foreign_keys=[winner_id])
+
+    @property
+    def loser_id(self):
+        if not self.is_completed or not self.winner_id or not (self.team1_id and self.team2_id):
+            return None
+        return self.team2_id if self.winner_id == self.team1_id else self.team1_id
     
     def to_dict(self):
         return {
             'id': self.id,
+            'tournament_id': self.tournament_id,
             'round_number': self.round_number,
             'match_number': self.match_number,
+            'match_type': self.match_type,
+            'group_name': self.group_name,
+            'next_match_id': self.next_match_id,
             'team1': self.team1.to_dict() if self.team1 else None,
             'team2': self.team2.to_dict() if self.team2 else None,
             'team1_score': self.team1_score,
@@ -266,17 +299,44 @@ class Match(db.Model):
 
 
 class DisplayState(db.Model):
-    """Global display state for TV displays (legacy, use TVSession instead)"""
+    """What the tournament monitors are showing (one row per tournament).
+
+    A row with tournament_id NULL is the legacy global state, used only when a
+    caller does not say which tournament it means.
+    """
     id = db.Column(db.Integer, primary_key=True)
     mode = db.Column(db.String(50), default='waiting')  # waiting, scoreboard, bracket, winner, message
     tournament_id = db.Column(db.Integer, db.ForeignKey('tournament.id'), nullable=True)
     match_id = db.Column(db.Integer, db.ForeignKey('match.id'), nullable=True)
     custom_message = db.Column(db.String(500), nullable=True)
     show_players = db.Column(db.Boolean, default=True)
+    theme = db.Column(db.String(50), nullable=True)
+    winner_team_id = db.Column(db.Integer, db.ForeignKey('team.id'), nullable=True)
+    # Match clock, kept on the server so a reloaded monitor can resume it
+    timer_started_at = db.Column(db.DateTime, nullable=True)
+    timer_duration = db.Column(db.Integer, nullable=True)
     updated_at = db.Column(db.DateTime, default=utc_now, onupdate=utc_now)
     
     tournament = db.relationship('Tournament', foreign_keys=[tournament_id])
     match = db.relationship('Match', foreign_keys=[match_id])
+    winner_team = db.relationship('Team', foreign_keys=[winner_team_id])
+
+    @classmethod
+    def for_tournament(cls, tournament_id=None):
+        """Get (or create) the display state for a tournament.
+
+        Without a tournament, fall back to the most recently updated state so
+        legacy callers keep working.
+        """
+        if tournament_id is None:
+            state = cls.query.order_by(cls.updated_at.desc(), cls.id.desc()).first()
+        else:
+            state = cls.query.filter_by(tournament_id=tournament_id).first()
+        if not state:
+            state = cls(mode='waiting', tournament_id=tournament_id)
+            db.session.add(state)
+            db.session.commit()
+        return state
     
     def to_dict(self):
         return {
@@ -284,8 +344,29 @@ class DisplayState(db.Model):
             'tournament_id': self.tournament_id,
             'match_id': self.match_id,
             'custom_message': self.custom_message,
-            'show_players': self.show_players
+            'show_players': self.show_players,
+            'theme': self.theme or 'dark-orange',
+            'winner_team_id': self.winner_team_id,
+            'timer_started_at': as_utc(self.timer_started_at).isoformat() if self.timer_started_at else None,
+            'timer_duration': self.timer_duration,
+            'server_time': utc_now().isoformat(),
         }
+
+    def start_timer(self, duration, lead_seconds=0):
+        """Clock starts `lead_seconds` from now (after the 3-2-1 countdown)."""
+        from datetime import timedelta
+        self.timer_started_at = utc_now() + timedelta(seconds=lead_seconds)
+        self.timer_duration = int(duration)
+
+    def clear_timer(self):
+        self.timer_started_at = None
+        self.timer_duration = None
+
+
+class AppMeta(db.Model):
+    """Small key/value store (e.g. which one-off data migrations have run)."""
+    key = db.Column(db.String(100), primary_key=True)
+    value = db.Column(db.String(500), nullable=True)
 
 
 class APIToken(db.Model):
@@ -340,7 +421,7 @@ class APIToken(db.Model):
             name=name,
             admin_id=admin_id,
             tournament_id=tournament_id,
-            permissions=str(permissions or cls.SCOPES),  # Default: all permissions
+            permissions=json.dumps(list(permissions or cls.SCOPES)),  # Default: all permissions
             expires_at=expires_at
         )
         
@@ -356,7 +437,7 @@ class APIToken(db.Model):
             return None
         
         # Check expiration
-        if token.expires_at and token.expires_at < datetime.now(timezone.utc):
+        if token.expires_at and as_utc(token.expires_at) < utc_now():
             return None
         
         # Update usage stats
@@ -368,17 +449,16 @@ class APIToken(db.Model):
     
     def has_permission(self, scope):
         """Check if token has a specific permission"""
-        import json
-        try:
-            perms = json.loads(self.permissions.replace("'", '"'))
-        except (json.JSONDecodeError, AttributeError):
-            perms = []
-        return scope in perms
+        return scope in self.get_permissions()
+
+    def can_access_tournament(self, tournament_id):
+        """A token scoped to a tournament may only touch that tournament."""
+        return self.tournament_id is None or self.tournament_id == tournament_id
     
     def get_permissions(self):
         """Get list of permissions"""
-        import json
         try:
+            # Older tokens were stored as a Python repr (single quotes).
             return json.loads(self.permissions.replace("'", '"'))
         except (json.JSONDecodeError, AttributeError):
             return []

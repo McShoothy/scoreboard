@@ -339,13 +339,7 @@
             {% for round_num in rounds|sort %}
             <div class="round-column" data-round="{{ round_num }}">
                 <div class="round-header {% if loop.last %}finals{% endif %}">
-                    {% if loop.last %}
-                        <i class="bi bi-trophy-fill me-2"></i>Finals
-                    {% elif loop.index == loop.length - 1 %}
-                        Semi-Finals
-                    {% else %}
-                        Round {{ round_num }}
-                    {% endif %}
+                    {% if loop.last %}<i class="bi bi-trophy-fill me-2"></i>{% endif %}{{ round_title(tournament, round_num, rounds) }}
                 </div>
                 <div class="matches-wrapper">
                     {% set is_finals_round = (round_num == (rounds|sort|last)) %}
@@ -359,16 +353,16 @@
                             <i class="bi bi-broadcast me-1"></i>LIVE NOW
                         </div>
                         {% endif %}
-                        <div class="team-row {% if match.winner_id == match.team1_id %}winner{% endif %}">
+                        <div class="team-row {% if match.winner_id and match.winner_id == match.team1_id %}winner{% endif %}">
                             <span class="team-name">
-                                {% if match.winner_id == match.team1_id %}<i class="bi bi-trophy-fill trophy"></i>{% endif %}
+                                {% if match.winner_id and match.winner_id == match.team1_id %}<i class="bi bi-trophy-fill trophy"></i>{% endif %}
                                 {% if match.team1 %}{{ match.team1.name }}{% else %}<span class="tbd">TBD</span>{% endif %}
                             </span>
                             <span class="score">{{ match.team1_score }}</span>
                         </div>
-                        <div class="team-row {% if match.winner_id == match.team2_id %}winner{% endif %}">
+                        <div class="team-row {% if match.winner_id and match.winner_id == match.team2_id %}winner{% endif %}">
                             <span class="team-name">
-                                {% if match.winner_id == match.team2_id %}<i class="bi bi-trophy-fill trophy"></i>{% endif %}
+                                {% if match.winner_id and match.winner_id == match.team2_id %}<i class="bi bi-trophy-fill trophy"></i>{% endif %}
                                 {% if match.team2 %}{{ match.team2.name }}{% else %}<span class="tbd">TBD</span>{% endif %}
                             </span>
                             <span class="score">{{ match.team2_score }}</span>
@@ -463,12 +457,22 @@
         setTimeout(drawConnectors, 100);
     });
     
+
+    // Only react to this tournament's events; coalesce bursts into one reload
+    const isMine = d => !d || d.tournament_id == null || Number(d.tournament_id) === tournamentId;
+    let reloadTimer = null;
+    function scheduleReload(delay) {
+        if (reloadTimer) return;
+        reloadTimer = setTimeout(() => location.reload(), delay || 300);
+    }
+
     // Socket.IO events - update without full reload where possible
     socket.on('connect', function() {
         socket.emit('join_tournament', { tournament_id: tournamentId });
     });
     
     socket.on('score_update', function(data) {
+        if (!isMine(data)) return;
         // Update score in place if possible
         const match = document.querySelector(`.match-card[data-match-id="${data.match_id}"]`);
         if (match) {
@@ -476,17 +480,21 @@
             if (scores[0]) scores[0].textContent = data.team1_score;
             if (scores[1]) scores[1].textContent = data.team2_score;
         } else {
-            location.reload();
+            scheduleReload();
         }
     });
     
     socket.on('match_complete', function(data) {
         // Reload to update bracket structure
-        location.reload();
+        if (isMine(data)) scheduleReload();
     });
     
     socket.on('current_match_changed', function(data) {
-        location.reload();
+        if (isMine(data)) scheduleReload();
+    });
+    
+    socket.on('bracket_update', function(data) {
+        if (isMine(data)) scheduleReload(500);
     });
     
     // Auto-refresh every 60 seconds as backup

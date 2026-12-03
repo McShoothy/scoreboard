@@ -1,28 +1,34 @@
 """
 Socket.IO event handlers.
 """
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 
+from flask import session
 from flask_socketio import emit, join_room, leave_room
 
 from app import db, socketio
 from app.models import Match, TVSession
 from app.blueprints.auth import socket_login_required
+from app.realtime import emit_score_update
+from app.utils import parse_score
 
 logger = logging.getLogger(__name__)
+
+# The monitor shows 3-2-1-GO (about 4.3 s) before the match clock starts
+COUNTDOWN_LEAD_SECONDS = 4
 
 
 @socketio.on('connect')
 def handle_connect():
     """Handle client connection."""
-    print('Client connected')
+    logger.debug('Client connected')
 
 
 @socketio.on('disconnect')
 def handle_disconnect():
     """Handle client disconnection."""
-    print('Client disconnected')
+    logger.debug('Client disconnected')
 
 
 @socketio.on('join_tv')
@@ -31,10 +37,10 @@ def handle_join_tv(data):
     code = data.get('code', '').upper()
     if code:
         join_room(f'tv_{code}')
-        print(f'TV {code} joined room')
+        logger.info(f'TV {code} joined room')
         tv_session = TVSession.query.filter_by(code=code, is_active=True).first()
         if tv_session:
-            tv_session.last_seen = datetime.utcnow()
+            tv_session.last_seen = datetime.now(timezone.utc)
             db.session.commit()
 
 
@@ -50,49 +56,94 @@ def handle_leave_tv(data):
 @socketio.on('join_tournament')
 def handle_join_tournament(data):
     """Join a tournament room."""
-    room = f"tournament_{data['tournament_id']}"
+    tournament_id = (data or {}).get('tournament_id')
+    if tournament_id is None:
+        return
+    room = f"tournament_{tournament_id}"
     join_room(room)
     emit('joined', {'room': room})
+
+
+def _tv_session():
+    """The TV session of the connecting browser, if it is a monitor."""
+    tv_id = session.get('tv_session_id')
+    tv = db.session.get(TVSession, tv_id) if tv_id else None
+    return tv if tv and tv.is_active else None
+
+
+def start_countdown(tournament_id, duration):
+    """Record the match clock on the server and tell every monitor."""
+    from app.models import DisplayState, Tournament
+    tournament = db.session.get(Tournament, tournament_id)
+    if not tournament:
+        return False
+    try:
+        duration = int(duration) if duration else tournament.timer_duration
+    except (TypeError, ValueError):
+        duration = tournament.timer_duration
+    duration = max(1, min(duration, 24 * 3600))
+    state = DisplayState.for_tournament(tournament_id)
+    state.start_timer(duration, lead_seconds=COUNTDOWN_LEAD_SECONDS)
+    db.session.commit()
+    socketio.emit('start_countdown', {'tournament_id': tournament_id, 'timer_duration': duration})
+    return duration
 
 
 @socketio.on('start_countdown')
 @socket_login_required
 def handle_start_countdown(data):
-    """Broadcast countdown start to all connected displays."""
-    socketio.emit('start_countdown', data)
+    """Start the 3-2-1 countdown and match clock on a tournament's monitors."""
+    data = data or {}
+    try:
+        tournament_id = int(data.get('tournament_id'))
+    except (TypeError, ValueError):
+        return
+    start_countdown(tournament_id, data.get('timer_duration'))
 
 
 @socketio.on('update_score')
 @socket_login_required
 def handle_score_update(data):
     """Handle score update from iPad."""
-    match_id = data['match_id']
-    match = db.session.get(Match, match_id)
+    match_id = (data or {}).get('match_id')
+    match = db.session.get(Match, match_id) if match_id else None
     if match:
-        if 'team1_score' in data:
-            match.team1_score = data['team1_score']
-        if 'team2_score' in data:
-            match.team2_score = data['team2_score']
+        try:
+            scores = {k: parse_score(data[k]) for k in ('team1_score', 'team2_score') if k in data}
+        except ValueError:
+            return
+        for key, value in scores.items():
+            setattr(match, key, value)
         db.session.commit()
         
-        socketio.emit('score_update', {
-            'match_id': match_id,
-            'team1_score': match.team1_score,
-            'team2_score': match.team2_score
-        })
+        emit_score_update(match)
 
 
 @socketio.on('winner_pending')
-@socket_login_required
 def handle_winner_pending(data):
-    """Handle when match time ends and there's a pending winner to confirm."""
+    """A monitor's clock ran out (or overtime was decided): ask the iPad to
+    confirm the winner. Sent by monitors, which are not logged in, so accept
+    it from an active TV session or an admin, for a real, unfinished match."""
+    if 'admin_id' not in session and not _tv_session():
+        return
+    data = data or {}
+    try:
+        match = db.session.get(Match, int(data.get('match_id')))
+        winner_id = int(data.get('winner_id'))
+    except (TypeError, ValueError):
+        return
+    if not match or match.is_completed or winner_id not in (match.team1_id, match.team2_id):
+        return
+    winner = match.team1 if winner_id == match.team1_id else match.team2
+    # Scores come from the database, not the monitor
     socketio.emit('winner_pending', {
-        'match_id': data['match_id'],
-        'team1_score': data['team1_score'],
-        'team2_score': data['team2_score'],
-        'winner_id': data['winner_id'],
-        'winner_name': data['winner_name'],
-        'is_overtime': data.get('is_overtime', False)
+        'match_id': match.id,
+        'tournament_id': match.tournament_id,
+        'team1_score': match.team1_score,
+        'team2_score': match.team2_score,
+        'winner_id': winner_id,
+        'winner_name': winner.name if winner else '',
+        'is_overtime': bool(data.get('is_overtime', False)),
     })
 
 
@@ -115,3 +166,11 @@ def handle_refresh_tv(data):
     if tv_code:
         emit('refresh_display', {}, to=f'tv_{tv_code}')
         logger.info(f'Refresh sent to TV {tv_code}')
+
+
+@socketio.on('refresh_display')
+@socket_login_required
+def handle_refresh_display(data=None):
+    """Reload monitors: one tournament's (tournament_id) or all of them."""
+    tournament_id = (data or {}).get('tournament_id')
+    socketio.emit('refresh_display', {'tournament_id': tournament_id})

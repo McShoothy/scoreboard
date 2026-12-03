@@ -1,0 +1,63 @@
+"""
+Render every page and syntax-check each inline <script> with Node.
+
+A single stray bracket in an inline script stops the whole block from running
+(this once disabled every control on the iPad page), and nothing on the
+server side notices. Skipped when node is not installed.
+"""
+import re
+import shutil
+import subprocess
+
+import pytest
+
+from app import db
+from app.brackets import generate_bracket
+from app.models import Match, Team, Tournament
+
+NODE = shutil.which('node')
+pytestmark = pytest.mark.skipif(not NODE, reason='node not installed')
+
+SCRIPT_RE = re.compile(r'<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>', re.S | re.I)
+
+
+@pytest.fixture
+def pages(app, authenticated_client):
+    with app.app_context():
+        urls = ['/', '/login', '/register/', '/display/', '/input/', '/admin/', '/admin/teams',
+                '/admin/tournaments', '/admin/users', '/admin/api-tokens']
+        for fmt in ('single_elimination', 'double_elimination', 'round_robin_playoffs', 'swiss'):
+            t = Tournament(name=fmt, format=fmt, registration_code=fmt[:6].upper())
+            db.session.add(t)
+            db.session.commit()
+            ids = []
+            for i in range(5):
+                team = Team(name=f"It's {i} <b>", player1="O'Brien", player2='x', tournament_id=t.id)
+                db.session.add(team)
+                db.session.commit()
+                ids.append(team.id)
+            generate_bracket(t.id, fmt, ids)
+            mid = Match.query.filter_by(tournament_id=t.id, is_current=True).first().id
+            urls += [f'/admin/tournaments/{t.id}', f'/admin/tournament/{t.id}/registrations',
+                     f'/input/tournament/{t.id}', f'/input/tournament/{t.id}/ipad',
+                     f'/input/tournament/{t.id}/remote', f'/input/match/{mid}',
+                     f'/display/tournament/{t.id}', f'/display/bracket/{t.id}',
+                     f'/display/scoreboard/{t.id}', f'/display/live/{t.id}',
+                     f'/register/tournament/{t.registration_code}']
+    return urls
+
+
+def test_inline_scripts_parse(authenticated_client, pages, tmp_path):
+    failures = []
+    for url in pages:
+        resp = authenticated_client.get(url)
+        assert resp.status_code == 200, url
+        for i, script in enumerate(SCRIPT_RE.findall(resp.get_data(as_text=True))):
+            if not script.strip():
+                continue
+            f = tmp_path / f'script_{len(failures)}_{i}.js'
+            f.write_text(script)
+            result = subprocess.run([NODE, '--check', str(f)], capture_output=True, text=True)
+            if result.returncode:
+                failures.append(f'{url} script #{i}: {result.stderr.strip().splitlines()[-1]}')
+    assert not failures, '\n'.join(failures)

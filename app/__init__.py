@@ -1,3 +1,6 @@
+import logging
+import os
+
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from flask_socketio import SocketIO
@@ -9,6 +12,29 @@ socketio = SocketIO()
 csrf = CSRFProtect()
 
 
+def _detect_async_mode():
+    """Pick the Socket.IO async mode matching the server we're running under.
+
+    The old check ("werkzeug.serving" in sys.modules) was always true because
+    flask_socketio imports werkzeug.serving, so production ran in threading
+    mode under the gevent worker and sent corrupt WebSocket frames: browsers
+    silently fell back to HTTP long-polling.
+    """
+    forced = os.environ.get('SOCKETIO_ASYNC_MODE')
+    if forced:
+        return forced
+    import sys
+    if 'gevent' in sys.modules:  # gunicorn's gevent worker patches before importing us
+        from gevent import monkey
+        if monkey.is_module_patched('socket'):
+            return 'gevent'
+    if 'eventlet' in sys.modules:  # only if a server already loaded it
+        import eventlet.patcher
+        if eventlet.patcher.is_monkey_patched('socket'):
+            return 'eventlet'
+    return 'threading'
+
+
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
@@ -18,22 +44,17 @@ def create_app(config_class=Config):
     
     db.init_app(app)
     
-    # Determine async mode
-    import sys
-    async_mode = 'gevent' # Default for Production (Gunicorn + Gevent)
-    
-    # Fallback to threading (or eventlet if preferred) for local Flask run
-    # 'werkzeug' in sys.modules check helps detect if we are running under dev server
-    if 'werkzeug.serving' in sys.modules:
-        async_mode = 'threading'
-
-    socketio.init_app(app, cors_allowed_origins="*", async_mode=async_mode)
+    # Import the Socket.IO handlers BEFORE init_app: handlers declared while no
+    # server exists are recorded and re-attached on every init_app. Importing
+    # them afterwards bound them only to the first server ever created, so a
+    # second app instance (tests, CLI, worker reload) silently had none.
+    from app.blueprints import socket_events  # noqa: F401
+    socketio.init_app(app, cors_allowed_origins="*", async_mode=_detect_async_mode())
     csrf.init_app(app)
 
     # Register blueprints from the new modular structure
-    from app.blueprints import register_blueprints, register_socket_events
+    from app.blueprints import register_blueprints
     register_blueprints(app)
-    register_socket_events()
     
     # Exempt API blueprints from CSRF protection
     from app.blueprints.api import api
@@ -52,16 +73,28 @@ def create_app(config_class=Config):
         return render_template('404.html'), 404
 
 
+    from app.brackets import round_title
+    app.jinja_env.globals['round_title'] = round_title
+
     with app.app_context():
         db.create_all()
+        from app.schema import upgrade_schema
+        upgrade_schema()
         # Create default admin if none exists
         # Password hash is pre-computed using werkzeug.security.generate_password_hash
         # NEVER store plaintext passwords in code
         from app.models import Admin
         if not Admin.query.first():
             default_admin = Admin(username='admin')
-            # Pre-computed hash - password is NOT stored in plaintext
-            default_admin.password_hash = 'scrypt:32768:8:1$D0zJEmIs28mRYCkq$26009d8dff433e1d903b8ee16f17e19429a3e8ce9eb1a7c6ecc77c4a854e0ea0b6bc4ea85b7b7420f22d23876b8781f21aeec8df7bad52562edf9f1296f8e9d4'
+            initial_password = os.environ.get('ADMIN_PASSWORD')
+            if initial_password:
+                default_admin.set_password(initial_password)
+            else:
+                # Pre-computed hash of the built-in default password.
+                default_admin.password_hash = 'scrypt:32768:8:1$D0zJEmIs28mRYCkq$26009d8dff433e1d903b8ee16f17e19429a3e8ce9eb1a7c6ecc77c4a854e0ea0b6bc4ea85b7b7420f22d23876b8781f21aeec8df7bad52562edf9f1296f8e9d4'
+                logging.getLogger(__name__).warning(
+                    "Created default admin 'admin' with the built-in default password. "
+                    "Change it immediately, or set ADMIN_PASSWORD before first start.")
             db.session.add(default_admin)
             db.session.commit()
 
