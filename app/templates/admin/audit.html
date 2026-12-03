@@ -55,9 +55,25 @@
                 <button type="submit" class="btn btn-ru btn-sm flex-fill"><i class="bi bi-funnel me-1"></i>Filter</button>
                 <a href="{{ url_for('admin.audit_log') }}" class="btn btn-outline-secondary btn-sm">Clear</a>
             </div>
+            <div class="col-12">
+                <div class="form-check mb-0">
+                    <input class="form-check-input" type="checkbox" name="scores" value="show" id="filter-scores"
+                        {% if scores_requested %}checked{% endif %}>
+                    <label class="form-check-label small" for="filter-scores">
+                        Show score taps (one row per +/− tap; always shown for one match or the match.score action)
+                    </label>
+                </div>
+            </div>
         </form>
     </div>
 </div>
+
+{% if show_scores_url %}
+<p class="small text-muted mb-2" id="scores-hidden-note">
+    <i class="bi bi-eye-slash me-1"></i>Score taps are hidden.
+    <a href="{{ show_scores_url }}">Show them</a>
+</p>
+{% endif %}
 
 <div class="card">
     <div class="card-body p-0">
@@ -66,7 +82,7 @@
             <table class="table table-dark table-striped table-sm mb-0 align-middle" id="audit-table">
                 <thead>
                     <tr>
-                        <th style="width: 13rem;">Time (UTC)</th>
+                        <th style="width: 13rem;">Time</th>
                         <th>Actor</th>
                         <th>Source</th>
                         <th>Action</th>
@@ -78,7 +94,8 @@
                     {% for e in entries %}
                     <tr>
                         <td>
-                            <div class="small">{{ e.created_at }}</div>
+                            <div class="small"><time class="local-time" datetime="{{ e.created_at }}"
+                                title="{{ e.created_at }}">{{ e.created_at }}</time></div>
                             <div class="small text-muted">{{ e.ago }}</div>
                         </td>
                         <td class="small">{{ e.actor }}</td>
@@ -94,6 +111,9 @@
                             {% if e.match_id %}
                             <a href="{{ url_for('admin.audit_log', match_id=e.match_id) }}" class="ms-1 small"
                                 title="History of match {{ e.match_id }}">match #{{ e.match_id }}</a>
+                            {% endif %}
+                            {% if e.changes %}
+                            <div class="audit-changes mt-1"><span class="text-muted">Changed:</span> {{ e.changes }}</div>
                             {% endif %}
                             {% if e.details %}
                             <details class="mt-1">
@@ -125,4 +145,17 @@
         {% endif %}
     </div>
 </div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+// Times are stored in UTC; show them in this browser's (the venue's) local time
+document.querySelectorAll('time.local-time').forEach(function (node) {
+    var t = new Date(node.getAttribute('datetime') || '');
+    if (!isNaN(t.getTime())) {
+        node.textContent = t.toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric',
+            hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+});
+</script>
 {% endblock %}

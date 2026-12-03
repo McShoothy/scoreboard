@@ -279,10 +279,12 @@ class TestHealthApi:
         assert dark_card['status'] == 'red'
         assert 'Dark Arena is running but no TV is connected' in dark_card['warnings']
         assert 'Dark Arena has no iPad or admin page connected' in dark_card['warnings']
-        dark_msg = 'TV DARK01 was seen in the last 15 min but is disconnected (Dark Arena)'
+        dark_msg = ('Dark Arena: TV DARK01 disconnected in the last 15 min. '
+                    'Check its power and Wi-Fi, or ignore this if it was closed on purpose')
         assert dark_msg in dark_card['warnings'] and dark_msg in data['warnings']
         # Lit Arena's own screen is up: a dropped extra screen is a note, not an alarm
-        gone_msg = 'TV GONE42 was seen in the last 15 min but is disconnected (Lit Arena)'
+        gone_msg = ('Lit Arena: TV GONE42 disconnected in the last 15 min. '
+                    'Check its power and Wi-Fi, or ignore this if it was closed on purpose')
         assert lit_card['warnings'] == [] and lit_card['notes'] == [gone_msg]
         assert lit_card['status'] == 'green'
         assert gone_msg not in data['warnings']

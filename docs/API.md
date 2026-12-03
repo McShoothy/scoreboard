@@ -166,7 +166,7 @@ The clock is stored on the server, so a TV that reloads mid-match resumes it.
 ### curl
 ```bash
 # Add a point to team 1
-curl -X POST http://localhost:5000/ext/v1/match/1/add-point \
+curl -X POST http://localhost:5001/ext/v1/match/1/add-point \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"team": 1}'
@@ -177,7 +177,7 @@ curl -X POST http://localhost:5000/ext/v1/match/1/add-point \
 import requests
 
 TOKEN = "your-token-here"
-BASE = "http://localhost:5000/ext/v1"
+BASE = "http://localhost:5001/ext/v1"
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 
 # Get current match

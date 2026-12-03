@@ -228,6 +228,45 @@ def match_state(match):
     }
 
 
+def _winner_name(state):
+    winner_id = state.get('winner_id')
+    if winner_id is None:
+        return 'none'
+    for side in ('team1', 'team2'):
+        if winner_id == state.get(f'{side}_id') and state.get(side):
+            return state[side]
+    return f'team #{winner_id}'
+
+
+def describe_match_changes(before, after):
+    """What changed between two match_state() snapshots, readable:
+    'team 2 Circuit Breakers → Bolt Brigade; score 1–0 → 2–0'. '' when
+    either is missing or not a snapshot. Never raises."""
+    try:
+        if not isinstance(before, dict) or not isinstance(after, dict) \
+                or 'team1_id' not in before or 'team1_id' not in after:
+            return ''
+        parts = []
+        for side in (1, 2):
+            key = f'team{side}'
+            if before.get(f'{key}_id') != after.get(f'{key}_id'):
+                parts.append(f"team {side} {before.get(key) or 'TBD'} → {after.get(key) or 'TBD'}")
+        old_score = (before.get('team1_score'), before.get('team2_score'))
+        new_score = (after.get('team1_score'), after.get('team2_score'))
+        if old_score != new_score:
+            parts.append(f'score {score_text(*old_score)} → {score_text(*new_score)}')
+        if before.get('winner_id') != after.get('winner_id'):
+            parts.append(f'winner {_winner_name(before)} → {_winner_name(after)}')
+        if bool(before.get('is_completed')) != bool(after.get('is_completed')):
+            parts.append('marked finished' if after.get('is_completed') else 'reopened')
+        if bool(before.get('is_current')) != bool(after.get('is_current')):
+            parts.append('made current' if after.get('is_current') else 'no longer current')
+        return '; '.join(parts)
+    except Exception:  # noqa: BLE001 - a display helper must never break the page
+        logger.exception('Could not describe match changes')
+        return ''
+
+
 def safe(fn):
     """Helpers below build summaries from the database; never raise."""
     import functools

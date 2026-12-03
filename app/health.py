@@ -23,6 +23,14 @@ logger = logging.getLogger(__name__)
 # socket is reported as disconnected
 TV_RECENT_MINUTES = 15
 RECENT_AUDIT_ROWS = 10
+# The TVs leave the 3-2-1 about 4.3 s after the clock's start time (it is
+# set 4 s ahead); a display still in 'countdown' this long after is stuck
+COUNTDOWN_STUCK_S = 8
+# At most this many TV codes are spelled out in one warning line
+MAX_CODES_LISTED = 5
+
+# A gap in play where the next step is an admin's: phase -> pill label
+WAITING_PHASES = {'between_rounds': 'Next round?', 'between_phases': 'Seed playoffs'}
 
 _version_cache = []
 
@@ -102,8 +110,46 @@ def _team(team):
 
 def _tv_entry(entry):
     return {'tv_code': entry.get('tv_code'),
+            'device': entry.get('device'),
             'connected_since': _iso(entry['connected_at']),
             'last_seen': _iso(entry['last_seen'])}
+
+
+def _codes(codes):
+    """'A, B, C' (at most MAX_CODES_LISTED, then '+N more')."""
+    codes = sorted(codes)
+    text = ', '.join(codes[:MAX_CODES_LISTED])
+    if len(codes) > MAX_CODES_LISTED:
+        text += f' +{len(codes) - MAX_CODES_LISTED} more'
+    return text
+
+
+def _disconnected_text(name, codes):
+    """One line per tournament for its screens that dropped off recently."""
+    if len(codes) == 1:
+        return (f'{name}: TV {codes[0]} disconnected in the last {TV_RECENT_MINUTES} min. '
+                f'Check its power and Wi-Fi, or ignore this if it was closed on purpose')
+    return (f'{name}: {len(codes)} TVs disconnected in the last {TV_RECENT_MINUTES} min '
+            f'({_codes(codes)}). Check them, or ignore this if they were closed on purpose')
+
+
+def database_info():
+    """(backend, ephemeral): the SQL dialect, and whether the data lives on a
+    Heroku dyno's own disk (SQLite there is wiped at every restart/deploy)."""
+    try:
+        backend = db.engine.dialect.name
+    except Exception:  # noqa: BLE001 - reported as unknown
+        backend = None
+    return backend, bool(os.environ.get('DYNO')) and backend == 'sqlite'
+
+
+def _stuck_on_countdown(state, now):
+    """The display still says 'countdown' well after the clock started:
+    no TV reported the end of the 3-2-1 (none was online, or it reloaded)."""
+    from app.models import as_utc
+    if not state or state.mode != 'countdown' or not state.timer_started_at:
+        return False
+    return (now - as_utc(state.timer_started_at)).total_seconds() > COUNTDOWN_STUCK_S
 
 
 def build_health():
@@ -117,6 +163,8 @@ def build_health():
     async_mode = getattr(socketio, 'async_mode', None)
     realtime_ok = not (async_mode == 'threading' and not current_app.debug)
     db_ok, db_latency_ms = db_check()
+    db_backend, db_ephemeral = database_info()
+    on_heroku = bool(os.environ.get('DYNO'))
 
     server = {
         'async_mode': async_mode,
@@ -125,11 +173,20 @@ def build_health():
         'pid': os.getpid(),
         'db_ok': db_ok,
         'db_latency_ms': db_latency_ms,
+        'db_backend': db_backend,
+        'db_ephemeral': db_ephemeral,
         'version': app_version(),
         'connections': presence.counts(),
     }
     if not db_ok:
         warnings.append('Database check failed')
+    if db_ephemeral:
+        warnings.append('The database is a temporary SQLite file on the Heroku dyno: ALL DATA IS LOST '
+                        'at the next restart or deploy. Add Heroku Postgres now '
+                        '(heroku addons:create heroku-postgresql:essential-0), before entering anything else')
+    if on_heroku and not os.environ.get('SECRET_KEY'):
+        warnings.append('SECRET_KEY is not set: every restart or deploy logs out all admins and iPads. '
+                        'Set it with heroku config:set SECRET_KEY=...')
     if not realtime_ok:
         # Monitors then fall back to slow HTTP long-polling (see _detect_async_mode)
         warnings.append('Real-time is running in fallback (threading) mode')
@@ -145,15 +202,28 @@ def build_health():
     tournaments_out = []
     recent_audit = []
     shown_ids = set()
-    tv_warnings = []
+    names = {}
     load_failed = False
 
     if db_ok:
         try:
+            from app.brackets import PLAYOFF_ROUND
             current_ids = db.select(Match.tournament_id).where(Match.is_current.is_(True))
-            tournaments = (Tournament.query
-                           .filter(db.or_(Tournament.status == 'in_progress',
-                                          Tournament.id.in_(current_ids)))
+            with_matches = db.select(Match.tournament_id)
+            listed = [
+                Tournament.status == 'in_progress',
+                Tournament.id.in_(current_ids),
+                # Closed registration: the bracket is generated at creation
+                # and the status stays 'ready' while it is played
+                db.and_(Tournament.status == 'ready', Tournament.id.in_(with_matches)),
+            ]
+            # A finished tournament stays on the page while this server has
+            # seen it in use, or a TV still shows it
+            recent_ids = set(activity) | {tv['tournament_id'] for tv in live_tvs
+                                          if tv.get('tournament_id') is not None}
+            if recent_ids:
+                listed.append(db.and_(Tournament.status == 'completed', Tournament.id.in_(recent_ids)))
+            tournaments = (Tournament.query.filter(db.or_(*listed))
                            .order_by(Tournament.id).all())
             ids = [t.id for t in tournaments]
             shown_ids = set(ids)
@@ -162,16 +232,24 @@ def build_health():
             current = {}
             rounds = {}
             states = {}
-            progress = {}  # tournament_id -> (unfinished matches, real results)
+            # tournament_id -> (unfinished matches, real results,
+            #                   unfinished group-stage matches, playoff matches with a team)
+            progress = {}
             if ids:
                 unfinished = db.func.sum(db.case((Match.is_completed.is_(False), 1), else_=0))
                 played = db.func.sum(db.case((db.and_(Match.is_completed.is_(True),
                                                       Match.team1_id.isnot(None),
                                                       Match.team2_id.isnot(None)), 1), else_=0))
-                for tid, open_count, played_count in (
-                        db.session.query(Match.tournament_id, unfinished, played)
+                open_group = db.func.sum(db.case((db.and_(Match.is_completed.is_(False),
+                                                          Match.round_number < PLAYOFF_ROUND), 1), else_=0))
+                seeded = db.func.sum(db.case((db.and_(Match.round_number >= PLAYOFF_ROUND,
+                                                      db.or_(Match.team1_id.isnot(None),
+                                                             Match.team2_id.isnot(None))), 1), else_=0))
+                for tid, open_count, played_count, open_group_count, seeded_count in (
+                        db.session.query(Match.tournament_id, unfinished, played, open_group, seeded)
                         .filter(Match.tournament_id.in_(ids)).group_by(Match.tournament_id)):
-                    progress[tid] = (int(open_count or 0), int(played_count or 0))
+                    progress[tid] = (int(open_count or 0), int(played_count or 0),
+                                     int(open_group_count or 0), int(seeded_count or 0))
                 for m in (Match.query.options(joinedload(Match.team1), joinedload(Match.team2))
                           .filter(Match.tournament_id.in_(ids), Match.is_current.is_(True))
                           .order_by(Match.id)):
@@ -191,18 +269,14 @@ def build_health():
             for tv in live_tvs:
                 monitors.setdefault(tv.get('tournament_id'), []).append(tv)
 
-            disconnected = {}  # tournament_id -> [messages]
+            disconnected = {}  # tournament_id -> [TV codes]
             for tv in recent_tvs:
                 # Screens that never followed a tournament (a pairing page
-                # left open, a code replaced by a new one) are not worth an alarm
-                if tv.code in live_codes or tv.tournament_id is None:
+                # left open, a code replaced by a new one), or that follow one
+                # not on this page, are not worth an alarm
+                if tv.code in live_codes or tv.tournament_id not in names:
                     continue
-                message = f'TV {tv.code} was seen in the last {TV_RECENT_MINUTES} min but is disconnected'
-                if tv.tournament_id in names:
-                    message += f' ({names[tv.tournament_id]})'
-                    disconnected.setdefault(tv.tournament_id, []).append(message)
-                else:
-                    tv_warnings.append(message)
+                disconnected.setdefault(tv.tournament_id, []).append(tv.code)
 
             for t in tournaments:
                 match = current.get(t.id)
@@ -210,29 +284,59 @@ def build_health():
                 tvs = sorted(monitors.get(t.id, []), key=lambda e: e.get('tv_code') or '')
                 n_controllers = controllers.get(t.id, 0)
                 last = activity.get(t.id)
-                open_count, played_count = progress.get(t.id, (None, 0))
+                open_count, played_count, open_group_count, seeded_count = \
+                    progress.get(t.id, (None, 0, None, 0))
+                # A finished match still flagged current is not being played
+                live_match = match if match is not None and not match.is_completed else None
+                over = t.status == 'completed' or t.current_phase == 'completed'
+                phase = None
+                if live_match is None and not over and played_count:
+                    # Stages built on demand: all played so far is decided,
+                    # and the next stage waits for an admin
+                    if t.format == 'swiss' and open_count == 0:
+                        phase = 'between_rounds'
+                    elif (t.format == 'round_robin_playoffs' and t.current_phase != 'playoffs'
+                          and open_count and open_group_count == 0 and not seeded_count):
+                        phase = 'between_phases'
                 red, amber, notes = [], [], []
-                if open_count == 0 and match is None:
-                    # Every match is decided: nothing to watch (no status
-                    # 'completed' is ever stored, so this is how it shows)
+                if phase is None and live_match is None and (over or open_count == 0):
                     phase = 'finished'
-                elif (t.status != 'in_progress' and not played_count and last is None
+                elif (phase is None and t.status != 'in_progress' and not played_count and last is None
                       and not tvs and not n_controllers):
                     # Created ahead of time (bracket ready), nobody on it yet
                     phase = 'not_started'
-                else:
+                elif phase is None:
                     phase = 'running'
-                    if not tvs:
-                        red.append(f'{t.name} is running but no TV is connected')
+                if phase == 'between_rounds':
+                    amber.append(f"{t.name}: Swiss round {max(rounds.get(t.id) or [0])} is complete. "
+                                 f"Press 'Next Swiss Round' on its Manage page "
+                                 f"(ignore this if that was the last round)")
+                elif phase == 'between_phases':
+                    amber.append(f"{t.name}: the group stage is complete. "
+                                 f"Press 'Advance Top 4 to Playoffs' on its Manage page")
+                if phase == 'running' or phase in WAITING_PHASES:
+                    # During a break between stages a dark TV is worth a look,
+                    # not an alarm
+                    alarm = red if phase == 'running' else amber
+                    real_tvs = [tv for tv in tvs if tv.get('device') != 'phone']
+                    if not real_tvs:
+                        message = f'{t.name} is running but no TV is connected'
+                        if tvs:
+                            # A spectator opened the TV page on a phone
+                            message += (' (only a phone has its TV page open: '
+                                        f"{_codes([tv.get('tv_code') or '?' for tv in tvs])})")
+                        alarm.append(message)
                     if not n_controllers:
                         amber.append(f'{t.name} has no iPad or admin page connected')
-                    if match is None:
+                    if phase == 'running' and match is None:
                         amber.append(f'{t.name} has no current match')
-                    if tvs:
+                    if phase == 'running' and _stuck_on_countdown(state, now):
+                        amber.append(f'{t.name}: the TVs are stuck on the 3-2-1 countdown. '
+                                     f'Press Scoreboard on the iPad')
+                    if t.id in disconnected:
+                        message = _disconnected_text(t.name, disconnected[t.id])
                         # Another screen of it is up: worth knowing, not an alarm
-                        notes += disconnected.get(t.id, [])
-                    else:
-                        amber += disconnected.get(t.id, [])
+                        (notes if real_tvs else amber).append(message)
                 if phase == 'finished':
                     status = 'done'
                 elif phase == 'not_started':
@@ -268,8 +372,12 @@ def build_health():
                 warnings += red + amber
 
             rows = AuditLog.query.order_by(AuditLog.id.desc()).limit(RECENT_AUDIT_ROWS).all()
+            # Names for the log rows and for screens following a tournament
+            # not on the page, in one query
             missing = {r.tournament_id for r in rows
                        if r.tournament_id is not None and r.tournament_id not in names}
+            missing |= {tv['tournament_id'] for tv in live_tvs
+                        if tv.get('tournament_id') is not None and tv['tournament_id'] not in names}
             if missing:
                 names.update(db.session.query(Tournament.id, Tournament.name)
                              .filter(Tournament.id.in_(missing)).all())
@@ -296,15 +404,17 @@ def build_health():
                 pass
             warnings.append('Could not load tournament status from the database')
 
-    warnings += tv_warnings
-    # Running tournaments first; finished / not started ones (grey) after
-    tournaments_out.sort(key=lambda t: (t['phase'] != 'running', t['id']))
+    # Running tournaments (and those waiting for an admin's next step) first;
+    # finished / not started ones (grey) after
+    tournaments_out.sort(key=lambda t: (t['phase'] != 'running' and t['phase'] not in WAITING_PHASES,
+                                        t['id']))
     unassigned = [_tv_entry(tv) for tv in live_tvs if tv.get('tournament_id') is None]
-    other = [{**_tv_entry(tv), 'tournament_id': tv['tournament_id']}
+    other = [{**_tv_entry(tv), 'tournament_id': tv['tournament_id'],
+              'tournament_name': names.get(tv['tournament_id'])}
              for tv in live_tvs
              if tv.get('tournament_id') is not None and tv['tournament_id'] not in shown_ids]
 
-    if not db_ok or load_failed or not realtime_ok or any(t['status'] == 'red' for t in tournaments_out):
+    if not db_ok or db_ephemeral or load_failed or not realtime_ok or any(t['status'] == 'red' for t in tournaments_out):
         status = 'red'
     elif warnings:
         status = 'amber'

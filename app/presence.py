@@ -7,7 +7,13 @@ Which browsers are connected right now over Socket.IO, and what they are:
                enough: a phone that once opened /display/live may later
                open a public bracket page, which is not a monitor.
   controller - a logged-in admin's browser (iPad, admin pages)
-  viewer     - anything else (public bracket/scoreboard pages)
+  viewer     - anything else (public bracket/scoreboard pages). The bracket
+               iframe inside a TV page is not counted as a viewer: it is the
+               same browser (same session) as that TV, so it is part of it.
+
+A TV page opened on a phone (a spectator who was sent or typed the
+/display/live URL) is still a 'tv', but its entry says device='phone', so the
+health page can tell it is not a real screen.
 
 plus, per tournament, when something last happened on it (score, result,
 display change, countdown).
@@ -23,6 +29,7 @@ handlers or broadcast helpers that call it.
 """
 from datetime import datetime, timezone
 import logging
+import re
 import threading
 import time
 
@@ -35,9 +42,37 @@ _connections = {}   # sid -> entry dict (see connected())
 _activity = {}      # tournament_id -> time.time() of the last activity
 STARTED_AT = time.time()
 
+# User agents of phones. Tablets (iPad, Android without "Mobile") and TV
+# browsers (Tizen, webOS, Fire TV, Chromecast) don't match.
+_PHONE_UA = re.compile(r'iPhone|iPod|Windows Phone|BlackBerry|Opera Mini|Android.*Mobile|Mobile.*Firefox',
+                       re.I)
+# Android TV boxes and their browsers often say "Mobile Safari" too: anything
+# that names itself a TV is never a phone (a false 'no TV' alarm is worse)
+_TV_UA = re.compile(r'Android ?TV|Google ?TV|Smart-?TV|\bTV\b|BRAVIA|SHIELD|\bAFT[A-Z]|CrKey|Tizen|Web0S|webOS'
+                    r'|HbbTV|NetCast|Roku|Large Screen', re.I)
+
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def device_of(user_agent):
+    """'phone' for a phone's browser, else None (TV, laptop, tablet)."""
+    if not user_agent or _TV_UA.search(user_agent):
+        return None
+    return 'phone' if _PHONE_UA.search(user_agent) else None
+
+
+def _browser():
+    """(device, tv_session_id) of the browser behind the socket handshake
+    being handled; (None, None) outside a request. Never raises."""
+    try:
+        from flask import has_request_context, request, session
+        if not has_request_context():
+            return None, None
+        return device_of(request.headers.get('User-Agent', '')), session.get('tv_session_id')
+    except Exception:  # noqa: BLE001 - presence never breaks a connection
+        return None, None
 
 
 def reset():
@@ -59,6 +94,7 @@ def connected(sid, kind, tv_code=None, admin=None):
         return
     kind = kind if kind in KINDS else 'viewer'
     now = _now()
+    device, tv_session_id = _browser()
     with _lock:
         _connections[sid] = {
             'sid': sid,
@@ -68,6 +104,8 @@ def connected(sid, kind, tv_code=None, admin=None):
             'page': None,
             'tv_code': tv_code,
             'admin': admin,
+            'device': device,
+            'tv_session_id': tv_session_id,
             'connected_at': now,
             'last_seen': now,
         }
@@ -156,15 +194,22 @@ def last_activity():
 def counts():
     """{'tv': n, 'controller': n, 'viewer': n} of live connections. TVs
     are counted once per TV code (a reloading monitor briefly has two
-    sockets); controllers and viewers per socket."""
+    sockets); controllers and viewers per socket. A viewer socket from the
+    same browser as a live TV (the bracket iframe inside the TV page) is
+    part of that TV, not a viewer."""
     result = dict.fromkeys(KINDS, 0)
     tv_codes = set()
     with _lock:
-        for entry in _connections.values():
-            if entry['kind'] == 'tv':
-                tv_codes.add(entry.get('tv_code') or f"sid:{entry['sid']}")
-            else:
-                result[entry['kind']] = result.get(entry['kind'], 0) + 1
+        entries = list(_connections.values())
+    tv_browsers = {e.get('tv_session_id') for e in entries
+                   if e['kind'] == 'tv' and e.get('tv_session_id') is not None}
+    for entry in entries:
+        if entry['kind'] == 'tv':
+            tv_codes.add(entry.get('tv_code') or f"sid:{entry['sid']}")
+        elif entry['kind'] == 'viewer' and entry.get('tv_session_id') in tv_browsers:
+            continue
+        else:
+            result[entry['kind']] = result.get(entry['kind'], 0) + 1
     result['tv'] = len(tv_codes)
     return result
 
