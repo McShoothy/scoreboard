@@ -163,6 +163,8 @@ class TestAuthFailuresAreVisible:
         assert r.status_code == 302 and '/login' in r.headers['Location']
         r = client.post('/admin/users/add', data={'username': 'x', 'password': 'y' * 8})
         assert r.status_code == 302 and '/login' in r.headers['Location']
+        r = client.head('/admin/')  # HEAD is a GET without the body (link checkers, monitors)
+        assert r.status_code == 302 and '/login' in r.headers['Location']
 
     def test_api_routes_answer_with_code_auth(self, client):
         r = client.get('/api/tournament/1/last-result')

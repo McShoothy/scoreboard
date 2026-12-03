@@ -138,7 +138,7 @@ def wants_json():
     mode = request.headers.get('Sec-Fetch-Mode')
     if mode and mode != 'navigate':
         return True
-    if request.method != 'GET' and request.mimetype not in (
+    if request.method not in ('GET', 'HEAD') and request.mimetype not in (
             'application/x-www-form-urlencoded', 'multipart/form-data'):
         return True  # a bodyless fetch() POST (an HTML form always sends a form body)
     accept = request.accept_mimetypes
