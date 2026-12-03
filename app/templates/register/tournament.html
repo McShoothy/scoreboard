@@ -34,6 +34,28 @@
         text-transform: uppercase;
         letter-spacing: 3px;
         margin-bottom: 0.5rem;
+        overflow-wrap: anywhere;
+    }
+
+    .team-name {
+        overflow-wrap: anywhere;
+    }
+
+    @media (max-width: 576px) {
+        .register-container {
+            padding: 0.5rem;
+        }
+
+        .tournament-header,
+        .register-form,
+        .teams-list {
+            padding: 1.25rem 1rem;
+        }
+
+        .tournament-name {
+            font-size: 1.6rem;
+            letter-spacing: 1px;
+        }
     }
 
     .tournament-info {
@@ -216,29 +238,33 @@
         <p class="tournament-info"><i class="bi bi-geo-alt me-2"></i>{{ tournament.location }}</p>
         {% endif %}
 
-        {% set spots_remaining = tournament.max_teams - tournament.get_registered_team_count() %}
+        {% set started = tournament.status in ('in_progress', 'completed') %}
+        {% if tournament.status == 'registration' and tournament.max_teams %}
+        {% set spots_remaining = tournament.max_teams - total_count %}
         <div class="spots-badge {{ 'full' if spots_remaining <= 0 else '' }}">
             {% if spots_remaining > 0 %}
-            <i class="bi bi-people me-2"></i>{{ spots_remaining }} spots remaining
+            <i class="bi bi-people me-2"></i>{{ spots_remaining }} {{ 'spot' if spots_remaining == 1 else 'spots' }} remaining
             {% else %}
             <i class="bi bi-x-circle me-2"></i>Tournament Full
             {% endif %}
         </div>
+        {% elif started %}
+        <div class="spots-badge">
+            <i class="bi bi-play-fill me-2"></i>Tournament {{ 'finished' if tournament.status == 'completed' else 'in progress' }}
+        </div>
+        {% endif %}
     </div>
 
-    {% with messages = get_flashed_messages(with_categories=true) %}
-    {% if messages %}
-    {% for category, message in messages %}
-    <div class="alert alert-{{ category if category != 'error' else 'danger' }} alert-dismissible fade show"
-        role="alert">
-        {{ message }}
-        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-    </div>
-    {% endfor %}
-    {% endif %}
-    {% endwith %}
+    {# Flash messages are shown once, by base.html #}
 
-    {% if can_register %}
+    {% if started %}
+    <div class="register-form text-center">
+        <p class="mb-3">Registration is over: the tournament has started.</p>
+        <a href="{{ url_for('display.display_bracket', tournament_id=tournament.id) }}" class="btn btn-submit">
+            <i class="bi bi-diagram-3 me-2"></i>View the bracket
+        </a>
+    </div>
+    {% elif can_register %}
     <div class="register-form">
         <h3 class="text-center mb-4" style="color: var(--ru-primary);">
             <i class="bi bi-pencil-square me-2"></i>Register Your Team
@@ -252,22 +278,23 @@
                 <div class="col-12 mb-3">
                     <label class="form-label">Team Name <span class="text-danger">*</span></label>
                     <input type="text" name="team_name" class="form-control" placeholder="Enter team name"
-                        maxlength="20" required oninput="updateCharCount(this, 20)">
-                    <div class="char-count" id="team_name-count">0/20</div>
+                        maxlength="20" required oninput="updateCharCount(this, 20)"
+                        value="{{ prefill.get('team_name', '') }}">
+                    <div class="char-count" id="team_name-count">{{ prefill.get('team_name', '')|length }}/20</div>
                 </div>
 
                 {% if tournament.require_player_names %}
                 <div class="col-md-6 mb-3">
                     <label class="form-label">Player 1 Name <span class="text-danger">*</span></label>
                     <input type="text" name="player1" class="form-control" placeholder="First player" maxlength="30"
-                        required oninput="updateCharCount(this, 30)">
+                        required oninput="updateCharCount(this, 30)" value="{{ prefill.get('player1', '') }}">
                     <div class="char-count" id="player1-count">0/30</div>
                 </div>
 
                 <div class="col-md-6 mb-3">
                     <label class="form-label">Player 2 Name <span class="text-danger">*</span></label>
                     <input type="text" name="player2" class="form-control" placeholder="Second player" maxlength="30"
-                        required oninput="updateCharCount(this, 30)">
+                        required oninput="updateCharCount(this, 30)" value="{{ prefill.get('player2', '') }}">
                     <div class="char-count" id="player2-count">0/30</div>
                 </div>
                 {% endif %}
@@ -276,6 +303,8 @@
                 <div class="col-12 mb-3">
                     <label class="form-label">Email <span class="text-danger">*</span></label>
                     <input type="email" name="email" class="form-control" placeholder="contact@example.com" required>
+                    <small class="text-muted">Only so the organisers can contact you. No automatic emails are
+                        sent.</small>
                 </div>
                 {% endif %}
             </div>
@@ -301,22 +330,33 @@
     {% endif %}
 
     <div class="teams-list">
-        <h3><i class="bi bi-people-fill me-2"></i>Registered Teams ({{ teams|length }}/{{ tournament.max_teams }})</h3>
+        <h3><i class="bi bi-people-fill me-2"></i>Registered Teams ({{ total_count }}{% if tournament.max_teams %}/{{
+            tournament.max_teams }}{% endif %})</h3>
+        {% if pending_count %}
+        <p class="team-players mb-3">{{ teams|length }} confirmed · {{ pending_count }} awaiting confirmation by the
+            organisers (not listed yet)</p>
+        {% endif %}
 
         {% if teams %}
         {% for team in teams %}
+        {% set players = [team.player1, team.player2]|select|join(' & ') %}
         <div class="team-item">
             <div class="team-number">{{ loop.index }}</div>
             <div class="team-info">
                 <div class="team-name">{{ team.name }}</div>
-                <div class="team-players">{{ team.player1 }} & {{ team.player2 }}</div>
+                {% if players %}<div class="team-players">{{ players }}</div>{% endif %}
             </div>
         </div>
         {% endfor %}
+        {% elif pending_count %}
+        <div class="empty-state">
+            <i class="bi bi-hourglass-split" style="font-size: 3rem;"></i>
+            <p class="mt-2">{{ pending_count }} team{{ 's' if pending_count != 1 }} registered, awaiting confirmation.</p>
+        </div>
         {% else %}
         <div class="empty-state">
             <i class="bi bi-inbox" style="font-size: 3rem;"></i>
-            <p class="mt-2">No teams registered yet. Be the first!</p>
+            <p class="mt-2">No teams registered yet.{% if can_register %} Be the first!{% endif %}</p>
         </div>
         {% endif %}
     </div>

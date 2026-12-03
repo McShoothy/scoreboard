@@ -21,7 +21,7 @@
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
                     <div class="mb-3">
                         <label class="form-label">Tournament Name</label>
-                        <input type="text" name="name" class="form-control" required>
+                        <input type="text" name="name" class="form-control" required maxlength="100">
                     </div>
 
                     <div class="mb-3">
@@ -64,13 +64,15 @@
                         <label class="form-label">Registration Code</label>
                         <div class="input-group">
                             <input type="text" name="registration_code" id="registration-code" class="form-control"
-                                placeholder="Leave blank for auto-generated code" maxlength="20">
-                            <button type="button" class="btn btn-outline-warning" onclick="generateCode()">
+                                placeholder="Leave blank for auto-generated code" maxlength="20"
+                                pattern="[A-Za-z0-9\-]{3,20}" title="3-20 letters, numbers or dashes, e.g. SUMO-26">
+                            <button type="button" class="btn btn-outline-warning" onclick="generateCode()"
+                                title="Make a random code">
                                 <i class="bi bi-shuffle"></i>
                             </button>
                         </div>
-                        <small class="text-muted">Teams will use this code to register. Leave blank for a random
-                            6-character code.</small>
+                        <small class="text-muted">Teams use this code to register: 3-20 letters, numbers or dashes
+                            (no spaces or /). Leave blank for a random 6-character code.</small>
                     </div>
 
                     <div class="row mb-3">
@@ -79,8 +81,15 @@
                             <input type="number" name="max_teams" class="form-control" value="16" min="2" max="128">
                         </div>
                         <div class="col-6">
-                            <label class="form-label">Min Teams</label>
-                            <input type="number" name="min_teams" class="form-control" value="4" min="2" max="128">
+                            <label class="form-label">Min Teams <small class="text-muted"
+                                    id="min-teams-text">(at least 2)</small></label>
+                            <input type="number" name="min_teams" id="min-teams-input" class="form-control" value="2"
+                                min="2" max="128">
+                        </div>
+                        <div class="col-12">
+                            <small class="text-muted">Start stays disabled until Min Teams are confirmed. Min can't be
+                                more than Max. You can change both on the Registrations page until the tournament
+                                starts.</small>
                         </div>
                     </div>
 
@@ -95,7 +104,8 @@
                     <div class="form-check mb-3">
                         <input class="form-check-input" type="checkbox" name="require_email" id="require-email">
                         <label class="form-check-label" for="require-email">
-                            Require email address
+                            Require email address <small class="text-muted">(so you can contact teams yourself; no
+                                emails are sent automatically)</small>
                         </label>
                     </div>
 
@@ -129,9 +139,12 @@
                 {% if tournaments %}
                 <div class="list-group list-group-flush">
                     {% for tournament in tournaments %}
-                    <div class="list-group-item bg-transparent d-flex justify-content-between align-items-center">
-                        <div>
-                            <h6 class="mb-1">{{ tournament.name }}</h6>
+                    {% set n_matches = match_counts.get(tournament.id, 0) %}
+                    {% set n_teams = tournament.get_registered_team_count() %}
+                    <div
+                        class="list-group-item bg-transparent d-flex justify-content-between align-items-center flex-wrap gap-2">
+                        <div style="min-width: 0;">
+                            <h6 class="mb-1 text-break">{{ tournament.name }}</h6>
                             <small>
                                 {% if tournament.format == 'single_elimination' %}
                                 <span class="badge bg-info">🏆 Single Elim</span>
@@ -149,33 +162,41 @@
 
                                 {% if tournament.status == 'registration' %}
                                 <span class="badge bg-success">
-                                    <i class="bi bi-person-plus me-1"></i>{{ tournament.get_registered_team_count() }}
-                                    teams
+                                    <i class="bi bi-person-plus me-1"></i>Registration · {{ n_teams }} teams
                                 </span>
-                                {% elif tournament.is_active %}
+                                {% elif tournament.status == 'completed' %}
+                                <span class="badge bg-secondary">Finished</span>
+                                {% elif tournament.id in live_ids %}
                                 <span class="badge bg-warning text-dark">In Progress</span>
+                                {% elif n_matches %}
+                                <span class="badge bg-secondary">All matches played</span>
                                 {% else %}
-                                <span class="badge bg-secondary">Completed</span>
+                                <span class="badge bg-secondary">{{ tournament.status|capitalize }}</span>
                                 {% endif %}
+                                <span class="text-muted ms-1">created by {{ tournament.owner.username if
+                                    tournament.owner else '—' }}</span>
                             </small>
                         </div>
-                        <div>
-                            {% if tournament.status == 'registration' %}
+                        <div class="text-nowrap">
                             <a href="{{ url_for('admin.admin_tournament_registrations', tournament_id=tournament.id) }}"
-                                class="btn btn-sm btn-success me-1">
-                                <i class="bi bi-person-plus"></i> Registrations
+                                class="btn btn-sm {% if tournament.status == 'registration' %}btn-success{% else %}btn-outline-success{% endif %} me-1">
+                                <i class="bi bi-person-plus"></i> {% if tournament.status == 'registration'
+                                %}Registrations{% else %}Teams{% endif %}
                             </a>
-                            {% endif %}
                             <a href="{{ url_for('admin.view_tournament', tournament_id=tournament.id) }}"
                                 class="btn btn-sm btn-outline-light me-1">
                                 <i class="bi bi-eye"></i> View
                             </a>
                             <form method="POST"
                                 action="{{ url_for('admin.delete_tournament', tournament_id=tournament.id) }}"
-                                style="display: inline;"
-                                onsubmit="return confirm('Delete this tournament and all its matches?')">
+                                class="js-delete-tournament" style="display: inline;"
+                                data-name="{{ tournament.name }}" data-teams="{{ n_teams }}"
+                                data-matches="{{ n_matches }}"
+                                data-live="{{ '1' if tournament.id in live_ids else '' }}">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
-                                <button type="submit" class="btn btn-sm btn-outline-danger">
+                                <input type="hidden" name="confirm_name" value="">
+                                <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete tournament"
+                                    aria-label="Delete tournament {{ tournament.name }}">
                                     <i class="bi bi-trash"></i>
                                 </button>
                             </form>
@@ -184,7 +205,7 @@
                     {% endfor %}
                 </div>
                 {% else %}
-                <p class="text-muted text-center py-4">No tournaments created yet.</p>
+                <p class="text-muted text-center py-4">No tournaments yet. Create one with the form on the left.</p>
                 {% endif %}
             </div>
         </div>
@@ -193,6 +214,7 @@
 {% endblock %}
 
 {% block extra_js %}
+<script src="{{ asset_url('js/admin-tournaments.js') }}"></script>
 <script>
     function selectAllTeams() {
         const checkboxes = document.querySelectorAll('.team-checkbox');
@@ -202,24 +224,26 @@
 
     const formatDescriptions = {
         'single_elimination': 'Lose once and you\'re out. Fast and decisive.',
-        'double_elimination': 'Must lose twice to be eliminated. Losers bracket gives second chance.',
-        'round_robin': 'Every team plays every other team. Winner determined by total points.',
-        'round_robin_playoffs': 'Everyone plays everyone first, then top 4 teams go to playoff bracket.',
-        'swiss': 'Teams paired by similar records each round. No team plays twice. Efficient for many teams.'
+        'double_elimination': 'Must lose twice to be eliminated. Losers bracket gives a second chance.',
+        'round_robin': 'Every team plays every other team. Ranked by wins, then point difference (+/-), then points scored.',
+        'round_robin_playoffs': 'Everyone plays everyone first, then the top 4 go to a playoff bracket. Needs at least 4 teams.',
+        'swiss': 'Teams with similar records meet each round; you start each next round from the tournament page. Ranked by wins, then +/-. Rematches can happen once new pairings run out.'
     };
 
-    const formatMinTeams = {
-        'single_elimination': 2,
-        'double_elimination': 3,
-        'round_robin': 3,
-        'round_robin_playoffs': 5,
-        'swiss': 4
-    };
+    // The same minimums the server enforces
+    const formatMinTeams = {{ format_min_teams|tojson }};
 
     function updateFormatDescription() {
         const format = document.getElementById('format-select').value;
-        document.getElementById('format-desc-text').textContent = formatDescriptions[format];
-        document.getElementById('min-teams-text').textContent = '(min ' + formatMinTeams[format] + ')';
+        const min = formatMinTeams[format] || 2;
+        document.getElementById('format-desc-text').textContent = formatDescriptions[format] || '';
+        const hint = document.getElementById('min-teams-text');
+        if (hint) hint.textContent = '(at least ' + min + ')';
+        const input = document.getElementById('min-teams-input');
+        if (input) {
+            input.min = min;
+            if (parseInt(input.value, 10) < min) input.value = min;
+        }
     }
 
     function updateRegistrationMode() {

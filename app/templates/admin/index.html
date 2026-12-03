@@ -5,9 +5,9 @@
 {% block content %}
 <h1 class="mb-4"><i class="bi bi-gear me-2"></i>Admin Panel</h1>
 
-<div class="row g-4 justify-content-center">
-    <div class="col-md-8 col-lg-6">
-        <div class="card">
+<div class="row g-4">
+    <div class="col-md-5 col-lg-4">
+        <div class="card h-100">
             <div class="card-header">
                 <h5 class="mb-0"><i class="bi bi-trophy me-2"></i>Tournaments</h5>
             </div>
@@ -17,6 +17,72 @@
                 <a href="{{ url_for('admin.manage_tournaments') }}" class="btn btn-ru btn-lg w-100">
                     <i class="bi bi-trophy me-2"></i>Manage Tournaments
                 </a>
+                <div class="d-flex flex-wrap gap-2 justify-content-center mt-3">
+                    <a href="{{ url_for('admin.event_health') }}" class="btn btn-sm btn-outline-light">
+                        <i class="bi bi-heart-pulse me-1"></i>Health
+                    </a>
+                    <a href="{{ url_for('admin.manage_teams') }}" class="btn btn-sm btn-outline-light">
+                        <i class="bi bi-people-fill me-1"></i>All Teams
+                    </a>
+                    <a href="{{ url_for('admin.manage_api_tokens') }}" class="btn btn-sm btn-outline-light">
+                        <i class="bi bi-key me-1"></i>API Tokens
+                    </a>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-md-7 col-lg-8">
+        <div class="card h-100">
+            <div class="card-header">
+                <h5 class="mb-0"><i class="bi bi-list-check me-2"></i>Event-day checklist</h5>
+            </div>
+            <div class="card-body">
+                <ol class="mb-3">
+                    <li><strong>Create the tournament</strong> under Manage Tournaments.</li>
+                    <li><strong>Add teams</strong> (Registrations page: add them yourself, or let teams sign up with
+                        the code / QR). Confirm pending teams.</li>
+                    <li><strong>Start the tournament</strong> on the Registrations page - this generates the bracket.
+                    </li>
+                    <li><strong>TVs:</strong> open the <em>TV</em> link below on each TV, full screen (or open
+                        /display on the TV and type its code on the iPad).</li>
+                    <li><strong>iPad:</strong> open the <em>iPad</em> link below and score each match there.</li>
+                    <li>Keep <a href="{{ url_for('admin.event_health') }}">Health</a> open on a laptop to see TVs and
+                        problems.</li>
+                </ol>
+
+                {% if active_tournaments %}
+                <div class="list-group list-group-flush">
+                    {% for t in active_tournaments %}
+                    <div class="list-group-item d-flex justify-content-between align-items-center flex-wrap gap-2">
+                        <div style="min-width: 0;">
+                            <strong class="text-break">{{ t.name }}</strong>
+                            <small class="text-muted ms-1">{{ t.status|replace('_', ' ') }}</small>
+                        </div>
+                        <div class="d-flex flex-wrap gap-1">
+                            <a class="btn btn-sm btn-outline-success"
+                                href="{{ url_for('admin.admin_tournament_registrations', tournament_id=t.id) }}">
+                                <i class="bi bi-person-plus me-1"></i>Teams
+                            </a>
+                            <a class="btn btn-sm btn-outline-light"
+                                href="{{ url_for('admin.view_tournament', tournament_id=t.id) }}">
+                                <i class="bi bi-diagram-3 me-1"></i>Bracket
+                            </a>
+                            <a class="btn btn-sm btn-outline-light" target="_blank"
+                                href="{{ url_for('display.display_live', tournament_id=t.id) }}">
+                                <i class="bi bi-tv me-1"></i>TV
+                            </a>
+                            <a class="btn btn-sm btn-ru" target="_blank"
+                                href="{{ url_for('input.input_ipad', tournament_id=t.id) }}">
+                                <i class="bi bi-tablet me-1"></i>iPad
+                            </a>
+                        </div>
+                    </div>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <p class="text-muted mb-0">No running tournaments yet. Start with step 1.</p>
+                {% endif %}
             </div>
         </div>
     </div>

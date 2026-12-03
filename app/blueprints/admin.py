@@ -9,7 +9,9 @@ import json
 from app import db, socketio
 from app.models import Team, Tournament, Match, Admin, APIToken, TVSession, DisplayState, AuditLog, utc_now, as_utc
 from app.utils import sanitize_text, parse_score, json_body, parse_id
-from app.registration import validate_team, name_taken
+from app.registration import (
+    validate_team, name_taken, normalize_code, valid_code, CODE_RULE, players_text,
+)
 from app.blueprints.auth import login_required
 from app.brackets import (
     FORMATS, generate_bracket, calculate_standings, seed_playoffs, create_next_swiss_round,
@@ -49,6 +51,63 @@ def _clear_display_refs(team_id):
 
 def _min_teams_for(format_type):
     return 4 if format_type == 'round_robin_playoffs' else 2
+
+
+MAX_TEAMS_LIMIT = 128
+
+
+def _team_limits(form, format_type, registered=0):
+    """((min_teams, max_teams), error, note) from a create/settings form.
+
+    Both are kept within 2..128; min is raised to what the format needs; min
+    above max (which could never start) and max below the teams already
+    registered are refused.
+    """
+    fmt_min = _min_teams_for(format_type)
+    max_teams = min(MAX_TEAMS_LIMIT, max(2, _int_or(form.get('max_teams'), 16)))
+    min_teams = min(MAX_TEAMS_LIMIT, max(2, _int_or(form.get('min_teams'), fmt_min)))
+    note = None
+    if min_teams < fmt_min:
+        min_teams = fmt_min
+        note = f'Min teams raised to {fmt_min}: {FORMATS.get(format_type, format_type)} needs at least {fmt_min}.'
+    if min_teams > max_teams:
+        return None, (f'Min teams ({min_teams}) can\'t be more than max teams ({max_teams}): '
+                      'the tournament could never start. Fix the numbers and try again.'), None
+    if max_teams < registered:
+        return None, (f'{registered} teams are already registered, so max teams can\'t be below '
+                      f'{registered}. Remove teams first.'), None
+    return (min_teams, max_teams), None, note
+
+
+def _teams_needed(tournament):
+    """Confirmed teams needed to start: the same rule the start route uses."""
+    return max(tournament.min_teams or 2, _min_teams_for(tournament.format))
+
+
+def _bracket_exists(tournament_id):
+    return Match.query.filter_by(tournament_id=tournament_id).first() is not None
+
+
+def _tournament_live(tournament):
+    """Started (status in_progress, or 'ready' for a bracket made at creation)
+    and not finished: deleting it would stop a running event."""
+    if tournament.status not in ('in_progress', 'ready'):
+        return False
+    return Match.query.filter_by(tournament_id=tournament.id, is_completed=False).first() is not None
+
+
+def _registration_qr(url):
+    """Registration QR as a data URI, made here so it works without internet
+    and the URL is not sent to an outside service."""
+    import base64
+    import io
+    import qrcode
+    qr = qrcode.QRCode(version=1, box_size=8, border=2)
+    qr.add_data(url)
+    qr.make(fit=True)
+    buffer = io.BytesIO()
+    qr.make_image(fill_color='black', back_color='white').save(buffer, format='PNG')
+    return 'data:image/png;base64,' + base64.b64encode(buffer.getvalue()).decode()
 
 
 def _audit_tournament_created(tournament, registration, team_ids=None):
@@ -101,8 +160,11 @@ def _audit_match_edit(match, action, before):
 def admin_index():
     """Admin dashboard."""
     teams = Team.query.all()
-    tournaments = Tournament.query.all()
-    return render_template('admin/index.html', teams=teams, tournaments=tournaments)
+    tournaments = Tournament.query.order_by(Tournament.id.desc()).all()
+    # Event-day links for tournaments that are not finished
+    active = [t for t in tournaments if t.status not in ('completed', 'cancelled')]
+    return render_template('admin/index.html', teams=teams, tournaments=tournaments,
+                           active_tournaments=active[:6])
 
 
 # ==================== Team Management ====================
@@ -141,7 +203,7 @@ def delete_team(team_id):
     """Delete a team."""
     team = db.get_or_404(Team, team_id)
     if _team_in_matches(team_id):
-        flash(f'Team "{team.name}" is part of a tournament bracket and cannot be deleted', 'error')
+        flash(f'Team "{team.name}" is part of a tournament bracket and cannot be deleted. Use Edit to rename it.', 'error')
         return redirect(url_for('admin.manage_teams'))
     _clear_display_refs(team_id)
     audit.record('team.delete', f'Team "{team.name}" deleted', tournament_id=team.tournament_id,
@@ -179,9 +241,11 @@ def manage_tournaments():
         )
         
         if registration_mode == 'open':
-            custom_code = request.form.get('registration_code', '').strip()
+            custom_code = normalize_code(request.form.get('registration_code', ''))
             if custom_code:
-                custom_code = custom_code.upper()[:20]
+                if not valid_code(custom_code):
+                    flash(f'{CODE_RULE} (for example SUMO-26). Leave it blank for a random code.', 'error')
+                    return redirect(url_for('admin.manage_tournaments'))
                 if Tournament.query.filter_by(registration_code=custom_code).first():
                     flash('That registration code is already in use', 'error')
                     return redirect(url_for('admin.manage_tournaments'))
@@ -192,8 +256,13 @@ def manage_tournaments():
             tournament.registration_open = True
             tournament.status = 'registration'
             
-            tournament.max_teams = max(2, _int_or(request.form.get('max_teams'), 16))
-            tournament.min_teams = max(2, _int_or(request.form.get('min_teams'), 4))
+            limits, error, note = _team_limits(request.form, format_type)
+            if error:
+                flash(error, 'error')
+                return redirect(url_for('admin.manage_tournaments'))
+            tournament.min_teams, tournament.max_teams = limits
+            if note:
+                flash(note, 'info')
             
             tournament.require_confirmation = 'require_confirmation' in request.form
             tournament.require_email = 'require_email' in request.form
@@ -227,13 +296,19 @@ def manage_tournaments():
             
             return redirect(url_for('admin.view_tournament', tournament_id=tournament.id))
     
-    current_admin_id = session.get('admin_id')
-    tournaments = Tournament.query.filter(
-        (Tournament.owner_id == current_admin_id) | (Tournament.owner_id == None)
-    ).all()
-    
+    # Every admin manages every tournament (the dashboard, Input and Health
+    # pages list them all too); the creator is shown, not used as a filter.
+    tournaments = Tournament.query.order_by(Tournament.id.desc()).all()
+    match_counts = dict(db.session.query(Match.tournament_id, db.func.count(Match.id))
+                        .group_by(Match.tournament_id).all())
+    unfinished = {tid for (tid,) in db.session.query(Match.tournament_id)
+                  .filter(Match.is_completed.is_(False)).distinct()}
+    live_ids = {t.id for t in tournaments if t.id in unfinished and t.status in ('in_progress', 'ready')}
+
     teams = Team.query.filter_by(tournament_id=None).all()
-    return render_template('admin/tournaments.html', teams=teams, tournaments=tournaments)
+    return render_template('admin/tournaments.html', teams=teams, tournaments=tournaments,
+                           match_counts=match_counts, live_ids=live_ids,
+                           format_min_teams={f: _min_teams_for(f) for f in FORMATS})
 
 
 @admin.route('/tournaments/<int:tournament_id>')
@@ -254,7 +329,13 @@ def view_tournament(tournament_id):
         (Team.tournament_id == tournament_id) | Team.id.in_(in_matches or [0])
     ).order_by(Team.name).all()
     
-    return render_template('admin/tournament_view.html', tournament=tournament, matches=matches, standings=standings, all_teams=all_teams)
+    registered = Team.query.filter_by(tournament_id=tournament_id).count()
+    confirmed = Team.query.filter_by(tournament_id=tournament_id, is_confirmed=True).count()
+    return render_template('admin/tournament_view.html', tournament=tournament, matches=matches,
+                           standings=standings, all_teams=all_teams,
+                           registered_count=registered, confirmed_count=confirmed,
+                           teams_needed=_teams_needed(tournament),
+                           is_live=_tournament_live(tournament))
 
 
 @admin.route('/tournaments/<int:tournament_id>/delete', methods=['POST'])
@@ -262,6 +343,16 @@ def view_tournament(tournament_id):
 def delete_tournament(tournament_id):
     """Delete a tournament."""
     tournament = db.get_or_404(Tournament, tournament_id)
+    # A running tournament is only deleted when its name was typed
+    if _tournament_live(tournament) and \
+            (request.form.get('confirm_name') or '').strip() != tournament.name.strip():
+        flash(f'"{tournament.name}" is running. To delete it, type its exact name in the '
+              'delete prompt.', 'error')
+        if request.form.get('from') == 'view':
+            return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
+        return redirect(url_for('admin.manage_tournaments'))
+    name = tournament.name
+    match_count = Match.query.filter_by(tournament_id=tournament_id).count()
     team_ids = [t.id for t in Team.query.filter_by(tournament_id=tournament_id)]
     DisplayState.query.filter_by(tournament_id=tournament_id).delete()
     if team_ids:
@@ -283,6 +374,10 @@ def delete_tournament(tournament_id):
                           'teams_deleted': len(team_ids)})
     db.session.delete(tournament)
     db.session.commit()
+    # Open TVs and iPads of this tournament can leave their stale page
+    socketio.emit('tournament_deleted', {'tournament_id': tournament_id})
+    flash(f'Tournament "{name}" deleted ({len(team_ids)} registered teams, {match_count} matches).',
+          'success')
     return redirect(url_for('admin.manage_tournaments'))
 
 
@@ -585,9 +680,74 @@ def change_user_password(user_id):
 def admin_tournament_registrations(tournament_id):
     """View and manage tournament registrations."""
     tournament = db.get_or_404(Tournament, tournament_id)
-    teams = Team.query.filter_by(tournament_id=tournament_id).order_by(Team.registered_at).all()
-    
-    return render_template('admin/registrations.html', tournament=tournament, teams=teams)
+    teams = Team.query.filter_by(tournament_id=tournament_id).order_by(Team.registered_at, Team.id).all()
+    started = _bracket_exists(tournament_id) or tournament.status not in ('registration', 'ready')
+    reg_url = url_for('register.register_tournament', code=tournament.registration_code, _external=True) \
+        if tournament.registration_code else None
+
+    return render_template('admin/registrations.html', tournament=tournament, teams=teams,
+                           started=started,
+                           teams_needed=_teams_needed(tournament),
+                           confirmed_count=sum(1 for t in teams if t.is_confirmed),
+                           pending_names=[t.name for t in teams if not t.is_confirmed],
+                           reg_url=reg_url,
+                           qr_data_uri=_registration_qr(reg_url) if reg_url else None,
+                           format_min_teams=_min_teams_for(tournament.format))
+
+
+@admin.route('/tournament/<int:tournament_id>/settings', methods=['POST'])
+@login_required
+def admin_tournament_settings(tournament_id):
+    """Edit a tournament's name and registration settings. Team limits and
+    sign-up rules can only change before the bracket exists."""
+    tournament = db.get_or_404(Tournament, tournament_id)
+    back = redirect(url_for('admin.admin_tournament_registrations', tournament_id=tournament_id))
+    keys = ('name', 'min_teams', 'max_teams', 'require_confirmation', 'require_email',
+            'require_player_names')
+
+    def snapshot():
+        return {k: (bool(getattr(tournament, k)) if k.startswith('require_') else getattr(tournament, k))
+                for k in keys}
+
+    before = snapshot()
+    name = sanitize_text(request.form.get('name'), max_length=100)
+    if not name:
+        flash('Tournament name is required', 'error')
+        return back
+
+    started = _bracket_exists(tournament_id) or tournament.status not in ('registration', 'ready')
+    note = None
+    if not started:
+        limits, error, note = _team_limits(request.form, tournament.format,
+                                           registered=tournament.get_registered_team_count())
+        if error:
+            flash(error, 'error')
+            return back
+        tournament.min_teams, tournament.max_teams = limits
+        tournament.require_confirmation = 'require_confirmation' in request.form
+        tournament.require_email = 'require_email' in request.form
+        tournament.require_player_names = 'require_player_names' in request.form
+    tournament.name = name
+
+    after = snapshot()
+    changed = {k: {'before': before[k], 'after': after[k]} for k in keys if before[k] != after[k]}
+    if not changed:
+        flash('No settings changed', 'info')
+        return back
+    if note:
+        flash(note, 'info')
+    audit.record('tournament.settings',
+                 f'Settings changed for "{tournament.name}": ' + ', '.join(sorted(changed)),
+                 tournament_id=tournament_id, details={'changed': changed})
+    db.session.commit()
+    socketio.emit('registration_status_changed', {
+        'tournament_id': tournament_id,
+        'registration_open': tournament.registration_open,
+    })
+    if 'name' in changed:
+        emit_bracket_update(tournament_id)
+    flash('Settings saved', 'success')
+    return back
 
 
 @admin.route('/tournament/<int:tournament_id>/team/<int:team_id>/confirm', methods=['POST'])
@@ -597,19 +757,24 @@ def admin_confirm_team(tournament_id, team_id):
     team = db.get_or_404(Team, team_id)
     if team.tournament_id != tournament_id:
         return jsonify({'success': False, 'error': 'Team not in this tournament'}), 400
-    
+    if not team.is_confirmed and _bracket_exists(tournament_id):
+        return jsonify({'success': False,
+                        'error': f'The bracket is already generated, so confirming "{team.name}" '
+                                 'would not add it. To let it play, put it into a match with the '
+                                 'match editor on the tournament page.'}), 400
+
     was_confirmed = bool(team.is_confirmed)
     team.is_confirmed = True
     if not was_confirmed:
         audit.record('team.confirm', f'Team "{team.name}" confirmed', tournament_id=tournament_id,
                      details={'team_id': team.id, 'name': team.name})
     db.session.commit()
-    
+
     socketio.emit('team_confirmed', {
         'tournament_id': tournament_id,
         'team': team.to_dict()
     })
-    
+
     return jsonify({'success': True, 'team': team.to_dict()})
 
 
@@ -619,10 +784,10 @@ def admin_add_team_to_tournament(tournament_id):
     """Manually add a team to a tournament (works even with registration closed)."""
     tournament = db.get_or_404(Tournament, tournament_id)
     data = json_body()
-    
+
     if Match.query.filter_by(tournament_id=tournament_id).first():
         return jsonify({'success': False, 'error': 'The bracket has already been generated'}), 400
-    
+
     fields, error = validate_team(data.get('name'), data.get('player1'), data.get('player2'),
                                   require_players=bool(tournament.require_player_names))
     if error:
@@ -630,8 +795,10 @@ def admin_add_team_to_tournament(tournament_id):
     if name_taken(fields['name'], tournament_id):
         return jsonify({'success': False, 'error': f'Team name "{fields["name"]}" already exists in this tournament'}), 400
     if tournament.max_teams and tournament.get_registered_team_count() >= tournament.max_teams:
-        return jsonify({'success': False, 'error': 'Tournament is full'}), 400
-    
+        return jsonify({'success': False,
+                        'error': f'Tournament is full ({tournament.max_teams} teams). '
+                                 'Raise Max teams under Settings to add more.'}), 400
+
     team = Team(tournament_id=tournament_id, is_confirmed=True, **fields)
     db.session.add(team)
     db.session.flush()
@@ -639,13 +806,79 @@ def admin_add_team_to_tournament(tournament_id):
                  details={'team_id': team.id, 'name': team.name,
                           'player1': team.player1, 'player2': team.player2})
     db.session.commit()
-    
+
     socketio.emit('team_registered', {
         'tournament_id': tournament_id,
         'team': team.to_dict()
     })
-    
+
     return jsonify({'success': True, 'team': team.to_dict()})
+
+
+def _rename_team(team, data, require_players):
+    """Change a team's name and player names. Returns (changed_fields, error)."""
+    fields, error = validate_team(data.get('name'), data.get('player1'), data.get('player2'),
+                                  require_players=require_players)
+    if error:
+        return None, error
+    if name_taken(fields['name'], team.tournament_id, exclude_id=team.id):
+        return None, f'Another team is already called "{fields["name"]}"'
+    before = {'name': team.name, 'player1': team.player1, 'player2': team.player2}
+    after = {k: fields[k] for k in before}
+    changed = {k: {'before': before[k], 'after': after[k]} for k in before if before[k] != after[k]}
+    if not changed:
+        return {}, None
+    for k, v in after.items():
+        setattr(team, k, v)
+    summary = f'Team "{before["name"]}" renamed to "{team.name}"' if 'name' in changed \
+        else f'Team "{team.name}" players changed'
+    audit.record('team.edit', summary, tournament_id=team.tournament_id,
+                 details={'team_id': team.id, 'changed': changed})
+    db.session.commit()
+    _announce_team_change(team)
+    return changed, None
+
+
+def _announce_team_change(team):
+    """Screens read team names live: tell every tournament the team plays in."""
+    tournament_ids = {tid for (tid,) in db.session.query(Match.tournament_id).filter(
+        (Match.team1_id == team.id) | (Match.team2_id == team.id)).distinct()}
+    if team.tournament_id:
+        tournament_ids.add(team.tournament_id)
+        socketio.emit('team_updated', {'tournament_id': team.tournament_id, 'team': team.to_dict()})
+    for tid in tournament_ids:
+        emit_bracket_update(tid)
+        current = Match.query.filter_by(tournament_id=tid, is_current=True).first()
+        if current and team.id in (current.team1_id, current.team2_id):
+            emit_current_match_changed(current)
+
+
+@admin.route('/tournament/<int:tournament_id>/team/<int:team_id>/edit', methods=['POST'])
+@login_required
+def admin_edit_team(tournament_id, team_id):
+    """Rename a registered team (also once the bracket exists)."""
+    tournament = db.get_or_404(Tournament, tournament_id)
+    team = db.get_or_404(Team, team_id)
+    if team.tournament_id != tournament_id:
+        return jsonify({'success': False, 'error': 'Team not in this tournament'}), 400
+    changed, error = _rename_team(team, json_body(), bool(tournament.require_player_names))
+    if error:
+        return jsonify({'success': False, 'error': error}), 400
+    return jsonify({'success': True, 'changed': sorted(changed), 'team': team.to_dict()})
+
+
+@admin.route('/teams/<int:team_id>/edit', methods=['POST'])
+@login_required
+def edit_team(team_id):
+    """Rename a team from the Teams page."""
+    team = db.get_or_404(Team, team_id)
+    require_players = bool(team.tournament and team.tournament.require_player_names)
+    changed, error = _rename_team(team, request.form, require_players)
+    if error:
+        flash(error, 'error')
+    elif changed:
+        flash(f'Team "{team.name}" saved', 'success')
+    return redirect(url_for('admin.manage_teams'))
 
 
 @admin.route('/tournament/<int:tournament_id>/team/<int:team_id>/reject', methods=['POST'])
@@ -657,39 +890,63 @@ def admin_reject_team(tournament_id, team_id):
         return jsonify({'success': False, 'error': 'Team not in this tournament'}), 400
     if _team_in_matches(team_id):
         return jsonify({'success': False,
-                        'error': 'This team is already in the bracket; edit the match instead'}), 400
-    
+                        'error': 'This team is already in the bracket, so it can\'t be removed. '
+                                 'Use Edit to rename it, or the match editor to change a match.'}), 400
+
     team_name = team.name
     _clear_display_refs(team_id)
     audit.record('team.reject', f'Team "{team_name}" rejected/removed', tournament_id=tournament_id,
                  details={'team_id': team_id, 'name': team_name})
     db.session.delete(team)
     db.session.commit()
-    
+
     socketio.emit('team_removed', {
         'tournament_id': tournament_id,
         'team_id': team_id,
         'team_name': team_name
     })
-    
+
     return jsonify({'success': True})
+
+
+@admin.route('/tournament/<int:tournament_id>/teams/reject-pending', methods=['POST'])
+@login_required
+def admin_reject_pending(tournament_id):
+    """Remove every team still awaiting confirmation (e.g. after a spam burst).
+    Teams already in the bracket are kept."""
+    db.get_or_404(Tournament, tournament_id)
+    pending = [t for t in Team.query.filter_by(tournament_id=tournament_id, is_confirmed=False)
+               if not _team_in_matches(t.id)]
+    if not pending:
+        return jsonify({'success': True, 'removed': 0})
+    removed = [{'team_id': t.id, 'name': t.name} for t in pending]
+    for t in pending:
+        _clear_display_refs(t.id)
+        db.session.delete(t)
+    audit.record('team.reject', f'{len(removed)} pending teams removed', tournament_id=tournament_id,
+                 details={'teams': removed})
+    db.session.commit()
+    for r in removed:
+        socketio.emit('team_removed', {'tournament_id': tournament_id, 'team_id': r['team_id'],
+                                       'team_name': r['name']})
+    return jsonify({'success': True, 'removed': len(removed)})
 
 
 @admin.route('/tournament/<int:tournament_id>/team/<int:team_id>/checkin', methods=['POST'])
 @login_required
 def admin_checkin_team(tournament_id, team_id):
-    """Check in a team on event day."""
+    """Check in a team on event day (a desk list only: it doesn't change who plays)."""
     team = db.get_or_404(Team, team_id)
     if team.tournament_id != tournament_id:
         return jsonify({'success': False, 'error': 'Team not in this tournament'}), 400
-    
+
     team.is_checked_in = not team.is_checked_in
     audit.record('team.checkin',
                  f'Team "{team.name}" ' + ('checked in' if team.is_checked_in else 'check-in undone'),
                  tournament_id=tournament_id,
                  details={'team_id': team.id, 'checked_in': bool(team.is_checked_in)})
     db.session.commit()
-    
+
     return jsonify({'success': True, 'checked_in': team.is_checked_in})
 
 
@@ -698,19 +955,23 @@ def admin_checkin_team(tournament_id, team_id):
 def admin_toggle_registration(tournament_id):
     """Toggle registration open/closed."""
     tournament = db.get_or_404(Tournament, tournament_id)
+    if not tournament.registration_open and \
+            (tournament.status not in ('registration', 'ready') or _bracket_exists(tournament_id)):
+        return jsonify({'success': False,
+                        'error': 'The tournament has started, so registration stays closed.'}), 400
     tournament.registration_open = not tournament.registration_open
     audit.record('tournament.registration',
                  'Registration ' + ('opened' if tournament.registration_open else 'closed'),
                  tournament_id=tournament_id, details={'registration_open': tournament.registration_open})
     db.session.commit()
-    
+
     socketio.emit('registration_status_changed', {
         'tournament_id': tournament_id,
         'registration_open': tournament.registration_open
     })
-    
+
     return jsonify({
-        'success': True, 
+        'success': True,
         'registration_open': tournament.registration_open
     })
 
@@ -718,43 +979,55 @@ def admin_toggle_registration(tournament_id):
 @admin.route('/tournament/<int:tournament_id>/start', methods=['POST'])
 @login_required
 def admin_start_tournament(tournament_id):
-    """Start the tournament (close registration, generate bracket)."""
+    """Start the tournament (close registration, generate bracket).
+
+    Only confirmed teams play; check-in does not matter. Teams still pending
+    are left out and named in the response and the audit log."""
     tournament = db.get_or_404(Tournament, tournament_id)
-    
+
     if tournament.status not in ('registration', 'ready') or \
             Match.query.filter_by(tournament_id=tournament_id).first():
         return jsonify({'success': False, 'error': 'Tournament has already been started'}), 400
-    
+
     teams = Team.query.filter_by(tournament_id=tournament_id, is_confirmed=True).all()
     team_ids = [t.id for t in teams]
-    
-    needed = max(tournament.min_teams or 2, _min_teams_for(tournament.format))
+    excluded = [t.name for t in Team.query.filter_by(tournament_id=tournament_id, is_confirmed=False)
+                .order_by(Team.registered_at, Team.id)]
+
+    needed = _teams_needed(tournament)
     if len(teams) < needed:
-        return jsonify({
-            'success': False, 
-            'error': f'Need at least {needed} confirmed teams to start'
-        }), 400
-    
+        error = f'Need at least {needed} confirmed teams to start (now {len(teams)} confirmed).'
+        if excluded:
+            error += f' {len(excluded)} still pending: confirm them first.'
+        return jsonify({'success': False, 'error': error}), 400
+
     tournament.registration_open = False
     tournament.status = 'in_progress'
     tournament.current_phase = 'group' if tournament.format in ('round_robin', 'round_robin_playoffs', 'swiss') else 'bracket'
-    audit.record('tournament.start', f'Tournament "{tournament.name}" started with {len(teams)} teams',
-                 tournament_id=tournament_id, details={'team_ids': team_ids})
+    summary = f'Tournament "{tournament.name}" started with {len(teams)} teams'
+    if excluded:
+        summary += f'; left out (pending): {", ".join(excluded)}'
+    audit.record('tournament.start', summary,
+                 tournament_id=tournament_id, details={'team_ids': team_ids, 'excluded': excluded})
     db.session.commit()
-    
+
     generate_bracket(tournament_id, tournament.format or 'single_elimination', team_ids)
     _audit_bracket_generated(tournament, team_ids)
     audit.commit()
-    
+
     socketio.emit('tournament_started', {
         'tournament_id': tournament_id,
         'team_count': len(teams)
     })
-    
+
+    message = f'Tournament started with {len(teams)} teams! Bracket generated.'
+    if excluded:
+        message += f' Not in the bracket (still pending): {", ".join(excluded)}.'
     return jsonify({
         'success': True,
         'team_count': len(teams),
-        'message': f'Tournament started with {len(teams)} teams! Bracket generated.'
+        'excluded': excluded,
+        'message': message
     })
 
 
@@ -767,10 +1040,11 @@ def admin_regenerate_code(tournament_id):
     audit.record('tournament.registration_code', 'Registration code regenerated',
                  tournament_id=tournament_id)
     db.session.commit()
-    
+
     return jsonify({
         'success': True,
-        'code': tournament.registration_code
+        'code': tournament.registration_code,
+        'url': url_for('register.register_tournament', code=tournament.registration_code, _external=True),
     })
 
 

@@ -2,10 +2,20 @@
 
 {% block title %}{{ tournament.name }} - Registrations{% endblock %}
 
+{% block extra_css %}
+<style>
+    #settings-form .form-control:disabled {
+        background-color: var(--ru-darker);
+        color: var(--ru-muted);
+    }
+</style>
+{% endblock %}
+
 {% block content %}
-<div class="d-flex justify-content-between align-items-center mb-4">
-    <div>
-        <h1><i class="bi bi-person-plus me-2"></i>{{ tournament.name }}</h1>
+{% set pending_count = pending_names|length %}
+<div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
+    <div style="min-width: 0;">
+        <h1 class="text-break"><i class="bi bi-person-plus me-2"></i>{{ tournament.name }}</h1>
         <p class="text-muted mb-0">Team Registration Management</p>
     </div>
     <div>
@@ -19,6 +29,20 @@
     </div>
 </div>
 
+<div id="pending-refresh" class="alert alert-info py-2 d-none" role="status">
+    <i class="bi bi-arrow-repeat me-1"></i>New registration activity. The list updates when you finish typing or
+    close the dialog. <a href="#" onclick="location.reload(); return false;">Refresh now</a>
+</div>
+
+{% if started %}
+<div class="alert alert-warning">
+    <i class="bi bi-lock me-1"></i><strong>Tournament started - the bracket is fixed.</strong>
+    Confirming or adding teams here does not put them in the bracket. To change who plays, use the match editor
+    on the <a href="{{ url_for('admin.view_tournament', tournament_id=tournament.id) }}">tournament page</a>.
+    You can still rename teams and check them in here.
+</div>
+{% endif %}
+
 <div class="row g-4">
     <!-- Registration Info Card -->
     <div class="col-md-4">
@@ -27,16 +51,17 @@
                 <h5 class="mb-0"><i class="bi bi-info-circle me-2"></i>Registration Info</h5>
             </div>
             <div class="card-body">
+                {% if not started %}
                 <div class="mb-3">
                     <label class="form-label text-muted small">Registration Code</label>
                     <div class="input-group">
                         <input type="text" class="form-control form-control-lg text-center font-monospace"
-                            value="{{ tournament.registration_code }}" readonly id="reg-code">
+                            value="{{ tournament.registration_code or '' }}" readonly id="reg-code">
                         <button class="btn btn-outline-warning" onclick="copyCode()" title="Copy code">
                             <i class="bi bi-clipboard"></i>
                         </button>
                         <button class="btn btn-warning" onclick="showQRCode()" title="Show QR Code">
-                            <i class="bi bi-qr-code"></i>
+                            <i class="bi bi-qr-code"></i> QR
                         </button>
                     </div>
                 </div>
@@ -44,20 +69,22 @@
                 <div class="mb-3">
                     <label class="form-label text-muted small">Direct Registration URL</label>
                     <div class="input-group">
-                        <input type="text" class="form-control small"
-                            value="{{ url_for('register.register_tournament', code=tournament.registration_code, _external=True) }}"
-                            readonly id="reg-url">
+                        <input type="text" class="form-control small" value="{{ reg_url or '' }}" readonly
+                            id="reg-url">
                         <button class="btn btn-outline-warning" onclick="copyUrl()" title="Copy URL">
                             <i class="bi bi-clipboard"></i>
                         </button>
                     </div>
-                    <small class="text-muted">Teams can scan QR or visit this URL to sign up directly</small>
+                    <small class="text-muted">Teams can scan the QR or visit this URL to sign up directly</small>
                 </div>
+                {% endif %}
 
                 <div class="mb-3">
                     <label class="form-label text-muted small">Status</label>
                     <div>
-                        {% if tournament.registration_open %}
+                        {% if started %}
+                        <span class="badge bg-secondary fs-6"><i class="bi bi-play-fill me-1"></i>Started</span>
+                        {% elif tournament.registration_open %}
                         <span class="badge bg-success fs-6">
                             <i class="bi bi-door-open me-1"></i>Registration Open
                         </span>
@@ -71,21 +98,19 @@
 
                 <div class="mb-3">
                     <label class="form-label text-muted small">Teams</label>
-                    <div class="d-flex gap-3">
+                    <div class="d-flex gap-3 align-items-center flex-wrap">
                         <div>
-                            <span class="fs-4 fw-bold text-warning">{{ teams|length }}</span>
+                            <span class="fs-4 fw-bold text-warning" id="team-total">{{ teams|length }}</span>
                             <span class="text-muted"> / {{ tournament.max_teams }}</span>
                         </div>
-                        {% if tournament.require_confirmation %}
-                        <div>
-                            <span class="badge bg-info">
-                                {{ teams|selectattr('is_confirmed')|list|length }} confirmed
-                            </span>
-                        </div>
+                        <span class="badge bg-success">{{ confirmed_count }} confirmed</span>
+                        {% if pending_count %}
+                        <span class="badge bg-warning text-dark">{{ pending_count }} pending</span>
                         {% endif %}
                     </div>
                 </div>
 
+                {% if not started %}
                 <hr>
 
                 <div class="d-grid gap-2">
@@ -102,16 +127,21 @@
                         <i class="bi bi-shuffle me-1"></i>Generate New Code
                     </button>
 
-                    {% if teams|selectattr('is_confirmed')|list|length >= tournament.min_teams %}
-                    <button class="btn btn-ru" onclick="startTournament()">
-                        <i class="bi bi-play-fill me-1"></i>Start Tournament
+                    {% if confirmed_count >= teams_needed %}
+                    <button class="btn btn-ru" onclick="startTournament()" id="start-btn">
+                        <i class="bi bi-play-fill me-1"></i>Start Tournament ({{ confirmed_count }} teams)
                     </button>
                     {% else %}
-                    <button class="btn btn-secondary" disabled>
-                        <i class="bi bi-play-fill me-1"></i>Need {{ tournament.min_teams }} teams
+                    <button class="btn btn-secondary" disabled id="start-btn">
+                        <i class="bi bi-play-fill me-1"></i>Need {{ teams_needed }} confirmed teams
+                        ({{ confirmed_count }} confirmed)
                     </button>
                     {% endif %}
+                    <small class="text-muted">Only <strong>confirmed</strong> teams go into the bracket.
+                        {% if pending_count %}Pending teams are left out unless you confirm them first.{% endif %}
+                        Check-in does not change who plays.</small>
                 </div>
+                {% endif %}
             </div>
         </div>
 
@@ -121,25 +151,59 @@
                 <h5 class="mb-0"><i class="bi bi-gear me-2"></i>Settings</h5>
             </div>
             <div class="card-body">
-                <ul class="list-unstyled mb-0">
-                    <li class="mb-2">
-                        <i
-                            class="bi {% if tournament.require_confirmation %}bi-check-circle text-success{% else %}bi-x-circle text-muted{% endif %} me-2"></i>
-                        Admin confirmation required
-                    </li>
-                    <li class="mb-2">
-                        <i
-                            class="bi {% if tournament.require_email %}bi-check-circle text-success{% else %}bi-x-circle text-muted{% endif %} me-2"></i>
-                        Email required
-                    </li>
-                    <li>
-                        <i class="bi bi-people me-2 text-warning"></i>
-                        {{ tournament.min_teams }} - {{ tournament.max_teams }} teams
-                    </li>
-                </ul>
+                <form method="POST" action="{{ url_for('admin.admin_tournament_settings', tournament_id=tournament.id) }}"
+                    id="settings-form">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <div class="mb-2">
+                        <label class="form-label small text-muted mb-1" for="set-name">Tournament name</label>
+                        <input type="text" class="form-control form-control-sm" id="set-name" name="name"
+                            value="{{ tournament.name }}" maxlength="100" required>
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-6">
+                            <label class="form-label small text-muted mb-1" for="set-min">Min teams</label>
+                            <input type="number" class="form-control form-control-sm" id="set-min" name="min_teams"
+                                value="{{ tournament.min_teams }}" min="{{ format_min_teams }}" max="128"
+                                {% if started %}disabled{% endif %}>
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label small text-muted mb-1" for="set-max">Max teams</label>
+                            <input type="number" class="form-control form-control-sm" id="set-max" name="max_teams"
+                                value="{{ tournament.max_teams }}" min="{{ [2, teams|length]|max }}" max="128"
+                                {% if started %}disabled{% endif %}>
+                        </div>
+                    </div>
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="require_confirmation"
+                            id="set-confirmation" {% if tournament.require_confirmation %}checked{% endif %}
+                            {% if started %}disabled{% endif %}>
+                        <label class="form-check-label small" for="set-confirmation">Admin confirms each self-registered team</label>
+                    </div>
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="require_email" id="set-email"
+                            {% if tournament.require_email %}checked{% endif %} {% if started %}disabled{% endif %}>
+                        <label class="form-check-label small" for="set-email">Email required (no emails are sent
+                            automatically)</label>
+                    </div>
+                    <div class="form-check mb-2">
+                        <input class="form-check-input" type="checkbox" name="require_player_names"
+                            id="set-players" {% if tournament.require_player_names %}checked{% endif %}
+                            {% if started %}disabled{% endif %}>
+                        <label class="form-check-label small" for="set-players">Player names required</label>
+                    </div>
+                    <small class="text-muted d-block mb-2">
+                        {% if started %}Team limits and sign-up rules are fixed once the tournament has started.
+                        {% else %}Start stays disabled until Min teams are confirmed
+                        ({{ format_min_teams }} at least for this format).{% endif %}
+                    </small>
+                    <button type="submit" class="btn btn-sm btn-outline-warning w-100">
+                        <i class="bi bi-check2 me-1"></i>Save settings
+                    </button>
+                </form>
             </div>
         </div>
 
+        {% if not started %}
         <!-- Add Team Manually Card -->
         <div class="card mt-4">
             <div class="card-header">
@@ -148,36 +212,54 @@
             <div class="card-body">
                 <form id="add-team-form">
                     <div class="mb-3">
-                        <label class="form-label">Team Name</label>
+                        <label class="form-label" for="add-team-name">Team Name</label>
                         <input type="text" class="form-control" id="add-team-name" required maxlength="20">
                     </div>
                     <div class="mb-3">
-                        <label class="form-label">Player 1</label>
-                        <input type="text" class="form-control" id="add-player1" required maxlength="30">
+                        <label class="form-label" for="add-player1">Player 1{% if not tournament.require_player_names
+                            %} <small class="text-muted">(optional)</small>{% endif %}</label>
+                        <input type="text" class="form-control" id="add-player1" maxlength="30"
+                            {% if tournament.require_player_names %}required{% endif %}>
                     </div>
                     <div class="mb-3">
-                        <label class="form-label">Player 2</label>
-                        <input type="text" class="form-control" id="add-player2" required maxlength="30">
+                        <label class="form-label" for="add-player2">Player 2{% if not tournament.require_player_names
+                            %} <small class="text-muted">(optional)</small>{% endif %}</label>
+                        <input type="text" class="form-control" id="add-player2" maxlength="30"
+                            {% if tournament.require_player_names %}required{% endif %}>
                     </div>
                     <button type="submit" class="btn btn-ru w-100">
                         <i class="bi bi-plus-circle me-1"></i>Add Team
                     </button>
+                    <small class="text-muted d-block mt-2">Teams added here are confirmed right away.</small>
                 </form>
             </div>
         </div>
+        {% endif %}
     </div>
 
     <!-- Teams List -->
     <div class="col-md-8">
         <div class="card">
-            <div class="card-header d-flex justify-content-between align-items-center">
+            <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
                 <h5 class="mb-0"><i class="bi bi-people me-2"></i>Registered Teams</h5>
-                <span class="badge bg-warning text-dark">{{ teams|length }} teams</span>
+                <div class="d-flex gap-2 align-items-center">
+                    {% if pending_count %}
+                    <button class="btn btn-sm btn-outline-danger" onclick="rejectAllPending()">
+                        <i class="bi bi-x-circle me-1"></i>Remove all {{ pending_count }} pending
+                    </button>
+                    {% endif %}
+                    <span class="badge bg-warning text-dark" id="team-count-badge">{{ teams|length }} teams</span>
+                </div>
             </div>
             <div class="card-body">
                 {% if teams %}
+                <p class="small text-muted">
+                    <i class="bi bi-info-circle me-1"></i><strong>Confirm</strong> lets a self-registered team play.
+                    <strong>Check in</strong> is your desk list for who has arrived; it does not change who plays.
+                    <strong>Edit</strong> fixes a team name, also after the start (the TVs update).
+                </p>
                 <div class="table-responsive">
-                    <table class="table table-dark table-hover">
+                    <table class="table table-dark table-hover align-middle">
                         <thead>
                             <tr>
                                 <th>#</th>
@@ -192,11 +274,12 @@
                         </thead>
                         <tbody>
                             {% for team in teams %}
+                            {% set players = [team.player1, team.player2]|select|join(' & ') %}
                             <tr id="team-row-{{ team.id }}">
                                 <td>{{ loop.index }}</td>
-                                <td class="fw-bold">{{ team.name }}</td>
+                                <td class="fw-bold text-break">{{ team.name }}</td>
                                 <td>
-                                    <small>{{ team.player1 }} & {{ team.player2 }}</small>
+                                    <small>{{ players or '—' }}</small>
                                 </td>
                                 {% if tournament.require_email %}
                                 <td><small class="text-muted">{{ team.email or '-' }}</small></td>
@@ -208,7 +291,7 @@
                                     </span>
                                     {% else %}
                                     <span class="badge bg-warning text-dark">
-                                        <i class="bi bi-clock me-1"></i>Pending
+                                        <i class="bi bi-clock me-1"></i>Pending{% if started %} - not playing{% endif %}
                                     </span>
                                     {% endif %}
                                     {% if team.is_checked_in %}
@@ -218,21 +301,27 @@
                                     {% endif %}
                                 </td>
                                 <td>
-                                    <div class="btn-group btn-group-sm">
-                                        {% if not team.is_confirmed %}
-                                        <button class="btn btn-success" onclick="confirmTeam({{ team.id }})"
-                                            title="Confirm">
-                                            <i class="bi bi-check-lg"></i>
+                                    <div class="d-flex flex-wrap gap-1">
+                                        {% if not team.is_confirmed and not started %}
+                                        <button class="btn btn-sm btn-success" onclick="confirmTeam({{ team.id }})">
+                                            <i class="bi bi-check-lg"></i> Confirm
                                         </button>
                                         {% endif %}
                                         <button
-                                            class="btn btn-{% if team.is_checked_in %}warning{% else %}outline-info{% endif %}"
-                                            onclick="checkInTeam({{ team.id }})" title="Toggle Check-in">
-                                            <i class="bi bi-person-check"></i>
+                                            class="btn btn-sm btn-{% if team.is_checked_in %}warning{% else %}outline-info{% endif %}"
+                                            onclick="checkInTeam({{ team.id }})">
+                                            <i class="bi bi-person-check"></i> {% if team.is_checked_in %}Undo
+                                            check-in{% else %}Check in{% endif %}
                                         </button>
-                                        <button class="btn btn-outline-danger"
-                                            data-team-name="{{ team.name }}" onclick="rejectTeam({{ team.id }}, this.dataset.teamName)" title="Remove">
-                                            <i class="bi bi-trash"></i>
+                                        <button class="btn btn-sm btn-outline-light" data-team-id="{{ team.id }}"
+                                            data-team-name="{{ team.name }}" data-player1="{{ team.player1 or '' }}"
+                                            data-player2="{{ team.player2 or '' }}"
+                                            onclick="openEditTeam(this.dataset)">
+                                            <i class="bi bi-pencil"></i> Edit
+                                        </button>
+                                        <button class="btn btn-sm btn-outline-danger"
+                                            data-team-name="{{ team.name }}" onclick="rejectTeam({{ team.id }}, this.dataset.teamName)">
+                                            <i class="bi bi-trash"></i> Remove
                                         </button>
                                     </div>
                                 </td>
@@ -245,8 +334,10 @@
                 <div class="text-center py-5">
                     <i class="bi bi-inbox display-1 text-muted"></i>
                     <p class="text-muted mt-3">No teams registered yet.</p>
+                    {% if tournament.registration_code and not started %}
                     <p class="text-muted">Share the registration code: <strong class="text-warning">{{
                             tournament.registration_code }}</strong></p>
+                    {% endif %}
                 </div>
                 {% endif %}
             </div>
@@ -254,6 +345,44 @@
     </div>
 </div>
 
+<!-- Edit Team Modal -->
+<div class="modal fade" id="editTeamModal" tabindex="-1" aria-labelledby="editTeamLabel" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content bg-dark">
+            <form id="edit-team-form">
+                <div class="modal-header border-secondary">
+                    <h5 class="modal-title" id="editTeamLabel"><i class="bi bi-pencil me-2"></i>Edit team</h5>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"
+                        aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <input type="hidden" id="edit-team-id">
+                    <div class="mb-3">
+                        <label class="form-label" for="edit-team-name">Team name</label>
+                        <input type="text" class="form-control" id="edit-team-name" maxlength="20" required>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label" for="edit-player1">Player 1</label>
+                        <input type="text" class="form-control" id="edit-player1" maxlength="30"
+                            {% if tournament.require_player_names %}required{% endif %}>
+                    </div>
+                    <div class="mb-1">
+                        <label class="form-label" for="edit-player2">Player 2</label>
+                        <input type="text" class="form-control" id="edit-player2" maxlength="30"
+                            {% if tournament.require_player_names %}required{% endif %}>
+                    </div>
+                    <small class="text-muted">The new name shows on the TVs and iPad right away.</small>
+                </div>
+                <div class="modal-footer border-secondary">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <button type="submit" class="btn btn-ru">Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+{% if not started and qr_data_uri %}
 <!-- QR Code Modal -->
 <div class="modal fade" id="qrModal" tabindex="-1" aria-labelledby="qrModalLabel" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered">
@@ -267,8 +396,9 @@
             </div>
             <div class="modal-body text-center">
                 <p class="text-muted mb-3">Teams can scan this QR code to register directly</p>
-                <div class="bg-white p-4 rounded d-inline-block">
-                    <img id="qr-code-img" src="" alt="Registration QR Code" style="width: 250px; height: 250px;">
+                <div class="bg-white p-3 rounded d-inline-block">
+                    <img id="qr-code-img" src="{{ qr_data_uri }}" alt="Registration QR Code"
+                        style="width: 250px; height: 250px;">
                 </div>
                 <p class="mt-3">
                     <span class="badge bg-warning text-dark fs-5 font-monospace">{{ tournament.registration_code
@@ -278,192 +408,239 @@
         </div>
     </div>
 </div>
+{% endif %}
 {% endblock %}
 
 {% block extra_js %}
-<script src="https://cdn.socket.io/4.0.0/socket.io.min.js"></script>
 <script>
     const tournamentId = {{ tournament.id }};
+    const pendingNames = {{ pending_names|tojson }};
+    const confirmedCount = {{ confirmed_count }};
     const csrfToken = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
 
-    // Socket.IO for real-time updates
+    // ---- Live updates without losing what the admin is doing ----
+    // A registration from a phone used to reload the page at once, wiping a
+    // half-typed team and closing the QR. Reload only when the page is idle.
+    let reloadPending = false;
+    let reloadTimer = null;
+    let leavingPage = false;  // navigating away: a reload now would cancel that
+
+    function pageBusy() {
+        if (document.querySelector('.modal.show')) return true;
+        const active = document.activeElement;
+        if (active && active.closest && active.closest('form') &&
+            ['INPUT', 'SELECT', 'TEXTAREA'].includes(active.tagName)) return true;
+        const addForm = document.getElementById('add-team-form');
+        if (addForm && Array.from(addForm.querySelectorAll('input')).some(i => i.value.trim() !== '')) return true;
+        const settings = document.getElementById('settings-form');
+        if (settings && settings.dataset.dirty) return true;  // unsaved settings
+        return false;
+    }
+
+    const settingsForm = document.getElementById('settings-form');
+    if (settingsForm) {
+        settingsForm.addEventListener('input', function () { settingsForm.dataset.dirty = '1'; });
+        settingsForm.addEventListener('change', function () { settingsForm.dataset.dirty = '1'; });
+    }
+
+    function reloadWhenIdle() {
+        reloadPending = true;
+        clearTimeout(reloadTimer);
+        reloadTimer = setTimeout(function () {
+            if (!reloadPending || leavingPage) return;
+            if (pageBusy()) {
+                document.getElementById('pending-refresh').classList.remove('d-none');
+            } else {
+                location.reload();
+            }
+        }, 600);
+    }
+
+    function maybeRunPendingReload() {
+        if (reloadPending) reloadWhenIdle();
+    }
+
+    document.querySelectorAll('.modal').forEach(function (m) {
+        m.addEventListener('hidden.bs.modal', maybeRunPendingReload);
+    });
+    document.querySelectorAll('#add-team-form input').forEach(function (i) {
+        i.addEventListener('blur', function () { setTimeout(maybeRunPendingReload, 50); });
+        i.addEventListener('input', maybeRunPendingReload);
+    });
+
     const socket = io();
-
-    socket.on('team_registered', function (data) {
-        if (data.tournament_id === tournamentId) {
-            location.reload();
-        }
-    });
-
-    socket.on('team_confirmed', function (data) {
-        if (data.tournament_id === tournamentId) {
-            location.reload();
-        }
-    });
+    ['team_registered', 'team_confirmed', 'team_updated', 'registration_status_changed', 'tournament_started']
+        .forEach(function (event) {
+            socket.on(event, function (data) {
+                if (data && data.tournament_id === tournamentId) reloadWhenIdle();
+            });
+        });
 
     socket.on('team_removed', function (data) {
         if (data.tournament_id === tournamentId) {
             const row = document.getElementById('team-row-' + data.team_id);
             if (row) row.remove();
+            reloadWhenIdle();  // counts, Start button and badges
         }
     });
 
+    // ---- Actions ----
+    function post(url, body) {
+        const opts = { method: 'POST', headers: { 'X-CSRFToken': csrfToken } };
+        if (body !== undefined) {
+            opts.headers['Content-Type'] = 'application/json';
+            opts.body = JSON.stringify(body);
+        }
+        return fetch(url, opts).then(function (response) {
+            return response.json().catch(function () {
+                return { success: false, error: 'Server error (' + response.status + '). Reload and try again.' };
+            });
+        }).catch(function () {
+            return { success: false, error: 'No connection to the server. Check the network and try again.' };
+        });
+    }
+
+    function failed(data) {
+        alert('Error: ' + (data.error || 'Something went wrong. Reload and try again.'));
+    }
+
+    function copyText(text, label) {
+        if (navigator.clipboard) {
+            navigator.clipboard.writeText(text).then(
+                function () { alert(label + ' copied!'); },
+                function () { prompt('Copy this:', text); });
+        } else {
+            prompt('Copy this:', text);
+        }
+    }
+
     function copyCode() {
-        navigator.clipboard.writeText(document.getElementById('reg-code').value);
-        alert('Code copied!');
+        copyText(document.getElementById('reg-code').value, 'Code');
     }
 
     function copyUrl() {
-        const url = document.getElementById('reg-url').value;
-        navigator.clipboard.writeText(url);
-        alert('URL copied!');
+        copyText(document.getElementById('reg-url').value, 'URL');
     }
 
     function showQRCode() {
-        const regUrl = document.getElementById('reg-url').value;
-        const qrApiUrl = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(regUrl)}`;
-        document.getElementById('qr-code-img').src = qrApiUrl;
-        new bootstrap.Modal(document.getElementById('qrModal')).show();
+        const modal = document.getElementById('qrModal');
+        if (!modal) {
+            alert('No registration code for this tournament.');
+            return;
+        }
+        bootstrap.Modal.getOrCreateInstance(modal).show();
     }
 
     function toggleRegistration() {
-        fetch(`/admin/tournament/${tournamentId}/registration/toggle`, {
-            method: 'POST',
-            headers: {
-                'X-CSRFToken': csrfToken
-            }
-        })
-            .then(response => response.json())
-            .then(data => {
-                if (data.success) {
-                    location.reload();
-                }
-            });
+        post(`/admin/tournament/${tournamentId}/registration/toggle`).then(function (data) {
+            if (data.success) location.reload(); else failed(data);
+        });
     }
 
     function regenerateCode() {
-        if (confirm('Generate a new registration code? The old code will no longer work.')) {
-            fetch(`/admin/tournament/${tournamentId}/regenerate-code`, {
-                method: 'POST',
-                headers: {
-                    'X-CSRFToken': csrfToken
-                }
-            })
-                .then(response => response.json())
-                .then(data => {
-                    if (data.success) {
-                        document.getElementById('reg-code').value = data.code;
-                        alert('New code: ' + data.code);
-                    }
-                });
-        }
+        if (!confirm('Generate a new registration code?\n\nTeams that already registered stay registered, but the ' +
+            'old code, link and QR stop working - also for forms that are open right now.')) return;
+        post(`/admin/tournament/${tournamentId}/regenerate-code`).then(function (data) {
+            if (data.success) {
+                alert('New code: ' + data.code + '\nThe page reloads so the URL and QR use it.');
+                location.reload();
+            } else {
+                failed(data);
+            }
+        });
     }
 
     function confirmTeam(teamId) {
-        fetch(`/admin/tournament/${tournamentId}/team/${teamId}/confirm`, {
-            method: 'POST',
-            headers: {
-                'X-CSRFToken': csrfToken
-            }
-        })
-            .then(response => response.json())
-            .then(data => {
-                if (data.success) {
-                    location.reload();
-                }
-            });
+        post(`/admin/tournament/${tournamentId}/team/${teamId}/confirm`).then(function (data) {
+            if (data.success) location.reload(); else failed(data);
+        });
     }
 
     function checkInTeam(teamId) {
-        fetch(`/admin/tournament/${tournamentId}/team/${teamId}/checkin`, {
-            method: 'POST',
-            headers: {
-                'X-CSRFToken': csrfToken
-            }
-        })
-            .then(response => response.json())
-            .then(data => {
-                if (data.success) {
-                    location.reload();
-                }
-            });
+        post(`/admin/tournament/${tournamentId}/team/${teamId}/checkin`).then(function (data) {
+            if (data.success) location.reload(); else failed(data);
+        });
     }
 
     function rejectTeam(teamId, teamName) {
-        if (confirm(`Remove team "${teamName}"? This cannot be undone.`)) {
-            fetch(`/admin/tournament/${tournamentId}/team/${teamId}/reject`, {
-                method: 'POST',
-                headers: {
-                    'X-CSRFToken': csrfToken
-                }
-            })
-                .then(response => response.json())
-                .then(data => {
-                    if (data.success) {
-                        const row = document.getElementById('team-row-' + teamId);
-                        if (row) row.remove();
-                    }
-                });
-        }
+        if (!confirm(`Remove team "${teamName}"? This cannot be undone.`)) return;
+        post(`/admin/tournament/${tournamentId}/team/${teamId}/reject`).then(function (data) {
+            if (data.success) {
+                const row = document.getElementById('team-row-' + teamId);
+                if (row) row.remove();
+                reloadWhenIdle();
+            } else {
+                failed(data);
+            }
+        });
+    }
+
+    function rejectAllPending() {
+        if (!pendingNames.length) return;
+        if (!confirm(`Remove all ${pendingNames.length} pending teams?\n\n${pendingNames.join(', ')}\n\n` +
+            'This cannot be undone.')) return;
+        post(`/admin/tournament/${tournamentId}/teams/reject-pending`).then(function (data) {
+            if (data.success) location.reload(); else failed(data);
+        });
     }
 
     function startTournament() {
-        if (confirm('Start the tournament? This will close registration and prepare the bracket.')) {
-            fetch(`/admin/tournament/${tournamentId}/start`, {
-                method: 'POST',
-                headers: {
-                    'X-CSRFToken': csrfToken
-                }
-            })
-                .then(response => response.json())
-                .then(data => {
-                    if (data.success) {
-                        alert(data.message);
-                        window.location.href = `/admin/tournaments/${tournamentId}`;
-                    } else {
-                        alert('Error: ' + data.error);
-                    }
-                });
+        let text = `Start with ${confirmedCount} confirmed teams?\n\nThis closes registration and generates the bracket. ` +
+            'You cannot add teams afterwards.';
+        if (pendingNames.length) {
+            text += `\n\n${pendingNames.length} team(s) still PENDING will NOT be in the bracket: ` +
+                pendingNames.join(', ') + '.\nPress Cancel and confirm them first if they should play.';
         }
+        if (!confirm(text)) return;
+        post(`/admin/tournament/${tournamentId}/start`).then(function (data) {
+            if (data.success) {
+                alert(data.message);
+                leavingPage = true;
+                window.location.href = `/admin/tournaments/${tournamentId}`;
+            } else {
+                failed(data);
+            }
+        });
     }
 
-    // Handle manual team addition form
-    document.getElementById('add-team-form').addEventListener('submit', function (e) {
+    function openEditTeam(d) {
+        document.getElementById('edit-team-id').value = d.teamId;
+        document.getElementById('edit-team-name').value = d.teamName;
+        document.getElementById('edit-player1').value = d.player1 || '';
+        document.getElementById('edit-player2').value = d.player2 || '';
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('editTeamModal')).show();
+    }
+
+    document.getElementById('edit-team-form').addEventListener('submit', function (e) {
         e.preventDefault();
-
-        const teamName = document.getElementById('add-team-name').value.trim();
-        const player1 = document.getElementById('add-player1').value.trim();
-        const player2 = document.getElementById('add-player2').value.trim();
-
-        if (!teamName || !player1 || !player2) {
-            alert('All fields are required');
-            return;
-        }
-
-        fetch(`/admin/tournament/${tournamentId}/team/add`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-CSRFToken': csrfToken
-            },
-            body: JSON.stringify({
-                name: teamName,
-                player1: player1,
-                player2: player2
-            })
-        })
-            .then(response => response.json())
-            .then(data => {
-                if (data.success) {
-                    location.reload();
-                } else {
-                    alert('Error: ' + data.error);
-                }
-            })
-            .catch(err => {
-                alert('Error adding team');
-                console.error(err);
-            });
+        const teamId = document.getElementById('edit-team-id').value;
+        post(`/admin/tournament/${tournamentId}/team/${teamId}/edit`, {
+            name: document.getElementById('edit-team-name').value.trim(),
+            player1: document.getElementById('edit-player1').value.trim(),
+            player2: document.getElementById('edit-player2').value.trim()
+        }).then(function (data) {
+            if (data.success) location.reload(); else failed(data);
+        });
     });
+
+    // Manual team addition
+    const addForm = document.getElementById('add-team-form');
+    if (addForm) {
+        addForm.addEventListener('submit', function (e) {
+            e.preventDefault();
+            const teamName = document.getElementById('add-team-name').value.trim();
+            if (!teamName) {
+                alert('Team name is required');
+                return;
+            }
+            post(`/admin/tournament/${tournamentId}/team/add`, {
+                name: teamName,
+                player1: document.getElementById('add-player1').value.trim(),
+                player2: document.getElementById('add-player2').value.trim()
+            }).then(function (data) {
+                if (data.success) location.reload(); else failed(data);
+            });
+        });
+    }
 </script>
 {% endblock %}

@@ -249,7 +249,8 @@ class TestTournamentAndTeamActions:
             assert rows('tournament.start')[0].tournament_id == tid
             (gen,) = rows('bracket.generate')
             assert gen.tournament_id == tid and 'matches' in gen.summary
-        authenticated_client.post(f'/admin/tournaments/{tid}/delete')
+        # A running tournament is deleted only with its name typed
+        authenticated_client.post(f'/admin/tournaments/{tid}/delete', data={'confirm_name': 'Spring Cup'})
         with app.app_context():
             (deleted,) = rows('tournament.delete')
             assert deleted.tournament_id == tid and 'Spring Cup' in deleted.summary
