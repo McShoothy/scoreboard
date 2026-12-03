@@ -40,7 +40,7 @@
             <div class="card-header bg-primary">
                 <h3 class="mb-0">{{ match.team1.name if match.team1 else 'TBD' }}</h3>
                 {% if match.team1 %}
-                <small>{{ match.team1.player1 }} & {{ match.team1.player2 }}</small>
+                <small>{{ [match.team1.player1, match.team1.player2]|select|join(" & ") }}</small>
                 {% endif %}
             </div>
             <div class="card-body d-flex flex-column justify-content-center">
@@ -63,7 +63,7 @@
             <div class="card-header bg-danger">
                 <h3 class="mb-0">{{ match.team2.name if match.team2 else 'TBD' }}</h3>
                 {% if match.team2 %}
-                <small>{{ match.team2.player1 }} & {{ match.team2.player2 }}</small>
+                <small>{{ [match.team2.player1, match.team2.player2]|select|join(" & ") }}</small>
                 {% endif %}
             </div>
             <div class="card-body d-flex flex-column justify-content-center">
@@ -120,57 +120,81 @@
     const matchId = {{ match.id }};
     const socket = io();
     
+    const tournamentId = {{ match.tournament_id }};
+
     let team1Score = {{ match.team1_score }};
     let team2Score = {{ match.team2_score }};
-    
-    function updateScore(team, delta) {
-        if (team === 1) {
-            team1Score = Math.max(0, team1Score + delta);
-            document.getElementById('team1-score').textContent = team1Score;
-        } else {
-            team2Score = Math.max(0, team2Score + delta);
-            document.getElementById('team2-score').textContent = team2Score;
-        }
-        
-        // Send update to server
-        fetch(`/api/match/${matchId}/score`, {
+    let inflight = 0;
+
+    socket.on('connect', function() {
+        socket.emit('join_tournament', { tournament_id: tournamentId });
+    });
+
+    // POST JSON; never throws: {ok, status, data}
+    function postJSON(url, body) {
+        return fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                team1_score: team1Score,
-                team2_score: team2Score
-            })
+            body: JSON.stringify(body || {})
+        })
+        .then(r => r.json().catch(() => ({})).then(data => ({ ok: r.ok, status: r.status, data: data || {} })))
+        .catch(() => ({ ok: false, status: 0, data: { error: 'No connection to the server' } }));
+    }
+
+    function notSaved(res, what) {
+        if (res.status === 401 || res.data.code === 'auth') {
+            return what + ' NOT saved: you are logged out. Reload the page and log in again.';
+        }
+        if (res.status === 0) return what + ' NOT saved: no connection to the server. Check Wi-Fi and try again.';
+        return what + ' NOT saved: ' + (res.data.error || 'server error (' + res.status + ')');
+    }
+
+    function showScores() {
+        document.getElementById('team1-score').textContent = team1Score;
+        document.getElementById('team2-score').textContent = team2Score;
+    }
+
+    // Each tap is sent as +1/-1: the server adds it, so taps from several
+    // devices never overwrite each other
+    function updateScore(team, delta) {
+        const body = team === 1 ? { team1_delta: delta } : { team2_delta: delta };
+        inflight++;
+        postJSON(`/api/match/${matchId}/score`, body).then(res => {
+            inflight--;
+            if (res.ok && typeof res.data.team1_score === 'number') {
+                team1Score = res.data.team1_score;
+                team2Score = res.data.team2_score;
+                showScores();
+            } else {
+                alert(notSaved(res, 'Score'));
+            }
         });
     }
-    
+
     function completeMatch(winnerId) {
         if (confirm('Complete this match and advance the winner?')) {
-            fetch(`/api/match/${matchId}/complete`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ winner_id: winnerId })
-            }).then(() => {
-                window.location.href = '{{ url_for("input.input_tournament", tournament_id=match.tournament_id) }}';
+            postJSON(`/api/match/${matchId}/complete`, { winner_id: winnerId }).then(res => {
+                if (res.ok) {
+                    window.location.href = '{{ url_for("input.input_tournament", tournament_id=match.tournament_id) }}';
+                } else {
+                    alert(notSaved(res, 'Result'));
+                }
             });
         }
     }
-    
+
     function setAsCurrent() {
-        fetch(`/api/match/${matchId}/set-current`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' }
-        }).then(() => {
-            alert('This match is now the current match!');
+        postJSON(`/api/match/${matchId}/set-current`).then(res => {
+            alert(res.ok ? 'This match is now the current match.' : notSaved(res, 'Current match'));
         });
     }
-    
+
     // Listen for score updates from other sources
     socket.on('score_update', function(data) {
-        if (data.match_id === matchId) {
+        if (data.match_id === matchId && inflight === 0) {
             team1Score = data.team1_score;
             team2Score = data.team2_score;
-            document.getElementById('team1-score').textContent = team1Score;
-            document.getElementById('team2-score').textContent = team2Score;
+            showScores();
         }
     });
 </script>

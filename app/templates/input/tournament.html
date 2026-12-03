@@ -57,9 +57,17 @@
 
 <div class="card">
     <div class="card-header">
-        <h5 class="mb-0">All Matches</h5>
+        <h5 class="mb-0">Matches to play</h5>
     </div>
     <div class="card-body">
+        {% if not matches %}
+        <p class="text-muted mb-0">
+            {% if done_matches %}All matches are finished. If the tournament has another round or playoffs,
+            start them on the <a href="{{ url_for('admin.view_tournament', tournament_id=tournament.id) }}">Admin page</a>.
+            {% else %}No matches yet. Start the tournament on the
+            <a href="{{ url_for('admin.view_tournament', tournament_id=tournament.id) }}">Admin page</a>.{% endif %}
+        </p>
+        {% endif %}
         <div class="row g-3">
             {% for match in matches %}
             <div class="col-md-6 col-lg-4">
@@ -89,4 +97,37 @@
         </div>
     </div>
 </div>
+
+{% if done_matches %}
+<div class="card mt-4">
+    <div class="card-header">
+        <h5 class="mb-0">Finished matches ({{ done_matches|length }})</h5>
+    </div>
+    <div class="card-body">
+        <div class="row g-3">
+            {% for match in done_matches %}
+            <div class="col-md-6 col-lg-4">
+                <div class="card">
+                    <div class="card-body">
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <small class="text-muted">Round {{ match.round_number }}, Match {{ match.match_number }}</small>
+                            <span class="badge bg-success">Done</span>
+                        </div>
+                        <div class="d-flex justify-content-between align-items-center {% if match.winner_id and match.winner_id == match.team1_id %}fw-bold{% endif %}">
+                            <span>{% if match.winner_id and match.winner_id == match.team1_id %}<i class="bi bi-trophy-fill text-warning me-1"></i>{% endif %}{{ match.team1.name if match.team1 else '—' }}</span>
+                            <strong class="fs-5">{{ match.team1_score }}</strong>
+                        </div>
+                        <hr class="my-2">
+                        <div class="d-flex justify-content-between align-items-center {% if match.winner_id and match.winner_id == match.team2_id %}fw-bold{% endif %}">
+                            <span>{% if match.winner_id and match.winner_id == match.team2_id %}<i class="bi bi-trophy-fill text-warning me-1"></i>{% endif %}{{ match.team2.name if match.team2 else '—' }}</span>
+                            <strong class="fs-5">{{ match.team2_score }}</strong>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+</div>
+{% endif %}
 {% endblock %}

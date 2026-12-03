@@ -7,6 +7,16 @@
 {% endblock %}
 
 {% block content %}
+<!-- Connection / login problems: always on top -->
+<div class="conn-banner d-none" id="conn-banner" role="alert" onclick="onBannerTap()">
+    <i class="bi bi-exclamation-octagon-fill me-2"></i><span id="conn-banner-text"></span>
+</div>
+
+<!-- Short messages: saved / NOT saved / what to do next -->
+<div class="ipad-toast d-none" id="ipad-toast" role="status" onclick="hideToast()">
+    <span id="ipad-toast-text"></span>
+</div>
+
 <!-- Status Bar -->
 <div class="status-bar">
     <div>
@@ -19,16 +29,25 @@
     </a>
 </div>
 
+<!-- Tournament complete / no match / what to do next -->
+<div class="tournament-banner {% if current_match %}d-none{% endif %}" id="tournament-banner">
+    <div class="tournament-banner-title" id="tournament-banner-title">No match is being played</div>
+    <div class="tournament-banner-text" id="tournament-banner-text">Pick a match under "Select Match", or open the Admin page to start the next round.</div>
+    <a href="{{ url_for('admin.view_tournament', tournament_id=tournament.id) }}" class="btn btn-sm btn-outline-light mt-2">
+        <i class="bi bi-gear me-1"></i>Open Admin page
+    </a>
+</div>
+
 <!-- Score Controls -->
-<div class="score-section" id="score-section">
+<div class="score-section {% if not current_match %}d-none{% endif %}" id="score-section">
     <div class="row align-items-center g-3">
         <!-- Team 1 -->
         <div class="col-5">
             <div class="team-panel team-1">
                 <div class="team-name" id="team1-name">{{ current_match.team1.name if current_match and
                     current_match.team1 else 'TBD' }}</div>
-                <div class="team-players" id="team1-players">{{ (current_match.team1.player1 ~ ' & ' ~
-                    current_match.team1.player2) if current_match and current_match.team1 else '-' }}</div>
+                <div class="team-players" id="team1-players">{{ ([current_match.team1.player1, current_match.team1.player2]|select|join(' & '))
+                    if current_match and current_match.team1 else '' }}</div>
                 <div class="score-display" id="team1-score">{{ current_match.team1_score if current_match else 0 }}
                 </div>
                 <div>
@@ -45,6 +64,9 @@
         <!-- VS -->
         <div class="col-2 text-center">
             <div class="vs-badge">VS</div>
+            <!-- The match clock, as the TVs count it -->
+            <div class="ipad-clock clock-idle" id="ipad-clock">{{ '%d:%02d' % (tournament.timer_duration // 60, tournament.timer_duration % 60) }}</div>
+            <div class="ipad-clock-label" id="ipad-clock-label">Clock not started</div>
         </div>
 
         <!-- Team 2 -->
@@ -52,8 +74,8 @@
             <div class="team-panel team-2">
                 <div class="team-name" id="team2-name">{{ current_match.team2.name if current_match and
                     current_match.team2 else 'TBD' }}</div>
-                <div class="team-players" id="team2-players">{{ (current_match.team2.player1 ~ ' & ' ~
-                    current_match.team2.player2) if current_match and current_match.team2 else '-' }}</div>
+                <div class="team-players" id="team2-players">{{ ([current_match.team2.player1, current_match.team2.player2]|select|join(' & '))
+                    if current_match and current_match.team2 else '' }}</div>
                 <div class="score-display" id="team2-score">{{ current_match.team2_score if current_match else 0 }}
                 </div>
                 <div>
@@ -73,19 +95,23 @@
 <div class="control-panel">
     <div class="panel-title"><i class="bi bi-controller"></i> Match Controls</div>
     <div class="control-grid">
-        <button class="btn btn-success control-btn large" onclick="startCountdown()">
+        <button class="btn btn-success control-btn large" id="start-match-btn" onclick="startCountdown()"
+            {% if not current_match %}disabled{% endif %}>
             <i class="bi bi-play-circle-fill"></i>
             <span>Start Match (3-2-1)</span>
         </button>
-        <button class="btn btn-primary control-btn" onclick="declareWinner(1)">
+        <button class="btn btn-primary control-btn" id="win-btn-1-wrap" onclick="declareWinner(1)"
+            {% if not current_match %}disabled{% endif %}>
             <i class="bi bi-trophy-fill"></i>
             <span id="win-btn-1">Team 1 Wins</span>
         </button>
-        <button class="btn btn-danger control-btn" onclick="declareWinner(2)">
+        <button class="btn btn-danger control-btn" id="win-btn-2-wrap" onclick="declareWinner(2)"
+            {% if not current_match %}disabled{% endif %}>
             <i class="bi bi-trophy-fill"></i>
             <span id="win-btn-2">Team 2 Wins</span>
         </button>
-        <button class="btn btn-outline-warning control-btn" onclick="switchSides()">
+        <button class="btn btn-outline-warning control-btn" id="switch-sides-btn" onclick="switchSides()"
+            {% if not current_match %}disabled{% endif %}>
             <i class="bi bi-arrow-left-right"></i>
             <span>Switch Sides</span>
         </button>
@@ -110,7 +136,7 @@
         <button class="btn btn-warning btn-sm" onclick="updateTimer()">
             <i class="bi bi-check-lg me-1"></i>Set
         </button>
-        <span class="text-muted small">Default: 2:30</span>
+        <span class="text-muted small" id="timer-default-label">Match length: {{ '%d:%02d' % (tournament.timer_duration // 60, tournament.timer_duration % 60) }}</span>
     </div>
 </div>
 
@@ -138,7 +164,7 @@
             <div class="mode-btn-header">
                 <i class="bi bi-hourglass-split"></i> Waiting
             </div>
-            <div class="mode-btn-info" id="waiting-info">Between matches</div>
+            <div class="mode-btn-info" id="waiting-info">Shows the current match</div>
         </button>
         <button class="btn btn-outline-light mode-btn" data-mode="bracket" onclick="setMode('bracket')"
             id="mode-bracket">
@@ -153,6 +179,14 @@
                 <i class="bi bi-chat-square-text"></i> Message
             </div>
             <div class="mode-btn-info">Custom announcement</div>
+        </button>
+        <!-- Shown once the tournament has a champion -->
+        <button class="btn btn-outline-light mode-btn d-none" data-mode="winner" onclick="setMode('winner')"
+            id="mode-winner">
+            <div class="mode-btn-header">
+                <i class="bi bi-award"></i> Champion
+            </div>
+            <div class="mode-btn-info" id="winner-info">Champion screen</div>
         </button>
     </div>
 
@@ -176,7 +210,7 @@
 <!-- Connected TVs Panel -->
 <div class="control-panel">
     <div class="panel-title">
-        <i class="bi bi-tv"></i> Connected TVs
+        <i class="bi bi-tv"></i> TVs showing this tournament
         <!-- Hidden: every screen following this tournament shows the same thing,
              so picking a single TV here had no effect (kept for the script's DOM lookups) -->
         <div class="screen-selector-wrapper ms-auto d-none">
@@ -205,7 +239,7 @@
             <button class="btn btn-ru" onclick="addTV()">
                 <i class="bi bi-plus-lg me-1"></i>Add
             </button>
-            <button class="btn btn-outline-info btn-sm" onclick="discoverTVs()" title="Discover active TVs">
+            <button class="btn btn-outline-info btn-sm" onclick="discoverTVs()" title="Find TVs that are on">
                 <i class="bi bi-search"></i>
             </button>
             <button class="btn btn-outline-danger btn-sm" onclick="removeOfflineTVs()" title="Remove offline TVs"
@@ -220,8 +254,8 @@
 
         <div class="no-tvs-message" id="no-tvs-message">
             <i class="bi bi-exclamation-triangle me-1"></i>
-            No TVs connected. Enter a code or
-            <a href="#" onclick="discoverTVs(); return false;" class="text-warning">discover active TVs</a>
+            No TVs in the list. Type the code shown on the TV, or
+            <a href="#" onclick="discoverTVs(); return false;" class="text-warning">find TVs that are on</a>
         </div>
     </div>
 </div>
@@ -235,7 +269,9 @@
     <div class="collapse" id="matchSelector">
         <div class="match-selector">
             {% for match in matches %}
-            <div class="match-option {% if match.is_current %}current{% endif %}" onclick="selectMatch({{ match.id }})"
+            {% set playable = not match.is_completed and match.team1 and match.team2 %}
+            <div class="match-option {% if match.is_current %}current{% endif %} {% if not playable %}not-playable{% endif %}"
+                {% if playable %}onclick="selectMatch({{ match.id }})"{% endif %}
                 data-match-id="{{ match.id }}">
                 <div class="d-flex justify-content-between align-items-center">
                     <div>
@@ -322,21 +358,38 @@
             <i class="bi bi-lightning-fill me-1"></i>OVERTIME
         </div>
         <div class="confirm-title">
-            <i class="bi bi-trophy-fill me-2"></i>Confirm Winner?
+            <i class="bi bi-trophy-fill me-2"></i><span id="confirm-title">Confirm Winner?</span>
         </div>
         <div class="confirm-winner-name" id="confirm-winner-name">-</div>
         <div class="confirm-score">
-            <span id="confirm-team1-score">0</span> - <span id="confirm-team2-score">0</span>
+            <span class="confirm-team-name confirm-team1" id="confirm-team1-name"></span>
+            <b id="confirm-team1-score">0</b> – <b id="confirm-team2-score">0</b>
+            <span class="confirm-team-name confirm-team2" id="confirm-team2-name"></span>
+        </div>
+        <div id="confirm-score-warning" class="alert alert-danger py-2 mb-3" style="display: none;"></div>
+
+        <!-- Level scores: nothing is preselected, the operator picks -->
+        <div id="confirm-level" class="mb-3" style="display: none;">
+            <div class="confirm-level-text mb-2" id="confirm-level-text"></div>
+            <div class="d-grid gap-2">
+                <button class="btn btn-primary" id="pick-team1-btn" onclick="pickWinner(1)">Team 1 wins</button>
+                <button class="btn btn-danger" id="pick-team2-btn" onclick="pickWinner(2)">Team 2 wins</button>
+            </div>
         </div>
 
+        <div class="confirm-error" id="confirm-error" role="alert" style="display: none;"></div>
+
         <div class="d-grid gap-2">
-            <button class="btn btn-success btn-lg" onclick="confirmWinner()">
-                <i class="bi bi-check-circle me-2"></i>Confirm Winner
+            <button class="btn btn-success btn-lg" id="confirm-winner-btn" onclick="confirmWinner()">
+                <i class="bi bi-check-circle me-2"></i><span id="confirm-winner-label">Confirm Winner</span>
             </button>
-            <button class="btn btn-warning" onclick="adjustScores()">
+            <button class="btn btn-primary btn-lg d-none" id="confirm-reload-btn" onclick="reloadPage()">
+                <i class="bi bi-arrow-clockwise me-2"></i>OK – load the current match
+            </button>
+            <button class="btn btn-warning" id="confirm-adjust-btn" onclick="adjustScores()">
                 <i class="bi bi-pencil me-2"></i>Adjust Scores
             </button>
-            <button class="btn btn-outline-secondary btn-sm" onclick="cancelConfirmation()">
+            <button class="btn btn-outline-secondary btn-sm" id="confirm-cancel-btn" onclick="cancelConfirmation()">
                 Cancel (Continue Match)
             </button>
         </div>
@@ -364,6 +417,6 @@
 {% endblock %}
 
 {% block extra_js %}
-<script id="page-config" type="application/json">{{ { 'tournamentId': tournament.id, 'serverTVCode': tv_code if tv_code else "", 'currentMatchId': current_match.id if current_match else none, 'team1Id': current_match.team1.id if current_match and current_match.team1 else none, 'team2Id': current_match.team2.id if current_match and current_match.team2 else none, 'team1Name': current_match.team1.name if current_match and current_match.team1 else "", 'team2Name': current_match.team2.name if current_match and current_match.team2 else "", 'team1Score': current_match.team1_score if current_match else 0, 'team2Score': current_match.team2_score if current_match else 0, 'hasTeam1': true if current_match and current_match.team1 else false, 'hasTeam2': true if current_match and current_match.team2 else false }|tojson }}</script>
+<script id="page-config" type="application/json">{{ { 'tournamentId': tournament.id, 'serverTVCode': tv_code if tv_code else "", 'serverTVUnassigned': tv_unassigned, 'currentMatchId': current_match.id if current_match else none, 'team1Id': current_match.team1.id if current_match and current_match.team1 else none, 'team2Id': current_match.team2.id if current_match and current_match.team2 else none, 'team1Name': current_match.team1.name if current_match and current_match.team1 else "", 'team2Name': current_match.team2.name if current_match and current_match.team2 else "", 'team1Score': current_match.team1_score if current_match else 0, 'team2Score': current_match.team2_score if current_match else 0, 'hasTeam1': true if current_match and current_match.team1 else false, 'hasTeam2': true if current_match and current_match.team2 else false, 'timerDuration': tournament.timer_duration, 'format': tournament.format, 'loginUrl': url_for('auth.login', next=request.path) }|tojson }}</script>
 <script src="{{ asset_url('js/ipad.js') }}"></script>
 {% endblock %}

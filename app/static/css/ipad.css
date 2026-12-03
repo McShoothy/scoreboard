@@ -540,3 +540,174 @@
         text-transform: uppercase;
         letter-spacing: 0.5px;
     }
+
+    /* Connection / login banner: fixed on top, hard to miss */
+    .conn-banner {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        z-index: 10001;
+        padding: 0.9rem 1rem;
+        font-size: 1.05rem;
+        font-weight: 600;
+        text-align: center;
+        color: #fff;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+    }
+
+    .conn-banner.conn-offline {
+        background: #c92a2a;
+    }
+
+    .conn-banner.conn-auth {
+        background: #c92a2a;
+        cursor: pointer;
+        text-decoration: underline;
+    }
+
+    /* Short messages */
+    .ipad-toast {
+        position: fixed;
+        left: 50%;
+        bottom: 1.5rem;
+        transform: translateX(-50%);
+        z-index: 10000;
+        max-width: min(92vw, 560px);
+        padding: 0.8rem 1.2rem;
+        border-radius: 10px;
+        font-weight: 600;
+        color: #fff;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+        cursor: pointer;
+    }
+
+    .ipad-toast.toast-error {
+        background: #c92a2a;
+    }
+
+    .ipad-toast.toast-info {
+        background: #1c7ed6;
+    }
+
+    .ipad-toast.toast-success {
+        background: #2b8a3e;
+    }
+
+    /* Tournament complete / waiting for the next step */
+    .tournament-banner {
+        background: #1c1c2a;
+        border: 2px solid #ffd43b;
+        border-radius: 12px;
+        padding: 1rem 1.25rem;
+        margin-bottom: 1rem;
+    }
+
+    .tournament-banner.tournament-finished {
+        border-color: #69db7c;
+    }
+
+    .tournament-banner-title {
+        font-size: 1.3rem;
+        font-weight: bold;
+        color: #ffd43b;
+    }
+
+    .tournament-banner.tournament-finished .tournament-banner-title {
+        color: #69db7c;
+    }
+
+    .tournament-banner-text {
+        color: #e8e8e8;
+        margin-top: 0.25rem;
+    }
+
+    /* Match clock (mirrors the TVs) */
+    .ipad-clock {
+        font-size: 1.6rem;
+        font-weight: bold;
+        font-variant-numeric: tabular-nums;
+        margin-top: 0.5rem;
+        line-height: 1.1;
+        word-break: break-word;
+    }
+
+    .ipad-clock.clock-idle {
+        color: #868e96;
+    }
+
+    .ipad-clock.clock-running {
+        color: #e8e8e8;
+    }
+
+    .ipad-clock.clock-warning {
+        color: #ff6b6b;
+    }
+
+    .ipad-clock.clock-overtime,
+    .ipad-clock.clock-time {
+        color: #ff922b;
+        font-size: 1.1rem;
+    }
+
+    .ipad-clock-label {
+        font-size: 0.7rem;
+        color: #9a9ab0;
+        line-height: 1.2;
+    }
+
+    /* A tap the server has not confirmed yet */
+    .score-display.score-pending {
+        opacity: 0.6;
+    }
+
+    .control-btn:disabled {
+        opacity: 0.35;
+    }
+
+    .mode-btn.pending {
+        opacity: 0.6;
+    }
+
+    .match-option.not-playable {
+        cursor: default;
+        opacity: 0.55;
+    }
+
+    .tv-chip .tv-state {
+        font-size: 0.75rem;
+        color: #51cf66;
+    }
+
+    .tv-chip.offline .tv-state {
+        color: #adb5bd;
+    }
+
+    /* Winner confirmation details */
+    .confirm-team-name {
+        font-size: 1rem;
+        color: #9a9ab0;
+    }
+
+    .confirm-team-name.confirm-team1 {
+        color: #4dabf7;
+    }
+
+    .confirm-team-name.confirm-team2 {
+        color: #ff6b6b;
+    }
+
+    .confirm-level-text {
+        color: #ffd43b;
+        font-weight: 600;
+    }
+
+    .confirm-error {
+        background: rgba(201, 42, 42, 0.2);
+        border: 1px solid #c92a2a;
+        color: #ffc9c9;
+        border-radius: 8px;
+        padding: 0.6rem 0.8rem;
+        margin-bottom: 1rem;
+        font-weight: 600;
+    }
