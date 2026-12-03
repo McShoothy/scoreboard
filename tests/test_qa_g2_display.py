@@ -542,3 +542,23 @@ class TestLivePage:
         pending = [p for name, p in out['emits'] if name == 'winner_pending']
         assert pending == [{'match_id': 7, 'team1_score': 2, 'team2_score': 2, 'winner_id': None, 'is_overtime': True}]
         assert _texts(out)['match-timer'] == 'OVERTIME'
+
+    def test_countdown_almost_over_on_load_still_starts_the_clock(self, tmp_path):
+        # Loaded in the last half second of the 3-2-1: play "GO!" and start
+        # the clock, not a scoreboard whose clock never starts
+        now = utc_now()
+        state = _state('countdown', current_match=_match(), timer_duration=150,
+                       timer_started_at=_iso(now + timedelta(seconds=0.3)), server_time=_iso(now))
+        out = run_live(tmp_path, [], {'/api/display/state': state})
+        assert out['activeViews'] == ['view-countdown']
+        assert out['elements']['countdown-number']['text'] == 'GO!'
+
+    def test_scoreboard_with_a_clock_about_to_start_checks_again(self, tmp_path):
+        now = utc_now()
+        state = _state('scoreboard', current_match=_match(), timer_duration=150,
+                       timer_started_at=_iso(now + timedelta(seconds=0.4)), server_time=_iso(now))
+        out = run_live(tmp_path, [], {'/api/display/state': state})
+        before = len(_fetched(out, '/api/display/state'))
+        out = run_live(tmp_path, [['timers']], {'/api/display/state': state})
+        assert out['activeViews'] == ['view-scoreboard']
+        assert len(_fetched(out, '/api/display/state')) > before

@@ -22,6 +22,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     let countdownRunning = false;
     let countdownInterval = null;
     let countdownHealTimer = null;
+    let clockRetryTimer = null;
 
     // What the screen is showing, so late answers don't overwrite a newer view
     let matchWinnerShowing = false;
@@ -430,7 +431,17 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         rememberClock(state);
         if (state.timer_started_at === activeClockStart) return;  // already running it
         const elapsed = (Date.parse(state.server_time) - Date.parse(state.timer_started_at)) / 1000;
-        if (!(elapsed >= 0)) return;  // not started yet
+        if (!(elapsed >= 0)) {
+            // Starts in a moment (the 3-2-1 is just ending): look again then,
+            // or this screen's clock would stay frozen
+            if (elapsed > -10 && !clockRetryTimer) {
+                clockRetryTimer = setTimeout(() => {
+                    clockRetryTimer = null;
+                    loadDisplayState();
+                }, Math.ceil(-elapsed * 1000) + 250);
+            }
+            return;
+        }
         stopTimer();
         activeClockStart = state.timer_started_at;
         timerDuration = state.timer_duration || timerDuration;
@@ -466,7 +477,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     // function took care of the screen.
     function countdownState(state, opts) {
         const lead = clockLead(state);
-        if (lead !== null && lead > 0.5) {
+        if (lead !== null && lead > 0) {
             // Joined during the 3-2-1: play the rest of it
             if (state.current_match) updateMatch(state.current_match);
             startCountdown(lead);
