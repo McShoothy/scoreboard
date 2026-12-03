@@ -1,13 +1,14 @@
 """
 Display blueprint - TV display routes.
 """
-from flask import Blueprint, render_template, request, session, url_for
+from flask import Blueprint, jsonify, render_template, request, session, url_for
 import qrcode
 import io
 import base64
 
-from app import db, audit
+from app import db, audit, presence
 from app.models import Tournament, Match, Team, TVSession
+from app import tournament_state
 
 display = Blueprint('display', __name__)
 
@@ -64,7 +65,9 @@ def display_tournament(tournament_id):
     tournament = db.get_or_404(Tournament, tournament_id)
     matches = Match.query.filter_by(tournament_id=tournament_id).order_by(Match.round_number, Match.match_number).all()
     current_match = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
-    return render_template('display/tournament.html', tournament=tournament, matches=matches, current_match=current_match)
+    return render_template('display/tournament.html', tournament=tournament, matches=matches,
+                           current_match=current_match,
+                           view=tournament_state.bracket_view(tournament, matches))
 
 
 @display.route('/bracket/<int:tournament_id>')
@@ -73,7 +76,23 @@ def display_bracket(tournament_id):
     tournament = db.get_or_404(Tournament, tournament_id)
     matches = Match.query.filter_by(tournament_id=tournament_id).order_by(Match.round_number, Match.match_number).all()
     teams = Team.query.join(Match, (Match.team1_id == Team.id) | (Match.team2_id == Team.id)).filter(Match.tournament_id == tournament_id).distinct().all()
-    return render_template('display/bracket.html', tournament=tournament, matches=matches, teams=teams)
+    standings = []
+    shown = matches
+    if (tournament.format or '') in tournament_state.GROUP_FORMATS and matches:
+        # Every round of a group stage side by side is unreadable on a TV:
+        # show the standings, the group round being played (or the last one)
+        # and, with playoffs, the playoff tree.
+        standings = tournament_state.display_standings(tournament, matches)
+        group = [m for m in matches if m.match_type == 'group']
+        live = [m for m in group if not m.is_completed]
+        focus = min((m.round_number for m in live), default=None)
+        if focus is None and group:
+            focus = max(m.round_number for m in group)
+        shown = [m for m in matches if m.match_type != 'group' or m.round_number == focus]
+    registered = Team.query.filter_by(tournament_id=tournament_id).count()
+    return render_template('display/bracket.html', tournament=tournament, matches=shown, teams=teams,
+                           all_matches=matches, standings=standings, registered=registered,
+                           view=tournament_state.bracket_view(tournament, matches))
 
 
 @display.route('/scoreboard/<int:tournament_id>')
@@ -138,3 +157,22 @@ def display_live(tournament_id):
                          tv_session=tv_session,
                          qr_code=qr_base64,
                          pair_url=pair_url)
+
+
+@display.route('/outcome/<int:tournament_id>')
+def display_outcome(tournament_id):
+    """Where the tournament stands (public): finished, champion, standings and
+    what it is waiting for. Used by the TVs and the iPad."""
+    tournament = db.session.get(Tournament, tournament_id)
+    if not tournament:
+        return jsonify({'error': 'Tournament not found', 'code': 'not_found'}), 404
+    return jsonify(tournament_state.outcome(tournament))
+
+
+@display.route('/controllers/<int:tournament_id>')
+def display_controllers(tournament_id):
+    """Is a controller (a logged-in iPad or admin page following this
+    tournament) connected right now? The TV hides its pairing badge then."""
+    online = any(c.get('kind') == 'controller' and c.get('tournament_id') == tournament_id
+                 for c in presence.connections())
+    return jsonify({'tournament_id': tournament_id, 'online': online})

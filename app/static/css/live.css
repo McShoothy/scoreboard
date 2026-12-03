@@ -152,27 +152,46 @@
         }
     }
 
+    /* The TV page uses the whole screen (base.html wraps pages in a padded
+       Bootstrap container) */
+    main.container {
+        max-width: 100% !important;
+        width: 100% !important;
+        padding: 0 !important;
+        margin: 0 !important;
+    }
+
+    /* Sizes below scale with the screen height (clamp), capped at their
+       1080p values, so 720p/768p TVs and projectors show everything */
     .display-container {
         height: 100vh;
         display: flex;
         flex-direction: column;
         justify-content: center;
         align-items: center;
-        padding: 2rem;
+        padding: clamp(0.75rem, 2vh, 2rem);
         position: relative;
+        overflow: hidden;
     }
 
     /* Scoreboard Mode */
     .scoreboard-view .tournament-title {
         text-align: center;
-        margin-bottom: 2rem;
+        margin-bottom: clamp(0.5rem, 2vh, 2rem);
+    }
+
+    .scoreboard-view .tournament-title img {
+        height: clamp(40px, 7.5vh, 80px);
+        width: auto;
+        margin-bottom: clamp(0.25rem, 1.5vh, 1rem);
     }
 
     .scoreboard-view .tournament-title h1 {
-        font-size: 3rem;
+        font-size: clamp(1.75rem, 4.5vh, 3rem);
         text-transform: uppercase;
         letter-spacing: 5px;
         color: var(--ru-primary);
+        margin-bottom: 0;
     }
 
     /* Playing Next Indicator */
@@ -223,7 +242,7 @@
         background: #1c1c2a;
         border: 2px solid #3a3a50;
         border-radius: 12px;
-        padding: 3rem;
+        padding: clamp(1rem, 3vh, 3rem);
         width: 100%;
         max-width: 1400px;
         transition: background-color 0.2s;
@@ -238,30 +257,42 @@
     }
 
     .vs-badge {
-        font-size: 3rem;
+        font-size: clamp(2rem, 4.5vh, 3rem);
         color: var(--ru-primary);
         font-weight: bold;
     }
 
     .team-section {
         text-align: center;
+        min-width: 0;
+    }
+
+    /* Long names: live.js shrinks them to fit; ellipsis is the last resort */
+    .fit-name {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+        max-width: 100%;
     }
 
     .team-name {
-        font-size: 3.5rem;
+        font-size: clamp(2rem, 5.5vh, 3.5rem);
         font-weight: bold;
-        margin-bottom: 1rem;
+        margin-bottom: clamp(0.25rem, 1vh, 1rem);
         text-transform: uppercase;
     }
 
     .team-players {
-        font-size: 1.5rem;
+        font-size: clamp(1rem, 2.2vh, 1.5rem);
         color: #9a9ab0;
-        margin-bottom: 2rem;
+        margin-bottom: clamp(0.5rem, 2vh, 2rem);
+        min-height: 1.2em;
+        overflow-wrap: anywhere;
     }
 
     .score-display {
-        font-size: 12rem;
+        font-size: clamp(6rem, 18vh, 12rem);
         font-weight: bold;
         line-height: 1;
         transition: all 0.3s;
@@ -284,7 +315,7 @@
     /* Match Timer */
     .timer-container {
         position: relative;
-        margin-top: 2rem;
+        margin-top: clamp(0.75rem, 2vh, 2rem);
         background: #2a2a3a;
         border-radius: 8px;
         overflow: hidden;
@@ -313,13 +344,15 @@
         width: 100% !important;
     }
 
+    /* Near-white digits with a dark shadow: readable on the coloured bar */
     .timer-display {
         position: relative;
-        font-size: 5rem;
+        font-size: clamp(2.5rem, 8vh, 5rem);
         font-weight: bold;
-        color: #69db7c;
+        color: #f8f9fa;
+        text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85), 0 0 2px rgba(0, 0, 0, 0.9);
         text-align: center;
-        padding: 0.5rem 2rem;
+        padding: clamp(0.15rem, 0.8vh, 0.5rem) 2rem;
         font-family: 'Courier New', monospace;
         transition: color 0.3s;
         z-index: 2;
@@ -409,15 +442,42 @@
         text-align: center;
     }
 
+    .waiting-view .logo img {
+        height: clamp(70px, 16vh, 180px);
+        width: auto;
+    }
+
+    .waiting-view .logo {
+        margin-bottom: clamp(0.5rem, 2.5vh, 1.5rem);
+    }
+
+    .waiting-title {
+        font-size: clamp(2rem, 6.5vh, 4.5rem);
+        font-weight: 300;
+        line-height: 1.2;
+        color: var(--ru-primary);
+        margin-bottom: clamp(0.25rem, 1.5vh, 1rem);
+        max-width: 90vw;
+        overflow-wrap: anywhere;
+    }
+
+    .waiting-label {
+        font-size: clamp(1.4rem, 3.5vh, 2.5rem);
+        font-weight: 300;
+        color: #9a9ab0;
+        margin-bottom: clamp(1rem, 4vh, 3rem);
+    }
+
     .next-match-preview {
         display: flex;
         align-items: center;
         justify-content: center;
-        gap: 3rem;
+        gap: clamp(1rem, 3vh, 3rem);
         background: rgba(28, 28, 42, 0.9);
         border: 2px solid #3a3a50;
         border-radius: 12px;
-        padding: 2.5rem 4rem;
+        padding: clamp(1rem, 3.5vh, 2.5rem) clamp(1.5rem, 3vw, 4rem);
+        max-width: 94vw;
         animation: pulseGlow 2s ease-in-out infinite;
     }
 
@@ -435,11 +495,14 @@
 
     .next-team {
         text-align: center;
-        min-width: 300px;
+        flex: 1 1 0;
+        min-width: 0;
+        width: 32vw;
+        max-width: 40vw;
     }
 
     .next-team-name {
-        font-size: 3rem;
+        font-size: clamp(1.75rem, 5vh, 3rem);
         font-weight: bold;
         text-transform: uppercase;
         margin-bottom: 0.5rem;
@@ -454,8 +517,9 @@
     }
 
     .next-team-players {
-        font-size: 1.3rem;
+        font-size: clamp(1rem, 2vh, 1.3rem);
         color: #9a9ab0;
+        overflow-wrap: anywhere;
     }
 
     .next-vs-badge {
@@ -466,7 +530,8 @@
     }
 
     .waiting-subtext {
-        font-size: 1.8rem;
+        margin-top: clamp(1rem, 4vh, 3rem);
+        font-size: clamp(1.2rem, 3vh, 1.8rem);
         color: #69db7c;
         letter-spacing: 3px;
         text-transform: uppercase;
@@ -554,6 +619,17 @@
         }
     }
 
+    /* Away from the waiting screen the badge is just the code (no QR) */
+    .tv-pairing-badge.compact {
+        padding: 6px 12px;
+        gap: 10px;
+        opacity: 0.85;
+    }
+
+    .tv-pairing-badge.compact .qr-mini {
+        display: none;
+    }
+
     /* Hide pairing badge when connected */
     .tv-pairing-badge.connected {
         opacity: 0;
@@ -567,8 +643,14 @@
         text-align: center;
     }
 
+    .match-winner-view .logo img {
+        height: clamp(60px, 11vh, 120px);
+        width: auto;
+        margin-bottom: clamp(0.5rem, 2.5vh, 1.5rem);
+    }
+
     .match-winner-label {
-        font-size: 2.5rem;
+        font-size: clamp(1.5rem, 3.5vh, 2.5rem);
         color: #9a9ab0;
         text-transform: uppercase;
         letter-spacing: 5px;
@@ -576,7 +658,8 @@
     }
 
     .match-winner-name {
-        font-size: 6rem;
+        max-width: 92vw;
+        font-size: clamp(3rem, 9vh, 6rem);
         font-weight: bold;
         color: #ffd700;
         text-transform: uppercase;
@@ -598,14 +681,15 @@
     }
 
     .match-winner-players {
-        font-size: 1.8rem;
+        font-size: clamp(1.2rem, 2.8vh, 1.8rem);
         color: #e8e8e8;
-        margin-bottom: 3rem;
+        margin-bottom: clamp(1rem, 4vh, 3rem);
+        overflow-wrap: anywhere;
     }
 
     .up-next-section {
-        margin-top: 2rem;
-        padding-top: 2rem;
+        margin-top: clamp(0.5rem, 2vh, 2rem);
+        padding-top: clamp(0.5rem, 2vh, 2rem);
         border-top: 2px solid #3a3a50;
     }
 
@@ -625,7 +709,9 @@
     }
 
     .up-next-team {
-        font-size: 2rem;
+        font-size: clamp(1.3rem, 3vh, 2rem);
+        overflow-wrap: anywhere;
+        max-width: 40vw;
         font-weight: bold;
         text-transform: uppercase;
     }
@@ -649,8 +735,15 @@
         text-align: center;
     }
 
+    .message-view img {
+        height: clamp(70px, 14vh, 150px);
+        width: auto;
+        margin-bottom: clamp(0.75rem, 3vh, 1.5rem);
+    }
+
     .message-view .message-text {
-        font-size: 4rem;
+        overflow-wrap: anywhere;
+        font-size: clamp(2.2rem, 6vh, 4rem);
         font-weight: bold;
         color: #f5f5f5;
         max-width: 80%;
@@ -663,20 +756,83 @@
     }
 
     .winner-view .trophy {
-        font-size: 10rem;
+        font-size: clamp(4rem, 13vh, 10rem);
+        line-height: 1;
         color: #ffd700;
+    }
+
+    .winner-view .winner-label {
+        font-size: clamp(1.4rem, 3.5vh, 2.5rem);
+        color: #9a9ab0;
+        text-transform: uppercase;
+        letter-spacing: 8px;
+        margin-top: clamp(0.25rem, 1.5vh, 1rem);
     }
 
     .winner-view .winner-name {
-        font-size: 5rem;
+        max-width: 92vw;
+        font-size: clamp(3rem, 8vh, 5rem);
         font-weight: bold;
         color: #ffd700;
-        margin: 2rem 0;
+        margin: clamp(0.25rem, 1.5vh, 1rem) 0;
+        text-transform: uppercase;
     }
 
     .winner-view .winner-players {
-        font-size: 2rem;
+        font-size: clamp(1.2rem, 3vh, 2rem);
         color: #e8e8e8;
+        overflow-wrap: anywhere;
+    }
+
+    .winner-view .winner-logo {
+        height: clamp(50px, 9vh, 100px);
+        width: auto;
+        margin-top: clamp(0.75rem, 3vh, 1.5rem);
+    }
+
+    /* Standings table (round robin, Swiss, group stage) */
+    .tv-standings {
+        margin-top: clamp(0.75rem, 2.5vh, 2rem);
+        background: rgba(28, 28, 42, 0.92);
+        border: 2px solid #3a3a50;
+        border-radius: 12px;
+        padding: clamp(0.25rem, 1vh, 0.75rem) clamp(0.5rem, 1.5vw, 1.5rem);
+        max-width: 90vw;
+        z-index: 1;
+    }
+
+    .tv-standings table {
+        border-collapse: collapse;
+        color: #f5f5f5;
+        font-size: clamp(0.9rem, 2.3vh, 1.6rem);
+    }
+
+    .tv-standings th {
+        color: #9a9ab0;
+        font-weight: 600;
+        font-size: 0.75em;
+        text-transform: uppercase;
+        letter-spacing: 2px;
+        padding: 0.2em 0.9em;
+    }
+
+    .tv-standings td {
+        padding: 0.15em 0.9em;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        text-align: center;
+    }
+
+    .tv-standings td.team-cell {
+        text-align: left;
+        font-weight: 600;
+        max-width: 40vw;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .tv-standings tr.leader td {
+        color: #ffd700;
     }
 
     .winner-view .confetti {
@@ -689,13 +845,19 @@
         overflow: hidden;
     }
 
-    /* Bracket Mode - full screen iframe */
+    /* Bracket Mode - full screen iframe (whole screen, not the padded box) */
     .bracket-view {
         width: 100vw;
         height: 100vh;
         overflow: hidden;
         padding: 0;
         margin: 0;
+    }
+
+    .bracket-view.active {
+        position: fixed;
+        inset: 0;
+        z-index: 4;
     }
 
     .bracket-view iframe {
@@ -745,8 +907,15 @@
         animation: none;
     }
 
+    .countdown-view img {
+        height: clamp(60px, 11vh, 120px);
+        width: auto;
+        margin-bottom: clamp(0.5rem, 2.5vh, 1.5rem);
+    }
+
     #countdown-number {
-        font-size: 25rem;
+        min-height: 1em;
+        font-size: clamp(10rem, 40vh, 25rem);
         font-weight: bold;
         color: var(--ru-primary);
         text-shadow: 0 0 60px rgba(255, 107, 0, 0.5);
@@ -799,7 +968,7 @@
     }
 
     .countdown-label {
-        font-size: 2.5rem;
+        font-size: clamp(1.5rem, 3.5vh, 2.5rem);
         color: #9a9ab0;
         margin-top: 1rem;
         text-transform: uppercase;
@@ -885,4 +1054,58 @@
         100% {
             background-color: transparent;
         }
+    }
+
+    /* Small screens (720p/768p TVs, projectors): smaller pairing badge */
+    @media (max-height: 800px) {
+        .tv-pairing-badge {
+            bottom: 10px;
+            right: 10px;
+            padding: 8px 12px;
+            gap: 10px;
+            font-size: 0.8rem;
+        }
+
+        .tv-pairing-badge .qr-mini {
+            width: 40px;
+            height: 40px;
+        }
+
+        .tv-pairing-badge .code {
+            font-size: 1.1rem;
+        }
+    }
+
+    /* Light themes (Royal Princess): text made for dark backgrounds would be
+       white on pink. live.js sets body.theme-light from the theme's CSS. */
+    body.theme-light .message-view .message-text {
+        color: var(--ru-light);
+    }
+
+    body.theme-light .winner-view .winner-players,
+    body.theme-light .match-winner-view .match-winner-players {
+        color: var(--ru-text);
+    }
+
+    body.theme-light .winner-view .winner-name,
+    body.theme-light .winner-view .trophy,
+    body.theme-light .match-winner-view .match-winner-name {
+        color: #a0700b;
+        text-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+    }
+
+    body.theme-light .winner-view .winner-label,
+    body.theme-light .match-winner-label,
+    body.theme-light .countdown-label,
+    body.theme-light .waiting-label {
+        color: var(--ru-text);
+    }
+
+    body.theme-light .waiting-subtext {
+        color: var(--ru-primary);
+    }
+
+    /* The logo file is white-only: draw it dark on light backgrounds */
+    body.theme-light img.ru-logo {
+        filter: brightness(0) opacity(0.75);
     }

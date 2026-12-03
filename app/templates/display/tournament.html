@@ -222,6 +222,26 @@
     .match-card.completed:hover {
         opacity: 1;
     }
+
+    .match-card.bye {
+        opacity: 0.45;
+        border-style: dashed;
+    }
+
+    .bracket-empty {
+        text-align: center;
+        color: rgba(255,255,255,0.85);
+        font-size: 2.5rem;
+        font-weight: 700;
+    }
+
+    .bracket-empty small {
+        display: block;
+        font-size: 1.4rem;
+        font-weight: 400;
+        color: rgba(255,255,255,0.6);
+        margin-top: 1rem;
+    }
     
     .live-badge {
         background: linear-gradient(90deg, var(--accent), #ff4444);
@@ -322,8 +342,9 @@
     <div class="bracket-header">
         <h1><i class="bi bi-trophy me-2 text-warning"></i>{{ tournament.name }}</h1>
         <div class="tournament-progress">
-            {% set total = matches|length %}
-            {% set completed = matches|selectattr('is_completed')|list|length %}
+            {# Byes are not matches: count what is (or will be) really played #}
+            {% set completed = matches|selectattr('is_completed')|selectattr('team1_id')|selectattr('team2_id')|list|length %}
+            {% set total = matches|rejectattr('is_completed')|list|length + completed %}
             <div class="progress-bar-container">
                 <div class="progress-bar-fill" style="width: {{ (completed / total * 100) if total > 0 else 0 }}%"></div>
             </div>
@@ -333,18 +354,27 @@
     
     <div class="bracket-scale-wrapper" id="scaleWrapper">
         {% set rounds = matches|map(attribute='round_number')|list|unique|list %}
+        {% if not matches %}
+        <div class="bracket-empty">
+            The bracket appears when the tournament starts
+            <small>{{ tournament.get_registered_team_count() }} teams registered</small>
+        </div>
+        {% endif %}
         <div class="bracket-container" id="bracketContainer">
             <svg class="bracket-connectors" id="connectorSvg"></svg>
             
             {% for round_num in rounds|sort %}
+            {# Only a real final gets the gold styling (not the last round of a round robin or Swiss) #}
+            {% set is_finals_round = view.final_round is not none and round_num == view.final_round %}
             <div class="round-column" data-round="{{ round_num }}">
-                <div class="round-header {% if loop.last %}finals{% endif %}">
-                    {% if loop.last %}<i class="bi bi-trophy-fill me-2"></i>{% endif %}{{ round_title(tournament, round_num, rounds) }}
+                <div class="round-header {% if is_finals_round %}finals{% endif %}">
+                    {% if is_finals_round %}<i class="bi bi-trophy-fill me-2"></i>{% endif %}{{ round_title(tournament, round_num, rounds) }}
                 </div>
                 <div class="matches-wrapper">
-                    {% set is_finals_round = (round_num == (rounds|sort|last)) %}
                     {% for match in matches if match.round_number == round_num %}
-                    <div class="match-card {% if match.is_current %}current{% elif match.is_completed %}completed{% endif %} {% if is_finals_round and match.is_completed %}champion{% endif %}" 
+                    {% set is_bye = match.is_completed and not (match.team1_id and match.team2_id) %}
+                    {% set not_needed = match.id == view.unneeded_reset_id %}
+                    <div class="match-card {% if match.is_current %}current{% elif is_bye %}completed bye{% elif match.is_completed %}completed{% endif %} {% if match.id == view.champion_match_id %}champion{% endif %}"
                          data-match-id="{{ match.id }}"
                          data-round="{{ round_num }}"
                          data-next-match="{{ match.next_match_id or '' }}">
@@ -353,20 +383,24 @@
                             <i class="bi bi-broadcast me-1"></i>LIVE NOW
                         </div>
                         {% endif %}
-                        <div class="team-row {% if match.winner_id and match.winner_id == match.team1_id %}winner{% endif %}">
+                        {% if not_needed %}
+                        <div class="team-row"><span class="team-name"><span class="tbd">Not needed</span></span></div>
+                        {% elif is_bye and not match.team1_id and not match.team2_id %}
+                        <div class="team-row"><span class="team-name"><span class="tbd">No match</span></span></div>
+                        {% else %}
+                        {% for slot in (1, 2) %}
+                        {% set team = match.team1 if slot == 1 else match.team2 %}
+                        {% set team_id = match.team1_id if slot == 1 else match.team2_id %}
+                        {% set won = match.winner_id and match.winner_id == team_id and not is_bye %}
+                        <div class="team-row {% if won %}winner{% endif %}">
                             <span class="team-name">
-                                {% if match.winner_id and match.winner_id == match.team1_id %}<i class="bi bi-trophy-fill trophy"></i>{% endif %}
-                                {% if match.team1 %}{{ match.team1.name }}{% else %}<span class="tbd">TBD</span>{% endif %}
+                                {% if won %}<i class="bi bi-trophy-fill trophy"></i>{% endif %}
+                                {% if team %}{{ team.name }}{% elif is_bye %}<span class="tbd">BYE</span>{% else %}<span class="tbd">TBD</span>{% endif %}
                             </span>
-                            <span class="score">{{ match.team1_score }}</span>
+                            <span class="score">{% if not is_bye %}{{ match.team1_score if slot == 1 else match.team2_score }}{% endif %}</span>
                         </div>
-                        <div class="team-row {% if match.winner_id and match.winner_id == match.team2_id %}winner{% endif %}">
-                            <span class="team-name">
-                                {% if match.winner_id and match.winner_id == match.team2_id %}<i class="bi bi-trophy-fill trophy"></i>{% endif %}
-                                {% if match.team2 %}{{ match.team2.name }}{% else %}<span class="tbd">TBD</span>{% endif %}
-                            </span>
-                            <span class="score">{{ match.team2_score }}</span>
-                        </div>
+                        {% endfor %}
+                        {% endif %}
                     </div>
                     {% endfor %}
                 </div>
