@@ -104,8 +104,8 @@ class TestOutcome:
             assert o['runner_up']['id'] in (final.team1_id, final.team2_id)
             assert o['runner_up']['id'] != final.winner_id
             assert 'Champion' in o['message'] and o['champion']['name'] in o['message']
-            # Even though nothing stored status='completed'
-            assert db.session.get(Tournament, tid).status == 'in_progress'
+            # The bracket code also records the finish
+            assert db.session.get(Tournament, tid).status == 'completed'
 
     def test_double_elimination_without_reset(self, app):
         with app.app_context():

@@ -218,11 +218,15 @@ def build_health():
                 db.and_(Tournament.status == 'ready', Tournament.id.in_(with_matches)),
             ]
             # A finished tournament stays on the page while this server has
-            # seen it in use, or a TV still shows it
+            # seen it in use, a TV still shows it, or its last result is
+            # from the last 12 hours (survives a server restart)
             recent_ids = set(activity) | {tv['tournament_id'] for tv in live_tvs
                                           if tv.get('tournament_id') is not None}
-            if recent_ids:
-                listed.append(db.and_(Tournament.status == 'completed', Tournament.id.in_(recent_ids)))
+            finished_lately = (db.select(Match.tournament_id)
+                               .where(Match.completed_at >= now - timedelta(hours=12)))
+            listed.append(db.and_(Tournament.status == 'completed',
+                                  db.or_(Tournament.id.in_(recent_ids) if recent_ids else db.false(),
+                                         Tournament.id.in_(finished_lately))))
             tournaments = (Tournament.query.filter(db.or_(*listed))
                            .order_by(Tournament.id).all())
             ids = [t.id for t in tournaments]

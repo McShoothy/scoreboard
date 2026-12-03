@@ -304,7 +304,7 @@ def test_delete_tournament_with_winner_on_display(fk_app):
             db.session.commit()
         tid = t.id
     c.post('/api/display/mode', json={'mode': 'winner', 'tournament_id': tid, 'winner_team_id': ids[0]})
-    r = c.post(f'/admin/tournaments/{tid}/delete')
+    r = c.post(f'/admin/tournaments/{tid}/delete', data={'confirm_name': 'FK'})
     assert r.status_code == 302
     with fk_app.app_context():
         assert db.session.get(Tournament, tid) is None

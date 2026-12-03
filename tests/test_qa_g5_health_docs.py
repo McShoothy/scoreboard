@@ -175,13 +175,22 @@ class TestBreaksBetweenStages:
         assert _card(data, sw)['phase'] == 'between_rounds'
         assert signup_id not in [t['id'] for t in data['tournaments']]
 
-    def test_completed_status_is_finished_and_listed_only_while_in_use(self, app, authenticated_client):
+    def test_completed_status_is_finished_and_listed_while_recent_or_in_use(self, app, authenticated_client):
         with app.app_context():
             tid = _tournament('Cup', teams=2)
             _finish(Match.tournament_id == tid)
             db.session.get(Tournament, tid).status = 'completed'
             db.session.commit()
-        # nothing on it since this server started: not listed
+        # finished just now: still listed (as done), also after a restart
+        card = _card(_health(authenticated_client), tid)
+        assert (card['phase'], card['status']) == ('finished', 'done')
+        with app.app_context():
+            from datetime import timedelta
+            from app.models import utc_now
+            for m in Match.query.filter_by(tournament_id=tid):
+                m.completed_at = utc_now() - timedelta(days=2)
+            db.session.commit()
+        # finished days ago and nothing on it since this server started: not listed
         assert tid not in [t['id'] for t in _health(authenticated_client)['tournaments']]
         presence.note_activity(tid)
         card = _card(_health(authenticated_client), tid)
