@@ -1,6 +1,8 @@
 const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     const tournamentId = PAGE.tournamentId;
     const tvCode = PAGE.tvCode;
+    const GROUP_FORMATS = ['round_robin', 'round_robin_playoffs', 'swiss'];
+    const isGroupFormat = GROUP_FORMATS.indexOf(PAGE.format) !== -1;
     const socket = io();
     let currentMatchId = null;
     let isControllerConnected = false;
@@ -10,6 +12,29 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     let timerRemaining = timerDuration;
     let timerInterval = null;
     let isOvertime = false;
+
+    // The server's match clock (DisplayState.timer_started_at): which one this
+    // screen is running, and the server clock it was last seen with
+    let activeClockStart = null;
+    const clock = { startedAt: null, duration: null, offsetMs: 0 };
+
+    // 3-2-1 countdown in progress on this screen
+    let countdownRunning = false;
+    let countdownInterval = null;
+    let countdownHealTimer = null;
+
+    // What the screen is showing, so late answers don't overwrite a newer view
+    let matchWinnerShowing = false;
+    let outcomeTarget = null;   // null | 'nothing' | 'winner-lookup' | 'match-winner' | 'champion-standings'
+    let championShownId = null;
+    let lastSignature = null;
+    let stateSeq = 0;
+    let outcomeSeq = 0;
+    let tournamentGoneShown = false;
+
+    // Controller presence: the badge hides while a controller was seen recently
+    const CONTROLLER_GRACE_MS = 75000;
+    let controllerSeenAt = 0;
 
     // Request fullscreen
     function goFullscreen() {
@@ -28,7 +53,89 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         setTimeout(goFullscreen, 500);
     }
 
-    // Connect to socket
+    // ------------------------------------------------------------ helpers
+
+    function el(id) {
+        return document.getElementById(id);
+    }
+
+    function setText(id, text) {
+        const e = el(id);
+        if (e) e.textContent = text;
+    }
+
+    function setShown(id, shown) {
+        const e = el(id);
+        if (e && e.style) e.style.display = shown ? '' : 'none';
+    }
+
+    function setStyleVar(e, name, value) {
+        if (e && e.style && typeof e.style.setProperty === 'function') e.style.setProperty(name, value);
+    }
+
+    // 'Ann & Bob', 'Ann' or '' (never a lone '&' when player names are empty)
+    function playersText(team) {
+        if (!team) return '';
+        if (typeof team.players === 'string') return team.players;
+        return [team.player1, team.player2]
+            .map(p => (typeof p === 'string' ? p.trim() : ''))
+            .filter(Boolean)
+            .join(' & ');
+    }
+
+    // Shrink a team name until it fits its box (long names must never overlap
+    // or be cut off); CSS ellipsis is the last resort below the floor size.
+    const FIT_MIN_PX = 22;
+    function fitText(e) {
+        if (!e || !e.style || typeof getComputedStyle !== 'function') return;
+        e.style.fontSize = '';
+        if (!e.clientWidth) return;  // hidden: fitted when its view is shown
+        let size = parseFloat(getComputedStyle(e).fontSize) || 0;
+        let guard = 0;
+        while (e.scrollWidth > e.clientWidth + 1 && size > FIT_MIN_PX && guard++ < 40) {
+            size = Math.max(FIT_MIN_PX, size * 0.92);
+            e.style.fontSize = size + 'px';
+        }
+    }
+
+    function fitNames() {
+        ['team1-name', 'team2-name', 'next-team1-name', 'next-team2-name',
+            'match-winner-name', 'winner-name'].forEach(id => fitText(el(id)));
+    }
+
+    if (typeof window.addEventListener === 'function') {
+        window.addEventListener('resize', fitNames);
+    }
+
+    // Show one view. A view that is already showing stays as it is (no
+    // fade-in again), so a resync without changes doesn't flicker.
+    function showView(viewId) {
+        document.querySelectorAll('.view').forEach(v => {
+            if (v.id !== viewId) v.classList.remove('active');
+        });
+        const view = el(viewId);
+        if (view) view.classList.add('active');
+        matchWinnerShowing = viewId === 'view-match-winner';
+        if (viewId !== 'view-winner') championShownId = null;
+        outcomeTarget = null;
+        const badge = el('tv-pairing-badge');
+        if (badge) {
+            // Full badge (QR) only on the waiting screen; small elsewhere
+            if (viewId === 'view-waiting') badge.classList.remove('compact');
+            else badge.classList.add('compact');
+        }
+        fitNames();
+    }
+
+    function hideLiveExtras() {
+        el('live-badge').style.display = 'none';
+        el('playing-next-indicator').classList.remove('visible');
+    }
+
+    // ------------------------------------------------------------ socket
+
+    // Connect (and every reconnect): join the rooms, then resync, because
+    // whatever was broadcast while this screen was offline is lost
     socket.on('connect', function () {
         socket.emit('join_tournament', { tournament_id: tournamentId });
 
@@ -39,6 +146,8 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             sendHeartbeat();
         }
 
+        loadDisplayState();
+        checkController();
         console.log('TV Display connected, code:', tvCode);
     });
 
@@ -52,8 +161,13 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         }
     }
 
-    // Send heartbeat every 30 seconds
-    setInterval(sendHeartbeat, 30000);
+    // Every 30 seconds: heartbeat, controller check, and a quiet resync (it
+    // only redraws when something changed that this screen missed)
+    setInterval(function () {
+        sendHeartbeat();
+        checkController();
+        if (!countdownRunning && !matchWinnerShowing) loadDisplayState({ quiet: true });
+    }, 30000);
 
     // Listen for fullscreen command
     socket.on('fullscreen', function (data) {
@@ -66,7 +180,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     socket.on('controller_connected', function (data) {
         console.log('Controller connected:', data);
         if (data.code === tvCode) {
-            updatePairingStatus(true);
+            noteController();
             goFullscreen();
         }
     });
@@ -75,6 +189,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     socket.on('controller_disconnected', function (data) {
         console.log('Controller disconnected:', data);
         if (data.code === tvCode) {
+            controllerSeenAt = 0;
             updatePairingStatus(false);
         }
     });
@@ -83,7 +198,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     // screen shows comes only from its tournament's display_update.
     socket.on('tv_control', function (data) {
         if (data.code === tvCode) {
-            updatePairingStatus(true);
+            noteController();
         }
     });
 
@@ -94,11 +209,29 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         }
     });
 
+    // A controller (iPad or admin page) for this tournament is online, or
+    // something just controlled this tournament's screens
+    function noteController() {
+        controllerSeenAt = Date.now();
+        updatePairingStatus(true);
+    }
+
+    function checkController() {
+        if (!tvCode) return;
+        fetch('/display/controllers/' + tournamentId)
+            .then(r => (r.ok ? r.json() : null))
+            .then(d => {
+                if (d && d.online) noteController();
+                else updatePairingStatus(Date.now() - controllerSeenAt < CONTROLLER_GRACE_MS);
+            })
+            .catch(() => {});
+    }
+
     // Update pairing badge status
     function updatePairingStatus(connected) {
         isControllerConnected = connected;
-        const badgeEl = document.getElementById('tv-pairing-badge');
-        const statusEl = document.getElementById('pairing-status');
+        const badgeEl = el('tv-pairing-badge');
+        const statusEl = el('pairing-status');
 
         if (badgeEl) {
             if (connected) {
@@ -115,29 +248,47 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
                 statusEl.innerHTML = '<div class="status-dot"></div><span>Controller connected</span>';
             } else {
                 statusEl.classList.add('waiting');
-                statusEl.innerHTML = '<div class="status-dot"></div><span>Waiting for controller</span>';
+                statusEl.innerHTML = '<div class="status-dot"></div><span>No controller connected</span>';
             }
         }
     }
 
-    // Load initial state
-    function loadDisplayState() {
-        fetch('/api/display/state?tournament_id=' + tournamentId)
-            .then(r => r.json().then(data => ({ ok: r.ok, data })))
-            .then(({ ok, data }) => {
-                // e.g. the tournament was deleted: show the waiting screen, not a blank one
-                if (!ok) data = { mode: 'waiting' };
-                updateDisplay(data);
-                // Apply theme if present
-                if (data.theme_css) {
-                    applyThemeCSS(data.theme_css);
+    // ------------------------------------------------------------ state
+
+    // Load the tournament's display state. opts.quiet: only redraw if it
+    // changed (periodic resync).
+    function loadDisplayState(opts) {
+        const seq = ++stateSeq;
+        return fetch('/api/display/state?tournament_id=' + tournamentId)
+            .then(r => r.json().catch(() => ({})).then(data => ({ ok: r.ok, status: r.status, data })))
+            .then(({ ok, status, data }) => {
+                if (seq !== stateSeq) return;   // a newer load is on its way
+                if (status === 404) {
+                    tournamentGone();
+                    return;
                 }
-            });
+                // A server error (e.g. during a restart): keep what is shown
+                if (!ok || !data || !data.mode) return;
+                updateDisplay(data, opts);
+            })
+            .catch(err => console.log('Display state failed:', err));
+    }
+
+    // The tournament was deleted: say so, then go back to the pairing screen
+    // so the TV can be given another tournament
+    function tournamentGone() {
+        if (tournamentGoneShown) return;
+        tournamentGoneShown = true;
+        stopTimer();
+        showView('view-message');
+        hideLiveExtras();
+        setText('message-text', 'This tournament is no longer available');
+        setTimeout(() => { window.location.href = '/display/'; }, 8000);
     }
 
     // Apply theme CSS to the page
     function applyThemeCSS(css) {
-        let styleEl = document.getElementById('dynamic-theme');
+        let styleEl = el('dynamic-theme');
         if (!styleEl) {
             styleEl = document.createElement('style');
             styleEl.id = 'dynamic-theme';
@@ -145,8 +296,14 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         }
         styleEl.textContent = css;
 
+        // Light themes need dark text (see live.css .theme-light)
+        if (document.body && document.body.classList) {
+            if (/--theme-type:\s*light/.test(css)) document.body.classList.add('theme-light');
+            else document.body.classList.remove('theme-light');
+        }
+
         // Add or remove matrix rain effect for hacker theme
-        let matrixRain = document.getElementById('matrix-rain');
+        let matrixRain = el('matrix-rain');
         if (css.includes('.matrix-rain')) {
             // Hacker theme - add matrix rain div if not exists
             if (!matrixRain) {
@@ -163,96 +320,215 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         }
     }
 
-    // Update display based on state
-    function updateDisplay(state) {
-        cancelWinnerScreenTimeout();
+    // What on screen depends on (server_time excluded): a quiet resync with
+    // the same signature changes nothing
+    function stateSignature(state) {
+        const m = state.current_match;
+        return JSON.stringify([
+            state.mode, state.custom_message, state.winner_team_id, state.theme,
+            state.timer_started_at, state.timer_duration,
+            m ? [m.id, m.team1 && m.team1.id, m.team2 && m.team2.id, m.team1_score, m.team2_score,
+                m.team1 && m.team1.name, m.team2 && m.team2.name] : null,
+            state.next_match ? [state.next_match.match_id, state.next_match.team1 && state.next_match.team1.id,
+                state.next_match.team2 && state.next_match.team2.id] : null,
+            state.tournament ? state.tournament.status : null,
+        ]);
+    }
+
+    // Seconds from the state's server time until its match clock starts
+    // (positive during the 3-2-1), or null without a clock
+    function clockLead(state) {
+        if (!state.timer_started_at || !state.server_time) return null;
+        return (Date.parse(state.timer_started_at) - Date.parse(state.server_time)) / 1000;
+    }
+
+    function rememberClock(state) {
+        if (!state.timer_started_at) return;
+        clock.startedAt = state.timer_started_at;
+        clock.duration = state.timer_duration || timerDuration;
+        if (state.server_time) clock.offsetMs = Date.parse(state.server_time) - Date.now();
+    }
+
+    // Seconds left on the server clock now, or null if unknown
+    function clockRemaining() {
+        if (!clock.startedAt) return null;
+        const elapsed = (Date.now() + clock.offsetMs - Date.parse(clock.startedAt)) / 1000;
+        return Math.round(clock.duration - elapsed);
+    }
+
+    // Update display based on state. opts.modeChange: the operator just
+    // switched the mode (a display_update), opts.quiet: periodic resync.
+    function updateDisplay(state, opts) {
+        opts = opts || {};
+        if (!state || !state.mode) return;
+        const signature = stateSignature(state);
+        if (opts.quiet && signature === lastSignature) return;
+        lastSignature = signature;
+
         // Apply theme if present
         if (state.theme_css) {
             applyThemeCSS(state.theme_css);
         }
 
-        // Hide all views
-        document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+        // A running 3-2-1 finishes by itself (and then shows the scoreboard)
+        if (countdownRunning && (state.mode === 'countdown' || state.mode === 'scoreboard')) {
+            if (state.current_match) updateMatch(state.current_match);
+            rememberClock(state);
+            if (state.timer_started_at) activeClockStart = state.timer_started_at;
+            return;
+        }
+        cancelWinnerScreenTimeout();
 
-        // Show the appropriate view
-        const viewId = 'view-' + state.mode;
-        const view = document.getElementById(viewId);
-        if (view) {
-            view.classList.add('active');
+        // C3: the server stopped the match clock (undo, match switch, result):
+        // drop this screen's clock, whatever the mode
+        if (!state.timer_started_at && (timerInterval || isOvertime || activeClockStart)) {
+            stopTimer();
+            activeClockStart = null;
+            resetTimerDisplay();
+        }
+
+        let mode = state.mode;
+        if (mode === 'countdown') {
+            mode = countdownState(state, opts);
+            if (mode === 'countdown') return;
         }
 
         // Update live badge visibility
-        document.getElementById('live-badge').style.display =
-            (state.mode === 'scoreboard') ? 'block' : 'none';
+        el('live-badge').style.display = (mode === 'scoreboard' && state.current_match) ? 'block' : 'none';
 
-        // Update view-specific content
-        if (state.mode === 'message' && state.custom_message) {
-            document.getElementById('message-text').textContent = state.custom_message;
-        }
-
-        if (state.mode === 'winner' && state.winner_team) {
-            document.getElementById('winner-name').textContent = state.winner_team.name;
-            document.getElementById('winner-players').textContent =
-                state.winner_team.player1 + ' & ' + state.winner_team.player2;
-            createConfetti();
-        }
-
-        if (state.mode === 'scoreboard' && state.current_match) {
+        if (mode === 'message') {
+            showView('view-message');
+            if (state.custom_message) setText('message-text', state.custom_message);
+        } else if (mode === 'winner') {
+            showWinnerMode(state);
+        } else if (mode === 'scoreboard' && state.current_match) {
             updateMatch(state.current_match);
+            showView('view-scoreboard');
             // Show "Playing Next" indicator if there's a next match and it's not finals
             updatePlayingNext(state.next_match);
-        } else {
-            // Hide Playing Next when not in scoreboard mode
-            document.getElementById('playing-next-indicator').classList.remove('visible');
-        }
-
-        // Show next match info in waiting mode
-        if (state.mode === 'waiting') {
+            syncClock(state);
+        } else if (mode === 'scoreboard' || mode === 'waiting') {
+            // Show next match info in waiting mode
             if (state.next_match) {
                 showWaitingWithNextMatch(state.next_match);
             } else {
-                // Nothing left to play: don't keep advertising the last match
-                ['next-team1-name', 'next-team2-name'].forEach(id => document.getElementById(id).textContent = '—');
-                ['next-team1-players', 'next-team2-players'].forEach(id => document.getElementById(id).textContent = '');
-                document.getElementById('next-match-label').textContent = 'All matches complete';
+                showNothingToPlay(state);
             }
+        } else {
+            showView('view-' + mode);
         }
 
-        // Resume a running match clock (e.g. after this monitor was reloaded)
-        if (state.mode === 'scoreboard' && state.timer_started_at && state.timer_duration && !timerInterval && !isOvertime) {
-            const elapsed = (Date.parse(state.server_time) - Date.parse(state.timer_started_at)) / 1000;
-            const remaining = Math.round(state.timer_duration - elapsed);
-            if (elapsed >= 0 && remaining > 0) {
-                timerDuration = state.timer_duration;
-                startTimer(remaining);
+        if (mode !== 'scoreboard' || !state.current_match) {
+            // Hide Playing Next when not in scoreboard mode
+            el('playing-next-indicator').classList.remove('visible');
+        }
+    }
+
+    // Start (or resume) the server's match clock on this screen
+    function syncClock(state) {
+        if (!state.timer_started_at) return;
+        rememberClock(state);
+        if (state.timer_started_at === activeClockStart) return;  // already running it
+        const elapsed = (Date.parse(state.server_time) - Date.parse(state.timer_started_at)) / 1000;
+        if (!(elapsed >= 0)) return;  // not started yet
+        stopTimer();
+        activeClockStart = state.timer_started_at;
+        timerDuration = state.timer_duration || timerDuration;
+        const remaining = Math.round(timerDuration - elapsed);
+        if (remaining > 0) {
+            startTimer(remaining);
+        } else {
+            // The clock ran out while this screen wasn't showing it
+            timerRemaining = 0;
+            updateTimerDisplay();
+            if (remaining > -10) {
+                checkTimeEnd();  // just now: winner prompt / overtime as usual
+            } else if (scoresLevel()) {
+                startOvertime();
             }
         }
+    }
+
+    function scoresLevel() {
+        return parseInt(el('team1-score').textContent) === parseInt(el('team2-score').textContent);
+    }
+
+    function resetTimerDisplay() {
+        const d = timerDuration || PAGE.timerDuration || 150;
+        timerRemaining = d;
+        setText('match-timer', formatTime(d));
+        const progress = el('timer-progress');
+        if (progress && progress.style) progress.style.width = '100%';
+    }
+
+    // The display mode is 'countdown'. Returns the mode to show instead
+    // ('scoreboard' when the 3-2-1 is long over), or 'countdown' when this
+    // function took care of the screen.
+    function countdownState(state, opts) {
+        const lead = clockLead(state);
+        if (lead !== null && lead > 0.5) {
+            // Joined during the 3-2-1: play the rest of it
+            if (state.current_match) updateMatch(state.current_match);
+            startCountdown(lead);
+            rememberClock(state);
+            activeClockStart = state.timer_started_at;
+            return 'countdown';
+        }
+        if (lead !== null && !opts.modeChange) {
+            // The 3-2-1 is over but the screens never moved on (the only TV
+            // reloaded during it, or none was online): show the match
+            reportScoreboard();
+            return 'scoreboard';
+        }
+        // No clock yet, or the operator just pressed Start and the new clock
+        // is on its way: "Get ready", and check again shortly
+        cancelWinnerScreenTimeout();
+        showView('view-countdown');
+        hideLiveExtras();
+        const number = el('countdown-number');
+        number.textContent = '';
+        number.className = '';
+        if (state.current_match) updateMatch(state.current_match);
+        if (!countdownHealTimer) {
+            countdownHealTimer = setTimeout(() => {
+                countdownHealTimer = null;
+                loadDisplayState();
+            }, lead === null ? 4000 : 2000);
+        }
+        return 'countdown';
+    }
+
+    // Tell the server the countdown is over (accepted from a TV only while
+    // the mode is still 'countdown'; harmless otherwise)
+    function reportScoreboard() {
+        if (!tvCode) return;
+        fetch('/api/display/mode', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: 'scoreboard', tournament_id: tournamentId })
+        }).catch(err => console.log('Mode report failed:', err));
     }
 
     // Update match display
     function updateMatch(match) {
         currentMatchId = match.id;
 
-        if (match.team1) {
-            document.getElementById('team1-name').textContent = match.team1.name;
-            document.getElementById('team1-name').dataset.teamId = match.team1.id;
-            document.getElementById('team1-players').textContent =
-                match.team1.player1 + ' & ' + match.team1.player2;
-        }
-        if (match.team2) {
-            document.getElementById('team2-name').textContent = match.team2.name;
-            document.getElementById('team2-name').dataset.teamId = match.team2.id;
-            document.getElementById('team2-players').textContent =
-                match.team2.player1 + ' & ' + match.team2.player2;
-        }
+        [[match.team1, 'team1'], [match.team2, 'team2']].forEach(([team, key]) => {
+            const nameEl = el(key + '-name');
+            nameEl.textContent = team ? team.name : 'TBD';
+            nameEl.dataset.teamId = team ? team.id : '';
+            setText(key + '-players', playersText(team));
+        });
 
-        document.getElementById('team1-score').textContent = match.team1_score;
-        document.getElementById('team2-score').textContent = match.team2_score;
+        setText('team1-score', match.team1_score);
+        setText('team2-score', match.team2_score);
+        fitText(el('team1-name'));
+        fitText(el('team2-name'));
     }
 
     // Update "Playing Next" indicator
     function updatePlayingNext(nextMatch) {
-        const indicator = document.getElementById('playing-next-indicator');
+        const indicator = el('playing-next-indicator');
 
         // Hide if no next match or if the current match IS the finals
         if (!nextMatch || !nextMatch.team1 || !nextMatch.team2) {
@@ -261,12 +537,132 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         }
 
         // Show the indicator with next match teams
-        document.getElementById('playing-next-team1').textContent = nextMatch.team1.name;
-        document.getElementById('playing-next-team2').textContent = nextMatch.team2.name;
+        setText('playing-next-team1', nextMatch.team1.name);
+        setText('playing-next-team2', nextMatch.team2.name);
         indicator.classList.add('visible');
     }
 
-    // Socket event handlers
+    // ------------------------------------------------------------ outcome
+
+    // Waiting with no match to announce: before the start, between Swiss
+    // rounds or phases, or at the end. Ask the server where the tournament
+    // stands and show that (champion, standings, what comes next).
+    function showNothingToPlay(state) {
+        const showingChampion = championShownId !== null && el('view-winner').classList.contains('active');
+        if (!showingChampion) {
+            showView('view-waiting');
+            hideLiveExtras();
+            setShown('next-match-preview', false);
+            setShown('waiting-subtext', false);
+            const status = state && state.tournament && state.tournament.status;
+            setText('next-match-label', status === 'completed' ? 'Tournament complete' : 'Waiting for the next match');
+        }
+        loadOutcome('nothing');
+    }
+
+    function loadOutcome(target) {
+        outcomeTarget = target;
+        const seq = ++outcomeSeq;
+        return fetch('/display/outcome/' + tournamentId)
+            .then(r => (r.ok ? r.json() : null))
+            .then(outcome => {
+                if (seq !== outcomeSeq || !outcome || outcomeTarget !== target) return;
+                renderOutcome(outcome, target);
+            })
+            .catch(err => console.log('Outcome failed:', err));
+    }
+
+    function renderOutcome(o, target) {
+        const champion = o.finished && o.champion;
+        if (target === 'match-winner') {
+            // The match just won was the last one: crown the champion now
+            if (champion) showChampion(champion, o);
+            return;
+        }
+        if (target === 'champion-standings') {
+            renderStandings('winner-standings', o.standings, 5);
+            return;
+        }
+        if (champion) {
+            showChampion(champion, o);
+            return;
+        }
+        // Not finished (or no single winner): the waiting screen says what's next
+        showView('view-waiting');
+        hideLiveExtras();
+        setShown('next-match-preview', false);
+        setShown('waiting-subtext', o.waiting_for === 'start');
+        setText('next-match-label', o.display_message || 'Waiting for the next match');
+        renderStandings('waiting-standings', o.standings, 12);
+    }
+
+    function showChampion(champion, outcome) {
+        cancelWinnerScreenTimeout();
+        const sameChampion = championShownId === champion.id && el('view-winner').classList.contains('active');
+        setText('winner-label', 'Champion');
+        setText('winner-name', champion.name);
+        setText('winner-players', playersText(champion));
+        showView('view-winner');
+        championShownId = champion.id;
+        hideLiveExtras();
+        if (outcome) renderStandings('winner-standings', outcome.standings, 5);
+        if (!sameChampion) createConfetti();
+    }
+
+    // Display mode 'winner': the team the operator (or the server) crowned;
+    // without one, the tournament's champion if it has one
+    function showWinnerMode(state) {
+        if (state.winner_team) {
+            showChampion(state.winner_team, null);
+            renderStandings('winner-standings', [], 0);
+            if (isGroupFormat) loadOutcome('champion-standings');
+        } else {
+            // Never show "Champion! -": look the champion up first
+            showView('view-waiting');
+            hideLiveExtras();
+            setShown('next-match-preview', false);
+            setShown('waiting-subtext', false);
+            setText('next-match-label', '');
+            loadOutcome('winner-lookup');
+        }
+    }
+
+    // A compact standings table (built with textContent: names are user input)
+    function renderStandings(containerId, rows, max) {
+        const box = el(containerId);
+        if (!box) return;
+        box.innerHTML = '';
+        if (!rows || !rows.length || !max) {
+            setShown(containerId, false);
+            return;
+        }
+        const table = document.createElement('table');
+        const head = document.createElement('tr');
+        ['#', 'Team', 'W', 'L', '+/-'].forEach(h => {
+            const th = document.createElement('th');
+            th.textContent = h;
+            head.appendChild(th);
+        });
+        table.appendChild(head);
+        rows.slice(0, max).forEach((row, i) => {
+            const tr = document.createElement('tr');
+            if (i === 0 && row.played) tr.className = 'leader';
+            const diff = row.point_diff || 0;
+            [row.rank, row.team ? row.team.name : '', row.wins, row.losses, diff > 0 ? '+' + diff : String(diff)]
+                .forEach((value, col) => {
+                    const td = document.createElement('td');
+                    td.textContent = value;
+                    if (col === 1) td.className = 'team-cell';
+                    tr.appendChild(td);
+                });
+            table.appendChild(tr);
+        });
+        box.appendChild(table);
+        setShown(containerId, true);
+    }
+
+    // ------------------------------------------------------------ events
+
     // Every broadcast carries tournament_id; ignore other tournaments' events
     function isOtherTournament(data) {
         return data && data.tournament_id != null && Number(data.tournament_id) !== tournamentId;
@@ -276,22 +672,21 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         // Only this tournament's display state (always carries tournament_id)
         if (!data || Number(data.tournament_id) !== tournamentId) return;
         console.log('Display update received:', data);
-        if (data.mode) {
-            // For modes that need extra data (scoreboard, winner), fetch from API
-            if (data.mode === 'scoreboard' || data.mode === 'winner' || data.mode === 'waiting') {
-                loadDisplayState();
-            } else {
-                // For simple modes (message, tournament, break), use direct data
-                updateDisplay(data);
-            }
+        noteController();
+        if (data.mode === 'countdown') {
+            updateDisplay(data, { modeChange: true });
+        } else if (data.mode && ['scoreboard', 'winner', 'waiting'].indexOf(data.mode) === -1) {
+            // For simple modes (message, bracket), use direct data
+            updateDisplay(data);
         } else {
-            // Otherwise fetch from API (legacy behavior)
+            // Modes that need the full state (or legacy payloads): fetch it
             loadDisplayState();
         }
     });
 
     socket.on('score_update', function (data) {
         if (isOtherTournament(data)) return;
+        if (data.tournament_id != null) noteController();
         if (data.match_id !== currentMatchId) {
             // A match in this tournament changed that we aren't showing:
             // our view is stale (e.g. loaded before the match started), resync.
@@ -299,8 +694,8 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             return;
         }
         {
-            const score1 = document.getElementById('team1-score');
-            const score2 = document.getElementById('team2-score');
+            const score1 = el('team1-score');
+            const score2 = el('team2-score');
             const oldScore1 = parseInt(score1.textContent);
             const oldScore2 = parseInt(score2.textContent);
 
@@ -324,17 +719,13 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             score1.textContent = data.team1_score;
             score2.textContent = data.team2_score;
 
-            // Check for overtime winner - if in overtime and someone scores to take the lead
+            // Overtime: the first point that breaks the tie wins
             if (isOvertime && data.team1_score !== data.team2_score) {
                 console.log('Overtime winner!');
                 isOvertime = false;
-                // Determine winner and trigger auto-complete
-                const winnerId = data.team1_score > data.team2_score ?
-                    document.getElementById('team1-name').dataset.teamId :
-                    document.getElementById('team2-name').dataset.teamId;
-                // Show celebration briefly then complete
+                // Show celebration briefly then ask the iPad to confirm
                 setTimeout(() => {
-                    checkAndCompleteMatch();
+                    checkAndCompleteMatch(true);
                 }, 2000);
             }
         }
@@ -343,9 +734,11 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     socket.on('match_complete', function (data) {
         if (isOtherTournament(data)) return;
         console.log('Match complete:', data);
+        noteController();
 
-        // Stop any running timer
+        // The match clock stops with the match
         stopTimer();
+        activeClockStart = null;
 
         // Show match winner announcement
         if (data.winner) {
@@ -353,8 +746,11 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         } else if (data.next_match) {
             showWaitingWithNextMatch(data.next_match);
         } else {
-            // No more matches - reload state (might show tournament winner)
             setTimeout(() => loadDisplayState(), 1000);
+        }
+        if (!data.next_match) {
+            // Was that the final? Then crown the champion right away
+            loadOutcome('match-winner');
         }
     });
 
@@ -372,29 +768,27 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     function showMatchWinner(winner, nextMatch) {
         cancelWinnerScreenTimeout();
         // Update winner info
-        document.getElementById('match-winner-name').textContent = winner.name;
-        document.getElementById('match-winner-players').textContent =
-            winner.player1 + ' & ' + winner.player2;
+        setText('match-winner-name', winner.name);
+        setText('match-winner-players', playersText(winner));
 
         // Update up next section
-        const upNextSection = document.getElementById('up-next-section');
+        const upNextSection = el('up-next-section');
         if (nextMatch && nextMatch.team1 && nextMatch.team2) {
-            document.getElementById('up-next-team1').textContent = nextMatch.team1.name;
-            document.getElementById('up-next-team2').textContent = nextMatch.team2.name;
+            setText('up-next-team1', nextMatch.team1.name);
+            setText('up-next-team2', nextMatch.team2.name);
             upNextSection.style.display = 'block';
         } else {
             upNextSection.style.display = 'none';
         }
 
         // Show match winner view
-        document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-        document.getElementById('view-match-winner').classList.add('active');
-        document.getElementById('live-badge').style.display = 'none';
-        document.getElementById('playing-next-indicator').classList.remove('visible');
+        showView('view-match-winner');
+        hideLiveExtras();
 
         // After 10 seconds, transition to waiting screen
         winnerScreenTimeout = setTimeout(() => {
             winnerScreenTimeout = null;
+            matchWinnerShowing = false;
             if (nextMatch) {
                 showWaitingWithNextMatch(nextMatch);
             } else {
@@ -405,50 +799,63 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
 
     // Show waiting screen with next match info
     function showWaitingWithNextMatch(nextMatch) {
-        // Update next match team info
-        if (nextMatch.team1) {
-            document.getElementById('next-team1-name').textContent = nextMatch.team1.name;
-            document.getElementById('next-team1-players').textContent =
-                nextMatch.team1.player1 + ' & ' + nextMatch.team1.player2;
-        } else {
-            document.getElementById('next-team1-name').textContent = 'TBD';
-            document.getElementById('next-team1-players').textContent = '-';
-        }
-
-        if (nextMatch.team2) {
-            document.getElementById('next-team2-name').textContent = nextMatch.team2.name;
-            document.getElementById('next-team2-players').textContent =
-                nextMatch.team2.player1 + ' & ' + nextMatch.team2.player2;
-        } else {
-            document.getElementById('next-team2-name').textContent = 'TBD';
-            document.getElementById('next-team2-players').textContent = '-';
-        }
+        [[nextMatch.team1, 'next-team1'], [nextMatch.team2, 'next-team2']].forEach(([team, key]) => {
+            setText(key + '-name', team ? team.name : 'TBD');
+            setText(key + '-players', playersText(team));
+        });
 
         // Update round label if available
-        if (nextMatch.round_label || nextMatch.round) {
-            document.getElementById('next-match-label').textContent =
-                (nextMatch.round_label || ('Round ' + nextMatch.round)) + ' - Next Match';
-        }
+        setText('next-match-label', (nextMatch.round_label || (nextMatch.round ? 'Round ' + nextMatch.round : 'Next Match'))
+            + (nextMatch.round_label || nextMatch.round ? ' - Next Match' : ''));
+
+        setShown('next-match-preview', true);
+        setShown('waiting-subtext', true);
+        renderStandings('waiting-standings', [], 0);
 
         // Hide all views and show waiting
-        document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-        document.getElementById('view-waiting').classList.add('active');
-        document.getElementById('live-badge').style.display = 'none';
+        showView('view-waiting');
+        hideLiveExtras();
     }
 
     socket.on('start_countdown', function(data) {
         if (isOtherTournament(data)) return;
         console.log('Countdown started!', data);
+        noteController();
         timerDuration = data.timer_duration || PAGE.timerDuration;
         isOvertime = false;
+        // A new clock: forget the old one until the state below arrives
+        clock.startedAt = null;
+        clock.duration = timerDuration;
         startCountdown();
         fetch('/api/display/state?tournament_id=' + tournamentId)
             .then(r => r.json())
-            .then(state => { if (state.current_match) updateMatch(state.current_match); });
+            .then(state => {
+                if (state.current_match) updateMatch(state.current_match);
+                if (state.timer_started_at) {
+                    rememberClock(state);
+                    activeClockStart = state.timer_started_at;
+                }
+            })
+            .catch(err => console.log('Display state failed:', err));
     });
 
     socket.on('current_match_changed', function (data) {
         if (isOtherTournament(data)) return;
+        loadDisplayState();
+    });
+
+    // The bracket was generated (Start Tournament) or changed (next Swiss
+    // round, playoffs, admin edits): what this screen shows may be outdated
+    socket.on('tournament_started', function (data) {
+        if (isOtherTournament(data)) return;
+        loadDisplayState();
+    });
+
+    socket.on('bracket_update', function (data) {
+        if (isOtherTournament(data)) return;
+        // Every result also sends this: let the match-winner screen and a
+        // running countdown finish (they reload the state themselves)
+        if (matchWinnerShowing || countdownRunning) return;
         loadDisplayState();
     });
 
@@ -466,13 +873,15 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         }
     });
 
+    // ------------------------------------------------------------ clock
+
     // Glitch bar animation
     let glitchInterval = null;
     const glitchBars = [];
 
     function initGlitchBars() {
         for (let i = 1; i <= 5; i++) {
-            glitchBars.push(document.getElementById('glitch-bar-' + i));
+            glitchBars.push(el('glitch-bar-' + i));
         }
     }
 
@@ -497,9 +906,9 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     }
 
     function updateGlitch(progressPercent) {
-        const glitchContainer = document.getElementById('glitch-container');
-        const edgeCorruption = document.getElementById('edge-corruption');
-        const staticNoise = document.getElementById('static-noise');
+        const glitchContainer = el('glitch-container');
+        const edgeCorruption = el('edge-corruption');
+        const staticNoise = el('static-noise');
 
         // Calculate what percent 10 seconds is of total duration
         const tenSecondPercent = (10 / timerDuration) * 100;
@@ -563,22 +972,22 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
 
     // Update timer display with warning colors and flashing
     function updateTimerDisplay() {
-        const timerEl = document.getElementById('match-timer');
-        const timerProgress = document.getElementById('timer-progress');
-        const matchDisplay = document.getElementById('match-display');
-        const timerOverlay = document.getElementById('timer-overlay');
-        const glitchContainer = document.getElementById('glitch-container');
-        const edgeCorruption = document.getElementById('edge-corruption');
-        const staticNoise = document.getElementById('static-noise');
+        const timerEl = el('match-timer');
+        const timerProgress = el('timer-progress');
+        const matchDisplay = el('match-display');
+        const timerOverlay = el('timer-overlay');
+        const glitchContainer = el('glitch-container');
+        const edgeCorruption = el('edge-corruption');
+        const staticNoise = el('static-noise');
 
-        timerEl.textContent = formatTime(timerRemaining);
+        timerEl.textContent = formatTime(Math.max(0, timerRemaining));
 
         // Update progress bar width (percentage of time remaining)
-        const progressPercent = (timerRemaining / timerDuration) * 100;
+        const progressPercent = Math.max(0, (timerRemaining / timerDuration) * 100);
         timerProgress.style.width = progressPercent + '%';
 
         // Update background timer progress (right to left)
-        matchDisplay.style.setProperty('--timer-progress', progressPercent + '%');
+        setStyleVar(matchDisplay, '--timer-progress', progressPercent + '%');
 
         // Update timer overlay - grows from right as time runs out
         timerOverlay.style.width = (100 - progressPercent) + '%';
@@ -611,7 +1020,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             timerOverlay.classList.add('timer-danger');
             // Speed up flashing as time runs out
             const flashSpeed = 0.2 + (timerRemaining / 10) * 0.8;
-            matchDisplay.style.setProperty('--flash-speed', flashSpeed + 's');
+            setStyleVar(matchDisplay, '--flash-speed', flashSpeed + 's');
         } else if (timerRemaining <= 30) {
             timerEl.classList.add('warning');
             timerProgress.classList.add('warning');
@@ -657,28 +1066,26 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
 
     // Check what happens when time ends
     function checkTimeEnd() {
-        const score1 = parseInt(document.getElementById('team1-score').textContent);
-        const score2 = parseInt(document.getElementById('team2-score').textContent);
-
-        if (score1 === score2) {
-            // Tie game - go to overtime
+        if (scoresLevel()) {
+            // Tie game - go to overtime (and tell the iPad: next point wins)
             startOvertime();
+            emitWinnerPending(true);
         } else {
-            // Someone won - auto complete the match
-            checkAndCompleteMatch();
+            // Someone won - ask the iPad to confirm
+            checkAndCompleteMatch(false);
         }
     }
 
     // Start overtime mode
     function startOvertime() {
         isOvertime = true;
-        const timerEl = document.getElementById('match-timer');
-        const timerProgress = document.getElementById('timer-progress');
-        const matchDisplay = document.getElementById('match-display');
-        const timerOverlay = document.getElementById('timer-overlay');
-        const glitchContainer = document.getElementById('glitch-container');
-        const edgeCorruption = document.getElementById('edge-corruption');
-        const staticNoise = document.getElementById('static-noise');
+        const timerEl = el('match-timer');
+        const timerProgress = el('timer-progress');
+        const matchDisplay = el('match-display');
+        const timerOverlay = el('timer-overlay');
+        const glitchContainer = el('glitch-container');
+        const edgeCorruption = el('edge-corruption');
+        const staticNoise = el('static-noise');
 
         // Stop glitch animation
         if (glitchInterval) {
@@ -705,35 +1112,34 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
 
         // Keep the match display flashing orange
         matchDisplay.classList.add('scoreboard-flash');
-        matchDisplay.style.setProperty('--flash-speed', '1s');
+        setStyleVar(matchDisplay, '--flash-speed', '1s');
     }
 
-    // Check and complete the match (called when there's a winner)
-    function checkAndCompleteMatch() {
-        const score1 = parseInt(document.getElementById('team1-score').textContent);
-        const score2 = parseInt(document.getElementById('team2-score').textContent);
-
-        if (score1 === score2) {
-            // Still tied, don't complete
-            return;
-        }
-
-        // Emit pending winner event - iPad must confirm
-        const winnerId = score1 > score2 ?
-            document.getElementById('team1-name').dataset.teamId :
-            document.getElementById('team2-name').dataset.teamId;
-        const winnerName = score1 > score2 ?
-            document.getElementById('team1-name').textContent :
-            document.getElementById('team2-name').textContent;
-
+    // The clock ran out (or an overtime point was scored): the server checks
+    // the clock and the scores and asks the iPad to confirm the winner. Who
+    // won is decided on the server from the database, not by this screen.
+    function emitWinnerPending(overtime) {
+        if (!currentMatchId) return;
+        const score1 = parseInt(el('team1-score').textContent);
+        const score2 = parseInt(el('team2-score').textContent);
+        const winnerId = score1 > score2 ? el('team1-name').dataset.teamId
+            : score2 > score1 ? el('team2-name').dataset.teamId : null;
         socket.emit('winner_pending', {
             match_id: currentMatchId,
             team1_score: score1,
             team2_score: score2,
-            winner_id: parseInt(winnerId),
-            winner_name: winnerName,
-            is_overtime: isOvertime
+            winner_id: winnerId ? parseInt(winnerId) : null,
+            is_overtime: !!overtime
         });
+    }
+
+    // Check and complete the match (called when there's a winner)
+    function checkAndCompleteMatch(overtime) {
+        if (scoresLevel()) {
+            // Still tied, don't complete
+            return;
+        }
+        emitWinnerPending(!!overtime);
     }
 
     // Stop the timer and hide all timer-related effects
@@ -748,13 +1154,13 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         }
         isOvertime = false;
 
-        const matchDisplay = document.getElementById('match-display');
-        const timerEl = document.getElementById('match-timer');
-        const timerProgress = document.getElementById('timer-progress');
-        const timerOverlay = document.getElementById('timer-overlay');
-        const glitchContainer = document.getElementById('glitch-container');
-        const edgeCorruption = document.getElementById('edge-corruption');
-        const staticNoise = document.getElementById('static-noise');
+        const matchDisplay = el('match-display');
+        const timerEl = el('match-timer');
+        const timerProgress = el('timer-progress');
+        const timerOverlay = el('timer-overlay');
+        const glitchContainer = el('glitch-container');
+        const edgeCorruption = el('edge-corruption');
+        const staticNoise = el('static-noise');
 
         // Remove all timer state classes from display
         matchDisplay.classList.remove('scoreboard-flash', 'timer-warning', 'timer-danger', 'timer-finished');
@@ -786,43 +1192,37 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         });
     }
 
-    // Countdown animation
-    function startCountdown() {
-        cancelWinnerScreenTimeout();
-        const countdownView = document.getElementById('view-countdown');
-        const countdownNumber = document.getElementById('countdown-number');
-
-        // Hide all views and show countdown
-        document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-        document.getElementById('live-badge').style.display = 'none';
-        countdownView.classList.add('active');
-
-        let count = 3;
-
-        // Show initial number
-        countdownNumber.textContent = count;
+    function showCountdownNumber(count) {
+        const countdownNumber = el('countdown-number');
+        countdownNumber.textContent = count > 0 ? count : 'GO!';
         countdownNumber.className = '';
         void countdownNumber.offsetWidth; // Force reflow
-        countdownNumber.className = 'countdown-number';
+        countdownNumber.className = count > 0 ? 'countdown-number' : 'countdown-go';
+    }
 
-        const countInterval = setInterval(() => {
+    // Countdown animation. `lead`: seconds until the match clock starts
+    // (a screen that joins during the 3-2-1 plays only the rest of it).
+    function startCountdown(lead) {
+        cancelWinnerScreenTimeout();
+        stopTimer();
+        if (countdownInterval) clearInterval(countdownInterval);
+        countdownRunning = true;
+
+        // Hide all views and show countdown
+        showView('view-countdown');
+        hideLiveExtras();
+
+        let count = (typeof lead === 'number') ? Math.max(0, Math.min(3, Math.ceil(lead) - 1)) : 3;
+        showCountdownNumber(count);
+
+        countdownInterval = setInterval(() => {
             count--;
-
-            if (count > 0) {
-                // Show next number with fresh animation
-                countdownNumber.textContent = count;
-                countdownNumber.className = '';
-                void countdownNumber.offsetWidth; // Force reflow
-                countdownNumber.className = 'countdown-number';
-            } else if (count === 0) {
-                // Show GO!
-                countdownNumber.textContent = 'GO!';
-                countdownNumber.className = '';
-                void countdownNumber.offsetWidth; // Force reflow
-                countdownNumber.className = 'countdown-go';
+            if (count >= 0) {
+                showCountdownNumber(count);
             } else {
                 // Transition to scoreboard
-                clearInterval(countInterval);
+                clearInterval(countdownInterval);
+                countdownInterval = null;
                 transitionToScoreboard();
             }
         }, 1000);
@@ -830,18 +1230,17 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
 
     // Smooth transition from countdown to scoreboard
     function transitionToScoreboard() {
-        const overlay = document.getElementById('transition-overlay');
-        const scoreboardView = document.getElementById('view-scoreboard');
-        const matchDisplay = document.getElementById('match-display');
+        const overlay = el('transition-overlay');
+        const matchDisplay = el('match-display');
 
         // Flash overlay
         overlay.classList.add('active');
 
         setTimeout(() => {
+            countdownRunning = false;
             // Switch to scoreboard
-            document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-            scoreboardView.classList.add('active');
-            document.getElementById('live-badge').style.display = 'block';
+            showView('view-scoreboard');
+            el('live-badge').style.display = 'block';
 
             // Add entrance animation
             matchDisplay.classList.add('scoreboard-entrance');
@@ -849,8 +1248,9 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             // Fade out overlay
             overlay.classList.remove('active');
 
-            // Start the match timer
-            startTimer();
+            // Start the match timer (from the server's clock when known)
+            if (clock.duration) timerDuration = clock.duration;
+            startTimer(clockRemaining());
 
             // Clean up
             setTimeout(() => {
@@ -858,17 +1258,15 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             }, 800);
 
             // Update server state to scoreboard
-            fetch('/api/display/mode', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ mode: 'scoreboard', tournament_id: tournamentId })
-            });
+            reportScoreboard();
         }, 300);
     }
 
+    // ------------------------------------------------------------ effects
+
     // Mini celebration when a team scores
     function celebrateScore(team) {
-        const container = document.getElementById('celebration-container');
+        const container = el('celebration-container');
         const teamSection = document.querySelector(`.${team === 'team1' ? 'team-1' : 'team-2'}`);
         const color = team === 'team1' ? '#4dabf7' : '#ff6b6b';
 
@@ -915,7 +1313,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         }
 
         // Add particle animation if not exists
-        if (!document.getElementById('particle-style')) {
+        if (!el('particle-style')) {
             const style = document.createElement('style');
             style.id = 'particle-style';
             style.textContent = `
@@ -935,7 +1333,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
 
     // Confetti effect for winner
     function createConfetti() {
-        const container = document.getElementById('confetti');
+        const container = el('confetti');
         container.innerHTML = '';
         const colors = ['#ff6b00', '#ffd700', '#ff6b6b', '#4dabf7', '#69db7c'];
 
@@ -955,7 +1353,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         }
 
         // Add CSS animation
-        if (!document.getElementById('confetti-style')) {
+        if (!el('confetti-style')) {
             const style = document.createElement('style');
             style.id = 'confetti-style';
             style.textContent = `

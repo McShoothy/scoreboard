@@ -46,10 +46,12 @@
         text-align: center;
     }
     .team-name {
-        font-size: 3.5rem;
+        font-size: clamp(1.5rem, 5vw, 3.5rem);
         font-weight: bold;
         margin-bottom: 1rem;
         text-transform: uppercase;
+        overflow-wrap: anywhere;
+        min-width: 0;
     }
     .team-players {
         font-size: 1.5rem;
@@ -111,7 +113,7 @@
             <!-- Team 1 -->
             <div class="col-5 team-section team-1">
                 <div class="team-name">{{ current_match.team1.name }}</div>
-                <div class="team-players">{{ current_match.team1.player1 }} & {{ current_match.team1.player2 }}</div>
+                <div class="team-players">{{ [current_match.team1.player1, current_match.team1.player2]|select|join(" & ") }}</div>
                 <div class="score-display" id="team1-score">{{ current_match.team1_score }}</div>
             </div>
             
@@ -123,7 +125,7 @@
             <!-- Team 2 -->
             <div class="col-5 team-section team-2">
                 <div class="team-name">{{ current_match.team2.name }}</div>
-                <div class="team-players">{{ current_match.team2.player1 }} & {{ current_match.team2.player2 }}</div>
+                <div class="team-players">{{ [current_match.team2.player1, current_match.team2.player2]|select|join(" & ") }}</div>
                 <div class="score-display" id="team2-score">{{ current_match.team2_score }}</div>
             </div>
         </div>

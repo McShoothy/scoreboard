@@ -10,7 +10,7 @@
 
 {% block content %}
 <div class="display-container">
-    <!-- TV Pairing Badge (always visible in corner) -->
+    <!-- TV Pairing Badge (in the corner until a controller is connected) -->
     {% if tv_session %}
     <div class="tv-pairing-badge" id="tv-pairing-badge">
         <img src="data:image/png;base64,{{ qr_code }}" alt="QR Code" class="qr-mini" title="Scan to pair">
@@ -20,7 +20,7 @@
         </div>
         <div class="status waiting" id="pairing-status">
             <div class="status-dot"></div>
-            <span>Waiting for controller</span>
+            <span>No controller connected</span>
         </div>
     </div>
     {% endif %}
@@ -61,68 +61,70 @@
     <!-- Scoreboard View -->
     <div class="view scoreboard-view" id="view-scoreboard">
         <div class="tournament-title">
-            <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" height="80"
-                class="mb-3">
+            <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" class="ru-logo">
             <h1>{{ tournament.name }}</h1>
         </div>
         <div class="match-display" id="match-display">
             <div class="row align-items-center">
                 <div class="col-5 team-section team-1">
-                    <div class="team-name" id="team1-name">-</div>
-                    <div class="team-players" id="team1-players">-</div>
+                    <div class="team-name fit-name" id="team1-name">-</div>
+                    <div class="team-players" id="team1-players"></div>
                     <div class="score-display" id="team1-score">0</div>
                 </div>
                 <div class="col-2 text-center">
                     <div class="vs-badge">VS</div>
                 </div>
                 <div class="col-5 team-section team-2">
-                    <div class="team-name" id="team2-name">-</div>
-                    <div class="team-players" id="team2-players">-</div>
+                    <div class="team-name fit-name" id="team2-name">-</div>
+                    <div class="team-players" id="team2-players"></div>
                     <div class="score-display" id="team2-score">0</div>
                 </div>
             </div>
             <!-- Timer with progress bar -->
             <div class="timer-container">
                 <div class="timer-progress" id="timer-progress"></div>
-                <div class="timer-display" id="match-timer">2:30</div>
+                <div class="timer-display" id="match-timer">{{ '%d:%02d'|format((tournament.timer_duration or 150) // 60, (tournament.timer_duration or 150) % 60) }}</div>
             </div>
         </div>
     </div>
 
     <!-- Waiting View -->
     <div class="view waiting-view" id="view-waiting">
-        <div class="logo mb-4">
-            <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" height="180">
+        <div class="logo">
+            <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" class="ru-logo">
         </div>
-        <h1 class="display-3 mb-3" style="color: var(--ru-primary);">{{ tournament.name }}</h1>
-        <h2 class="display-6 text-muted mb-5" id="next-match-label">Next Match</h2>
+        <h1 class="waiting-title">{{ tournament.name }}</h1>
+        <h2 class="waiting-label" id="next-match-label">Next Match</h2>
 
         <!-- Next Match Preview -->
         <div class="next-match-preview" id="next-match-preview">
             <div class="next-team next-team-1">
-                <div class="next-team-name" id="next-team1-name">-</div>
-                <div class="next-team-players" id="next-team1-players">-</div>
+                <div class="next-team-name fit-name" id="next-team1-name">-</div>
+                <div class="next-team-players" id="next-team1-players"></div>
             </div>
             <div class="next-vs-badge">VS</div>
             <div class="next-team next-team-2">
-                <div class="next-team-name" id="next-team2-name">-</div>
-                <div class="next-team-players" id="next-team2-players">-</div>
+                <div class="next-team-name fit-name" id="next-team2-name">-</div>
+                <div class="next-team-players" id="next-team2-players"></div>
             </div>
         </div>
 
-        <div class="waiting-subtext mt-5" id="waiting-subtext">
+        <!-- Standings (round robin, Swiss, group stage) when nothing is being played -->
+        <div class="tv-standings" id="waiting-standings" style="display: none;"></div>
+
+        <div class="waiting-subtext" id="waiting-subtext">
             <i class="bi bi-hourglass-split me-2"></i>Get Ready!
         </div>
     </div>
 
     <!-- Match Winner Announcement View -->
     <div class="view match-winner-view" id="view-match-winner">
-        <div class="logo mb-4">
-            <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" height="120">
+        <div class="logo">
+            <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" class="ru-logo">
         </div>
         <div class="match-winner-label"><i class="bi bi-trophy-fill me-3"></i>Match Winner</div>
-        <div class="match-winner-name" id="match-winner-name">-</div>
-        <div class="match-winner-players" id="match-winner-players">-</div>
+        <div class="match-winner-name fit-name" id="match-winner-name">-</div>
+        <div class="match-winner-players" id="match-winner-players"></div>
 
         <div class="up-next-section" id="up-next-section">
             <div class="up-next-label"><i class="bi bi-arrow-right-circle me-2"></i>Up Next</div>
@@ -136,17 +138,19 @@
 
     <!-- Message View -->
     <div class="view message-view" id="view-message">
-        <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" height="150" class="mb-4">
+        <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" class="ru-logo">
         <div class="message-text" id="message-text">Welcome!</div>
     </div>
 
-    <!-- Winner View -->
+    <!-- Winner (champion) View -->
     <div class="view winner-view" id="view-winner">
         <div class="confetti" id="confetti"></div>
         <i class="bi bi-trophy-fill trophy"></i>
-        <div class="winner-name" id="winner-name">Champion!</div>
-        <div class="winner-players" id="winner-players">-</div>
-        <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" height="100" class="mt-4">
+        <div class="winner-label" id="winner-label">Champion</div>
+        <div class="winner-name fit-name" id="winner-name">Champion!</div>
+        <div class="winner-players" id="winner-players"></div>
+        <div class="tv-standings" id="winner-standings" style="display: none;"></div>
+        <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" class="ru-logo winner-logo">
     </div>
 
     <!-- Bracket View - using new optimized bracket display -->
@@ -157,7 +161,7 @@
 
     <!-- Countdown View -->
     <div class="view countdown-view" id="view-countdown">
-        <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" height="120" class="mb-4">
+        <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" class="ru-logo">
         <div id="countdown-number">3</div>
         <div class="countdown-label">Get Ready</div>
     </div>
@@ -168,6 +172,6 @@
 {% endblock %}
 
 {% block extra_js %}
-<script id="page-config" type="application/json">{{ { 'tournamentId': tournament.id, 'tvCode': (tv_session.code if tv_session else ""), 'timerDuration': tournament.timer_duration }|tojson }}</script>
+<script id="page-config" type="application/json">{{ { 'tournamentId': tournament.id, 'tvCode': (tv_session.code if tv_session else ""), 'timerDuration': tournament.timer_duration, 'format': tournament.format or 'single_elimination' }|tojson }}</script>
 <script src="{{ asset_url('js/live.js') }}"></script>
 {% endblock %}
