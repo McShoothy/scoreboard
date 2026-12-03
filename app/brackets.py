@@ -312,10 +312,13 @@ def withdrawn_team_ids(tournament_id):
 
 
 def forfeit_withdrawn(tournament_id, withdrawn=None):
-    """Complete every unfinished match in which exactly one team has withdrawn:
-    the opponent wins by forfeit (scores stay as they are). Repeats, since a
-    forfeit can move the opponent into another such match. Returns the
-    matches completed. Does not commit."""
+    """Complete every unfinished match with a withdrawn team: the opponent
+    wins by forfeit (scores stay as they are). When both teams withdrew,
+    nobody plays it: a group match is closed without a winner, and in a
+    bracket team 1 moves on (its next match is then forfeited in turn), so
+    such a match never becomes the live match. Repeats, since a forfeit can
+    move a team into another such match. Returns the matches completed.
+    Does not commit."""
     withdrawn = withdrawn_team_ids(tournament_id) if withdrawn is None else set(withdrawn)
     done = []
     if not withdrawn:
@@ -326,13 +329,16 @@ def forfeit_withdrawn(tournament_id, withdrawn=None):
                                     Match.is_completed == False,  # noqa: E712
                                     Match.team1_id.isnot(None),
                                     Match.team2_id.isnot(None)).all():
-            out = [t for t in (m.team1_id, m.team2_id) if t in withdrawn]
-            if len(out) == 1:
+            if m.team1_id in withdrawn or m.team2_id in withdrawn:
                 target = m
                 break
         if target is None:
             break
-        opponent = target.team2_id if target.team1_id in withdrawn else target.team1_id
+        both = target.team1_id in withdrawn and target.team2_id in withdrawn
+        if both:
+            opponent = target.team1_id if target.match_type in ELIMINATION_TYPES else None
+        else:
+            opponent = target.team2_id if target.team1_id in withdrawn else target.team1_id
         target.winner_id = opponent
         target.is_completed = True
         target.completed_at = utc_now()
@@ -346,11 +352,18 @@ def forfeit_withdrawn(tournament_id, withdrawn=None):
         _handle_grand_final(target)
         db.session.flush()
         from app import audit
-        audit.record('match.forfeit',
-                     f'{_team_label(opponent)} wins by forfeit ({_team_label(target.loser_id)} '
-                     f'withdrew): {_match_label(target)}',
+        if both:
+            summary = (f'Not played: both {_team_label(target.team1_id)} and '
+                       f'{_team_label(target.team2_id)} withdrew: {_match_label(target)}')
+            withdrawn_ids = [target.team1_id, target.team2_id]
+        else:
+            summary = (f'{_team_label(opponent)} wins by forfeit ({_team_label(target.loser_id)} '
+                       f'withdrew): {_match_label(target)}')
+            withdrawn_ids = [target.loser_id]
+        audit.record('match.forfeit', summary,
                      tournament_id=tournament_id, match_id=target.id,
-                     details={'winner_id': opponent, 'withdrawn_team_id': target.loser_id,
+                     details={'winner_id': opponent, 'withdrawn_team_id': withdrawn_ids[0],
+                              'withdrawn_team_ids': withdrawn_ids,
                               'team1_score': target.team1_score, 'team2_score': target.team2_score})
         resolve_byes(tournament_id)
         db.session.flush()
@@ -499,8 +512,8 @@ def _undo_plan(match, allow_paired_swiss=False):
             .order_by(Match.round_number).first()
         if later:
             return (f'Swiss round {later.round_number} has already been paired. Ask an admin to '
-                    f'correct this result in Admin > tournament > edit match (Reset, then '
-                    f'Complete with the right winner). Pairings already made stay as they are.'), plan
+                    f'correct this result in Admin > tournament > edit match (pick the right '
+                    f'winner and press Complete). Pairings already made stay as they are.'), plan
     if fmt == 'round_robin_playoffs' and match.match_type == 'group':
         seeded = (tournament.current_phase in ('playoffs', 'completed')) or Match.query.filter(
             Match.tournament_id == match.tournament_id,

@@ -14,7 +14,8 @@ import pytest
 from app import db, socketio
 from app.blueprints import socket_events
 from app.brackets import (
-    calculate_standings, complete_match_with_winner, create_next_swiss_round, generate_bracket,
+    calculate_standings, complete_match_with_winner, create_next_swiss_round, forfeit_withdrawn,
+    generate_bracket,
     set_next_current_match, upcoming_match, withdrawn_team_ids,
 )
 from app.models import AuditLog, DisplayState, Match, Team, Tournament, TVSession, utc_now
@@ -450,6 +451,28 @@ class TestAdminEditor:
             assert db.session.get(Match, mid).winner_id == t2
             assert DisplayState.for_tournament(tid).timer_started_at is not None
 
+    def test_correcting_another_match_shows_no_winner_screen(self, app, authenticated_client):
+        # Monitors stop their clock and show a winner on any match_complete,
+        # so a correction of a non-live match must not send one
+        tid, ids, mid, t1, t2 = self._finished(app)
+        tv = ipad(app, authenticated_client, tid)
+        edit(authenticated_client, mid, winner_id=t2, team1_score=1, team2_score=3,
+             action='mark_complete')
+        events = [e['name'] for e in tv.get_received()]
+        assert 'match_complete' not in events and 'bracket_update' in events
+        with app.app_context():
+            assert db.session.get(Match, mid).winner_id == t2
+
+    def test_completing_the_live_match_announces_it(self, app, authenticated_client):
+        with app.app_context():
+            tid, _ = make('round_robin', 4)
+            m = current(tid)
+            mid, t1 = m.id, m.team1_id
+        tv = ipad(app, authenticated_client, tid)
+        edit(authenticated_client, mid, winner_id=t1, team1_score=2, team2_score=0,
+             action='mark_complete')
+        assert [d['match_id'] for d in received(tv, 'match_complete')] == [mid]
+
     def test_stale_finished_current_match_heals(self, app):
         with app.app_context():
             tid, _ = make('round_robin', 4)
@@ -573,6 +596,19 @@ class TestStandingsAndPlayoffs:
             db.session.commit()
             assert nxt.group_name == 'Semifinal 2'
 
+    def test_forced_advance_stops_the_left_out_matchs_clock(self, app, authenticated_client):
+        tid, _ = self._rrp(app)
+        tv = ipad(app, authenticated_client, tid)
+        assert tv.emit('start_countdown', {'tournament_id': tid}, callback=True)['ok']
+        tv.get_received()
+        authenticated_client.post(f'/admin/tournaments/{tid}/advance-to-playoffs',
+                                  data={'force': '1', 'confirm_tie': '1'})
+        with app.app_context():
+            assert current(tid).group_name == 'Semifinal 1'
+            assert DisplayState.for_tournament(tid).timer_started_at is None
+        updates = received(tv, 'display_update')
+        assert updates and updates[-1]['timer_started_at'] is None
+
     def test_tie_at_the_cut_needs_confirmation(self, app, authenticated_client):
         tid, _ = self._rrp(app)
         with app.app_context():
@@ -645,6 +681,52 @@ class TestWithdraw:
             r2 = [t for x in Match.query.filter_by(tournament_id=tid, round_number=2)
                   for t in (x.team1_id, x.team2_id) if t]
             assert out not in r2 and len(r2) == 4
+
+    def test_withdrawing_both_teams_of_a_match(self, app, authenticated_client):
+        # Two withdrawn teams never become the live match: a group match is
+        # closed without a winner, a bracket match passes team 1 on (and is
+        # forfeited again there)
+        with app.app_context():
+            tid, ids = make('round_robin', 4)
+            m = Match.query.filter(Match.tournament_id == tid, Match.team1_id.in_(ids[:2]),
+                                   Match.team2_id.in_(ids[:2])).one()
+            forfeit_withdrawn(tid, withdrawn=ids[:2])
+            set_next_current_match(tid)
+            db.session.commit()
+            assert m.is_completed and m.winner_id is None
+            cur = current(tid)
+            assert cur is None or not ({cur.team1_id, cur.team2_id} & set(ids[:2]))
+            s = {e['team_id']: e for e in calculate_standings(tid)}
+            assert s[ids[0]]['wins'] + s[ids[1]]['wins'] == 0
+
+        with app.app_context():
+            tid, ids = make('double_elimination', 4)
+            firsts = Match.query.filter_by(tournament_id=tid, round_number=1).all()
+            out = [m.team1_id for m in firsts]  # one team from each first-round match
+        for t in out:
+            authenticated_client.post(f'/admin/tournament/{tid}/team/{t}/withdraw')
+        with app.app_context():
+            for m in Match.query.filter_by(tournament_id=tid, is_completed=False).all():
+                assert not (m.team1_id in out and m.team2_id in out)
+            cur = current(tid)
+            assert cur is not None and not ({cur.team1_id, cur.team2_id} & set(out))
+
+    def test_withdraw_of_a_team_not_playing_now_leaves_the_live_match_alone(
+            self, app, authenticated_client):
+        with app.app_context():
+            tid, ids = make('round_robin', 4)
+            live = current(tid)
+            out = next(t for t in ids if t not in (live.team1_id, live.team2_id))
+            live_id = live.id
+        tv = ipad(app, authenticated_client, tid)
+        tv.emit('start_countdown', {'tournament_id': tid}, callback=True)
+        tv.get_received()
+        authenticated_client.post(f'/admin/tournament/{tid}/team/{out}/withdraw')
+        events = [e['name'] for e in tv.get_received()]
+        assert 'match_complete' not in events and 'bracket_update' in events
+        with app.app_context():
+            assert current(tid).id == live_id
+            assert DisplayState.for_tournament(tid).timer_started_at is not None
 
     def test_reinstate(self, app, authenticated_client):
         with app.app_context():

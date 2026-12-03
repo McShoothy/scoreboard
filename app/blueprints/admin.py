@@ -323,12 +323,21 @@ def advance_to_playoffs(tournament_id):
               'order shown on the tournament page.', 'error')
         return back
 
+    # Fetched (or created and committed) before anything changes
+    state = DisplayState.for_tournament(tournament_id)
+    current_before = _current_snapshot(tournament_id)
     ok, error = seed_playoffs(tournament_id)
     if not ok:
         flash(error, 'error')
         return back
 
     tournament.current_phase = 'playoffs'
+    db.session.flush()
+    # A group match left out mid-game: its clock must not run on the semifinal
+    clock_stopped = bool(state.timer_started_at) and _current_snapshot(tournament_id) != current_before
+    if clock_stopped:
+        state.clear_timer()
+        state.match_id = None
     semis = Match.query.filter_by(tournament_id=tournament_id, match_type='bracket') \
         .filter(Match.round_number >= PLAYOFF_ROUND).order_by(Match.match_number).all()
     audit.record('playoffs.seed',
@@ -345,6 +354,8 @@ def advance_to_playoffs(tournament_id):
     current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
     if current:
         emit_current_match_changed(current)
+    if clock_stopped:
+        emit_display_update(state)
     flash('Playoffs seeded: ' + '; '.join(audit.match_teams(m) for m in semis if m.team1_id)
           + (f'. {unfinished} unfinished group matches were left out and will not be played.'
              if unfinished else ''), 'success')
@@ -510,6 +521,8 @@ def edit_match(match_id):
         match.team1_score, match.team2_score = scores['team1_score'], scores['team2_score']
 
     next_current = None
+    # The live match when the editor was opened (None: nothing was live)
+    is_live = current_before is not None and current_before[0] == match.id
     if action == 'mark_complete':
         winner_id = winner_choice
         if winner_id is None or winner_id not in (match.team1_id, match.team2_id) \
@@ -518,7 +531,6 @@ def edit_match(match_id):
         # Same path as a normal result: advances winner/loser, resolves byes,
         # picks the next current match. The live clock only stops when this
         # was the live match.
-        is_live = current_before is not None and current_before[0] == match.id
         try:
             next_current = complete_match_with_winner(match, winner_id,
                                                       stop_clock=is_live or current_before is None)
@@ -548,9 +560,12 @@ def edit_match(match_id):
 
     # Tell the monitors and iPads (the edit may also have changed who plays
     # the live match, e.g. a corrected earlier result)
-    if action == 'mark_complete':
+    if action == 'mark_complete' and (is_live or current_before is None):
         emit_match_complete(match, next_current, source='admin')
     else:
+        # A correction of another match: the monitors must not stop the live
+        # match's clock or show a winner screen over it (they act on any
+        # match_complete), so only the bracket and scores are refreshed
         emit_score_update(match, source='admin')
         emit_bracket_update(match.tournament_id)
     current = Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).first()
@@ -624,8 +639,12 @@ def withdraw_team(tournament_id, team_id):
         display_changed = True
     db.session.commit()
 
+    # Only the live match's forfeit is announced as a result (monitors stop
+    # the clock and show the winner on any match_complete); the rest only
+    # refresh the bracket
     for m in forfeited:
-        emit_match_complete(m, next_current, source='admin', forfeit=True)
+        if live_forfeited and m.id == current_before[0]:
+            emit_match_complete(m, next_current, source='admin', forfeit=True)
     emit_bracket_update(tournament_id)
     if next_current and current_after != current_before:
         emit_current_match_changed(next_current)
