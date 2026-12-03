@@ -9,12 +9,11 @@ from app import db, socketio
 from app.models import Match, Tournament, Team, DisplayState, TVSession, as_utc, utc_now
 from app.utils import sanitize_text, sanitize_message, generate_theme_css, THEMES, json_body, parse_id
 from app.registration import register_team
-from app.utils import parse_score
 from app.brackets import (complete_match_with_winner, MatchAlreadyCompleted, find_last_result,
                           undo_blocker, undo_match_result, ResultAlreadyUndone, BracketChanged)
 from app.realtime import (emit_score_update, emit_match_complete, emit_current_match_changed,
                           emit_display_update, emit_bracket_update, display_payload, match_summary)
-from app import audit, presence
+from app import audit, presence, scoring
 from app.blueprints.auth import login_required, api_login_required, admin_or_tv_required
 
 logger = logging.getLogger(__name__)
@@ -35,23 +34,17 @@ def get_match(match_id):
 @api.route('/match/<int:match_id>/score', methods=['POST'])
 @api_login_required
 def update_score(match_id):
-    """Update match score."""
-    match = db.get_or_404(Match, match_id)
-    data = json_body()
-    before = (match.team1_score, match.team2_score)
-    
-    try:
-        for key in ('team1_score', 'team2_score'):
-            if key in data:
-                setattr(match, key, parse_score(data[key]))
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
-    
-    audit.record_score(match, before)
-    db.session.commit()
-    emit_score_update(match)
-    
-    return jsonify(match.to_dict())
+    """Change the current match's score: {"team1_delta": 1} (deltas, applied
+    atomically) or the legacy {"team1_score": 5}. A finished match (409
+    'completed'), a match that is not current (409 'not_current'), a missing
+    match (404) or bad input (400 'invalid') is refused as
+    {ok: false, code, error}; the admin match editor corrects results."""
+    match, changed, refused = scoring.change_score(match_id, json_body())
+    if refused:
+        return jsonify(refused), scoring.HTTP_STATUS.get(refused['code'], 400)
+    if changed:
+        emit_score_update(match)
+    return jsonify({**match.to_dict(), **scoring.ack(match)})
 
 
 @api.route('/match/<int:match_id>/swap-teams', methods=['POST'])
@@ -131,16 +124,25 @@ def set_current_match(match_id):
     if not (match.team1_id and match.team2_id):
         return jsonify({'error': 'Match does not have two teams yet'}), 400
     
+    # Fetched (or created and committed) before anything changes
+    state = DisplayState.for_tournament(match.tournament_id)
     previous = Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).first()
     Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).update({'is_current': False})
     match.is_current = True
+    switched = previous is None or previous.id != match.id
+    if switched:
+        # The clock belonged to the previous match: stop it on every screen
+        state.clear_timer()
+        state.match_id = match.id
     audit.record('match.set_current', f'Current match: {audit.match_teams(match)}',
                  tournament_id=match.tournament_id, match_id=match.id,
                  details={'previous_match_id': previous.id if previous else None})
     db.session.commit()
-    
+
     emit_current_match_changed(match)
-    
+    if switched:
+        emit_display_update(state)
+
     return jsonify(match.to_dict())
 
 
@@ -276,55 +278,31 @@ def get_bracket(tournament_id):
 @api.route('/tournament/<int:tournament_id>/next-match', methods=['GET'])
 @admin_or_tv_required
 def get_next_match(tournament_id):
-    """Get the next upcoming match, prioritizing team continuity."""
+    """What the monitors' 'Next match' (waiting) screen shows: the current
+    match if there is one, else the match that will be played next, in the
+    order the bracket really plays them. 'upcoming' is the match after the
+    current one (the monitors' 'Playing next'), or null when that still
+    depends on the current match's result."""
     db.get_or_404(Tournament, tournament_id)
-    
-    # 1. Find all playable matches
-    playable_matches = Match.query.filter(
-        Match.tournament_id == tournament_id,
-        Match.is_completed == False,
-        Match.is_current == False,
-        Match.team1_id.isnot(None),
-        Match.team2_id.isnot(None)
-    ).order_by(Match.round_number, Match.match_number).all()
-    
-    if not playable_matches:
-        return jsonify({'next_match': None})
-        
-    # 2. Identify teams currently "on the field" (from last completed match)
-    last_completed = Match.query.filter_by(
-        tournament_id=tournament_id, 
-        is_completed=True
-    ).order_by(Match.id.desc()).first()
-    
-    teams_on_field = set()
-    if last_completed:
-        if last_completed.team1_id: teams_on_field.add(last_completed.team1_id)
-        if last_completed.team2_id: teams_on_field.add(last_completed.team2_id)
-    
-    # 3. Sort matches: Priority to those containing a team on the field
-    # We use python's sort which is stable. 
-    # Primary key: 0 if has team on field, 1 if not (so continuity comes first)
-    # Secondary key: round number (already sorted by query)
-    # Tertiary key: match number (already sorted by query)
-    
-    def priority_sort_key(match):
-        has_continuity = (match.team1_id in teams_on_field) or (match.team2_id in teams_on_field)
-        return 0 if has_continuity else 1
-        
-    playable_matches.sort(key=priority_sort_key)
-    
-    next_match = playable_matches[0]
-    
+    from app.brackets import upcoming_match
+
+    def summary(m, **extra):
+        if m is None:
+            return None
+        return {'id': m.id, 'round_number': m.round_number, 'match_number': m.match_number,
+                'round_label': match_summary(m)['round_label'],
+                'team1': m.team1.to_dict() if m.team1 else None,
+                'team2': m.team2.to_dict() if m.team2 else None,
+                'is_continuity': False, **extra}
+
+    current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
+    if current is not None and current.is_completed:
+        current = None
+    upcoming = upcoming_match(tournament_id, current)
+    shown = current or upcoming
     return jsonify({
-        'next_match': {
-            'id': next_match.id,
-            'round_number': next_match.round_number,
-            'match_number': next_match.match_number,
-            'team1': next_match.team1.to_dict() if next_match.team1 else None,
-            'team2': next_match.team2.to_dict() if next_match.team2 else None,
-            'is_continuity': (priority_sort_key(next_match) == 0)
-        }
+        'next_match': summary(shown, is_current=current is not None),
+        'upcoming': summary(upcoming) if current is not None else None,
     })
 
 
@@ -541,11 +519,14 @@ def pair_tv_api():
 @api.route('/tv/pair-all', methods=['POST'])
 @login_required
 def pair_all_tvs_api():
-    """Pair with all active TVs."""
-    tv_sessions = TVSession.query.filter_by(is_active=True).all()
+    """Pair with all TVs that are on right now (connected, or heartbeat
+    within 2 minutes); long-gone screens are left out."""
+    online = _online_tv_codes()
+    tv_sessions = [tv for tv in TVSession.query.filter_by(is_active=True).all()
+                   if _seen_recently(tv, online)]
     
     if not tv_sessions:
-        return jsonify({'success': False, 'error': 'No active TVs found'}), 404
+        return jsonify({'success': False, 'error': 'No TVs are on right now. Open /display on each TV first.'}), 404
     
     paired_codes = []
     for tv_session in tv_sessions:
@@ -587,35 +568,60 @@ def unpair_tv_api():
     return jsonify({'success': True})
 
 
+def _online_tv_codes():
+    """Codes of the TV pages connected right now (app.presence)."""
+    try:
+        return {tv.get('tv_code') for tv in presence.live_tvs() if tv.get('tv_code')}
+    except Exception:  # noqa: BLE001 - presence never breaks an API call
+        logger.exception('Could not read live TVs')
+        return set()
+
+
+def _seen_recently(tv, online_codes):
+    """Connected now, or heartbeat within the last 2 minutes."""
+    if tv.code in online_codes:
+        return True
+    return bool(tv.last_seen and as_utc(tv.last_seen) > utc_now() - timedelta(minutes=2))
+
+
 @api.route('/tv/validate', methods=['POST'])
 @login_required
 def validate_tv_codes():
-    """Validate TV codes."""
+    """Which of an iPad's TV codes are still alive ('active'/'inactive').
+    With tournament_id, codes whose TV now follows ANOTHER tournament are
+    listed in 'moved' ({code: tournament name} in 'moved_to'), so that
+    iPad drops them instead of showing them as connected."""
     data = json_body()
     codes = data.get('codes', [])
+    if not isinstance(codes, list):
+        codes = []
+    tournament_id = _tournament_arg(data.get('tournament_id'))
     
     if not codes:
-        return jsonify({'active': [], 'inactive': []})
+        return jsonify({'active': [], 'inactive': [], 'moved': [], 'moved_to': {}})
     
-    stale_threshold = utc_now() - timedelta(minutes=2)
-    
-    active = []
-    inactive = []
-    
+    online = _online_tv_codes()
+    active, inactive, moved, moved_to = [], [], [], {}
     for code in codes:
-        tv = TVSession.query.filter_by(code=str(code).upper(), is_active=True).first()
-        if tv and tv.last_seen and as_utc(tv.last_seen) > stale_threshold:
+        tv = TVSession.query.filter_by(code=str(code).upper()[:6], is_active=True).first()
+        if tournament_id is not None and tv and tv.tournament_id is not None \
+                and tv.tournament_id != tournament_id:
+            moved.append(code)
+            moved_to[str(code)] = tv.tournament.name if tv.tournament else None
+        elif tv and _seen_recently(tv, online):
             active.append(code)
         else:
             inactive.append(code)
     
-    return jsonify({'active': active, 'inactive': inactive})
+    return jsonify({'active': active, 'inactive': inactive, 'moved': moved, 'moved_to': moved_to})
 
 
 @api.route('/tv/sessions')
 @login_required
 def get_tv_sessions():
-    """Get all active TV sessions."""
+    """TV sessions seen in the last 30 minutes (with ?tournament_id=, only
+    those following that tournament or no tournament). 'online' is true only
+    while a TV page with that code is connected right now."""
     cutoff_time = datetime.now(timezone.utc) - timedelta(minutes=30)
     query = TVSession.query.filter(
         TVSession.is_active == True,  # noqa: E712
@@ -625,8 +631,8 @@ def get_tv_sessions():
     if tournament_id is not None:
         # Don't grab monitors that are showing another tournament
         query = query.filter((TVSession.tournament_id == tournament_id) | TVSession.tournament_id.is_(None))
-    sessions = query.all()
-    return jsonify([s.to_dict() for s in sessions])
+    online = _online_tv_codes()
+    return jsonify([{**s.to_dict(), 'online': s.code in online} for s in query.all()])
 
 
 @api.route('/tv/<code>/state', methods=['GET'])
@@ -673,6 +679,17 @@ def control_tv(code):
         if error:
             return error
         before = tv_session.tournament_id
+        if before is not None and before != tournament_id and data.get('force') is not True:
+            # Showing another tournament: never take a screen away silently
+            showing = db.session.get(Tournament, before)
+            showing_name = showing.name if showing else f'tournament {before}'
+            return jsonify({
+                'error': f'TV {tv_session.code} is showing {showing_name}. '
+                         f'Move it to this tournament?',
+                'code': 'tv_in_use',
+                'current_tournament_id': before,
+                'current_tournament_name': showing.name if showing else None,
+            }), 409
         tv_session.tournament_id = tournament_id
         if before != tournament_id:
             tournament = db.session.get(Tournament, tournament_id)

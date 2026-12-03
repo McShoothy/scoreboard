@@ -77,19 +77,31 @@ class TestMonitorPermissions:
 
 class TestWinnerPending:
     def _setup(self, app, client):
+        from datetime import timedelta
+        from app.models import utc_now
         with app.app_context():
             tid, _ = _make(4)
             m = _current(tid)
             m.team1_score = 3
+            # The match clock has run out (winner prompts need that)
+            state = DisplayState.for_tournament(tid)
+            state.timer_started_at = utc_now() - timedelta(seconds=100)
+            state.timer_duration = 90
             db.session.commit()
             info = (tid, m.id, m.team1_id)
         client.get(f'/display/live/{tid}')
         return info
 
+    def _ipad(self, app, tid):
+        ipad = socketio.test_client(app)
+        ipad.emit('join_tournament', {'tournament_id': tid})
+        ipad.get_received()
+        return ipad
+
     def test_monitor_can_send_winner_pending(self, app, client):
         tid, mid, t1 = self._setup(app, client)
         tv = socketio.test_client(app, flask_test_client=client)
-        ipad = socketio.test_client(app)
+        ipad = self._ipad(app, tid)
         tv.emit('winner_pending', {'match_id': mid, 'winner_id': t1, 'team1_score': 99,
                                    'team2_score': 0, 'winner_name': 'spoof'})
         got = [e['args'][0] for e in ipad.get_received() if e['name'] == 'winner_pending']
@@ -100,7 +112,7 @@ class TestWinnerPending:
     def test_random_visitor_without_tv_session_ignored(self, app, client):
         tid, mid, t1 = self._setup(app, client)
         stranger = socketio.test_client(app)
-        ipad = socketio.test_client(app)
+        ipad = self._ipad(app, tid)
         stranger.emit('winner_pending', {'match_id': mid, 'winner_id': t1})
         assert not [e for e in ipad.get_received() if e['name'] == 'winner_pending']
 
@@ -111,12 +123,14 @@ class TestWinnerPending:
         tv.emit('winner_pending', payload)
         assert tv.is_connected()
 
-    def test_wrong_winner_ignored(self, app, client):
+    def test_monitor_winner_id_is_ignored(self, app, client):
+        # The winner is whoever leads in the database, whatever the monitor says
         tid, mid, t1 = self._setup(app, client)
         tv = socketio.test_client(app, flask_test_client=client)
-        ipad = socketio.test_client(app)
+        ipad = self._ipad(app, tid)
         tv.emit('winner_pending', {'match_id': mid, 'winner_id': 424242})
-        assert not [e for e in ipad.get_received() if e['name'] == 'winner_pending']
+        got = [e['args'][0] for e in ipad.get_received() if e['name'] == 'winner_pending']
+        assert len(got) == 1 and got[0]['winner_id'] == t1
 
 
 # ------------------------------------------------- server-side match clock

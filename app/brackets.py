@@ -137,17 +137,46 @@ def _play_order_key(match):
     return (key, match.match_number, match.id)
 
 
-def set_next_current_match(tournament_id):
-    """Ensure exactly one playable match is current; return it (or None)."""
-    current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
-    if current:
-        return current
-    playable = Match.query.filter(
+def _is_playable(match):
+    return bool(not match.is_completed and match.team1_id and match.team2_id)
+
+
+def _playable_matches(tournament_id, exclude_current=False):
+    """Unfinished matches with both teams, minus group matches left over once
+    a round robin + playoffs tournament has moved on to its playoffs."""
+    query = Match.query.filter(
         Match.tournament_id == tournament_id,
         Match.is_completed == False,  # noqa: E712
         Match.team1_id.isnot(None),
         Match.team2_id.isnot(None),
-    ).all()
+    )
+    if exclude_current:
+        query = query.filter(Match.is_current == False)  # noqa: E712
+    playable = query.all()
+    if playable:
+        from app.models import Tournament
+        tournament = db.session.get(Tournament, tournament_id)
+        if tournament and tournament.format == 'round_robin_playoffs' \
+                and tournament.current_phase in ('playoffs', 'completed'):
+            playable = [m for m in playable if m.match_type != 'group']
+    return playable
+
+
+def set_next_current_match(tournament_id):
+    """Ensure exactly one playable match is current; return it (or None).
+
+    A match flagged current that can't be played (already finished, or a team
+    slot is empty) loses the flag, so a stale flag never blocks the bracket."""
+    keep = None
+    for match in Match.query.filter_by(tournament_id=tournament_id, is_current=True) \
+            .order_by(Match.id).all():
+        if keep is None and _is_playable(match):
+            keep = match
+        else:
+            match.is_current = False
+    if keep:
+        return keep
+    playable = _playable_matches(tournament_id)
     if not playable:
         return None
     nxt = min(playable, key=_play_order_key)
@@ -155,13 +184,38 @@ def set_next_current_match(tournament_id):
     return nxt
 
 
+def upcoming_match(tournament_id, current=None):
+    """The match that will be played after `current`, in the same order
+    set_next_current_match() picks matches. None when nothing is left, or when
+    the next match to play is still waiting for `current`'s result (its winner
+    or loser goes there), so screens never advertise the wrong match."""
+    if current is None:
+        current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
+    playable = [m for m in _playable_matches(tournament_id, exclude_current=True)
+                if current is None or m.id != current.id]
+    candidate = min(playable, key=_play_order_key) if playable else None
+    if current is not None:
+        for fed_id in (current.next_match_id, current.loser_next_match_id):
+            fed = db.session.get(Match, fed_id) if fed_id else None
+            if fed is None or fed.is_completed or fed.match_type == 'finals_reset':
+                continue
+            if candidate is None or _play_order_key(fed) < _play_order_key(candidate):
+                return None
+    return candidate
+
+
 class MatchAlreadyCompleted(Exception):
     """Another request finished this match first."""
 
 
-def complete_match_with_winner(match, winner_id):
+def complete_match_with_winner(match, winner_id, stop_clock=True):
     """Finish a match: record the winner, route winner/loser onward, resolve
     resulting byes and pick the next current match. Does not commit.
+
+    The tournament's match clock stops (stop_clock=False keeps it running:
+    a forfeit of some other match must not stop the live match's clock).
+    Matches a withdrawn team would now have to play are forfeited, and a
+    tournament whose last match is decided is marked completed.
 
     The completion is claimed with a conditional UPDATE, so if two requests
     (say the iPad and the robot API) finish the same match at the same moment,
@@ -190,13 +244,118 @@ def complete_match_with_winner(match, winner_id):
     match.completed_at = utc_now()
     advance_winner(match)
     _handle_grand_final(match)
-    from app.models import DisplayState  # the match clock stops with the match
-    DisplayState.query.filter_by(tournament_id=match.tournament_id).update(
-        {'timer_started_at': None, 'timer_duration': None}, synchronize_session='fetch')
+    if stop_clock:
+        from app.models import DisplayState  # the match clock stops with the match
+        DisplayState.query.filter_by(tournament_id=match.tournament_id).update(
+            {'timer_started_at': None, 'timer_duration': None}, synchronize_session='fetch')
     db.session.flush()
     resolve_byes(match.tournament_id)
     db.session.flush()
-    return set_next_current_match(match.tournament_id)
+    forfeit_withdrawn(match.tournament_id)
+    nxt = set_next_current_match(match.tournament_id)
+    mark_finished_if_done(match.tournament_id)
+    return nxt
+
+
+# ==================== Tournament finished ====================
+
+def tournament_is_finished(tournament_id):
+    """True once every match that decides the tournament is played: the final
+    (round robin + playoffs), or every match (elimination, round robin).
+    Swiss never finishes on its own: an admin can always pair another round."""
+    from app.models import Tournament
+    tournament = db.session.get(Tournament, tournament_id)
+    if not tournament or tournament.format == 'swiss':
+        return False
+    matches = Match.query.filter_by(tournament_id=tournament_id).all()
+    if not matches:
+        return False
+    if tournament.format == 'round_robin_playoffs':
+        finals = [m for m in matches if m.round_number > PLAYOFF_ROUND]
+        return bool(finals) and all(m.is_completed for m in finals)
+    return all(m.is_completed for m in matches)
+
+
+def mark_finished_if_done(tournament_id):
+    """Set status/phase 'completed' when the last deciding match is done
+    (_reopen_tournament() undoes it when a result is undone)."""
+    from app.models import Tournament
+    tournament = db.session.get(Tournament, tournament_id)
+    if tournament and tournament.status != 'completed' and tournament_is_finished(tournament_id):
+        tournament.status = 'completed'
+        tournament.current_phase = 'completed'
+        return True
+    return False
+
+
+# ==================== Withdrawn teams ====================
+
+def withdrawn_team_ids(tournament_id):
+    """Teams withdrawn from this tournament (admin 'Withdraw' and not
+    reinstated since). Kept in the audit log, so no schema change is needed."""
+    from app.models import AuditLog
+    rows = (AuditLog.query
+            .filter(AuditLog.tournament_id == tournament_id,
+                    AuditLog.action.in_(('team.withdraw', 'team.reinstate')))
+            .order_by(AuditLog.id).all())
+    withdrawn = set()
+    for row in rows:
+        details = row.details_dict() or {}
+        team_id = details.get('team_id') if isinstance(details, dict) else None
+        if not isinstance(team_id, int):
+            continue
+        if row.action == 'team.withdraw':
+            withdrawn.add(team_id)
+        else:
+            withdrawn.discard(team_id)
+    return withdrawn
+
+
+def forfeit_withdrawn(tournament_id, withdrawn=None):
+    """Complete every unfinished match in which exactly one team has withdrawn:
+    the opponent wins by forfeit (scores stay as they are). Repeats, since a
+    forfeit can move the opponent into another such match. Returns the
+    matches completed. Does not commit."""
+    withdrawn = withdrawn_team_ids(tournament_id) if withdrawn is None else set(withdrawn)
+    done = []
+    if not withdrawn:
+        return done
+    for _ in range(1000):  # a bracket never needs anywhere near this many passes
+        target = None
+        for m in Match.query.filter(Match.tournament_id == tournament_id,
+                                    Match.is_completed == False,  # noqa: E712
+                                    Match.team1_id.isnot(None),
+                                    Match.team2_id.isnot(None)).all():
+            out = [t for t in (m.team1_id, m.team2_id) if t in withdrawn]
+            if len(out) == 1:
+                target = m
+                break
+        if target is None:
+            break
+        opponent = target.team2_id if target.team1_id in withdrawn else target.team1_id
+        target.winner_id = opponent
+        target.is_completed = True
+        target.completed_at = utc_now()
+        was_current = target.is_current
+        target.is_current = False
+        if was_current:
+            from app.models import DisplayState
+            DisplayState.query.filter_by(tournament_id=tournament_id).update(
+                {'timer_started_at': None, 'timer_duration': None}, synchronize_session='fetch')
+        advance_winner(target)
+        _handle_grand_final(target)
+        db.session.flush()
+        from app import audit
+        audit.record('match.forfeit',
+                     f'{_team_label(opponent)} wins by forfeit ({_team_label(target.loser_id)} '
+                     f'withdrew): {_match_label(target)}',
+                     tournament_id=tournament_id, match_id=target.id,
+                     details={'winner_id': opponent, 'withdrawn_team_id': target.loser_id,
+                              'team1_score': target.team1_score, 'team2_score': target.team2_score})
+        resolve_byes(tournament_id)
+        db.session.flush()
+        done.append(target)
+    return done
 
 
 class ResultAlreadyUndone(Exception):
@@ -242,6 +401,15 @@ def _match_label(match):
     if len(teams) == 2:
         name += f' ({teams[0]} vs {teams[1]})'
     return name
+
+
+def match_label(match):
+    """'Semifinal 2 (A vs B)', 'Swiss Round 1, match 3 (A vs B)',
+    'Round Robin round 2, match 1 (A vs B)'."""
+    label = _match_label(match)
+    if match.group_name in ('Round Robin', 'Group Stage'):
+        label = label.replace(match.group_name, f'{match.group_name} round {match.round_number}', 1)
+    return label
 
 
 def _untouched_since_undo(target):
@@ -304,13 +472,13 @@ def _plan_undo(match, plan):
     return None
 
 
-def undo_blocker(match):
+def undo_blocker(match, allow_paired_swiss=False):
     """Why this match's result can't be undone right now (None if it can).
     Never changes anything."""
-    return _undo_plan(match)[0]
+    return _undo_plan(match, allow_paired_swiss)[0]
 
 
-def _undo_plan(match):
+def _undo_plan(match, allow_paired_swiss=False):
     plan = {'pulls': [], 'reopen': [], 'resets': [], 'clear_scores': set()}
     if not (match.is_completed and match.winner_id):
         return None, plan
@@ -322,22 +490,27 @@ def _undo_plan(match):
     from app.models import Tournament
     tournament = db.session.get(Tournament, match.tournament_id)
     fmt = tournament.format if tournament else None
-    if fmt == 'swiss':
+    if fmt == 'swiss' and not allow_paired_swiss:
+        # Nothing in a later round depends on this result except its pairing,
+        # which stays. Only an admin may correct it (the iPad undo must not
+        # jump the screens back to an old round in the middle of a round).
         later = Match.query.filter(Match.tournament_id == match.tournament_id,
                                    Match.round_number > match.round_number) \
             .order_by(Match.round_number).first()
         if later:
-            return (f'Swiss round {later.round_number} has already been paired from this result, '
-                    f'so it can no longer be undone'), plan
+            return (f'Swiss round {later.round_number} has already been paired. Ask an admin to '
+                    f'correct this result in Admin > tournament > edit match (Reset, then '
+                    f'Complete with the right winner). Pairings already made stay as they are.'), plan
     if fmt == 'round_robin_playoffs' and match.match_type == 'group':
-        seeded = (tournament.current_phase == 'playoffs') or Match.query.filter(
+        seeded = (tournament.current_phase in ('playoffs', 'completed')) or Match.query.filter(
             Match.tournament_id == match.tournament_id,
             Match.round_number >= PLAYOFF_ROUND,
             (Match.team1_id.isnot(None)) | (Match.team2_id.isnot(None)),
         ).first() is not None
         if seeded:
-            return ('The playoffs have already been seeded from the group standings, '
-                    'so group results can no longer be undone'), plan
+            return ('The playoffs have already been seeded from the group standings, so group results '
+                    'are locked. To change who plays a semifinal, edit that semifinal\'s teams '
+                    'in the admin match editor.'), plan
     return _plan_undo(match, plan), plan
 
 
@@ -384,7 +557,7 @@ def _guarded_set(target, **values):
         setattr(target, name, value)
 
 
-def undo_match_result(match, keep_scores=False, claim=False):
+def undo_match_result(match, keep_scores=False, claim=False, allow_paired_swiss=False):
     """Reopen a completed match, pulling its winner/loser back out of the
     matches they were sent to (and reopening byes that result created).
 
@@ -401,9 +574,13 @@ def undo_match_result(match, keep_scores=False, claim=False):
     changes is changed with a conditional UPDATE too, so a simultaneous
     result/score on the next match makes this raise BracketChanged (a
     ResultAlreadyUndone) after rolling back. Does not commit.
+
+    allow_paired_swiss=True (admin match editor only) lets an admin correct a
+    Swiss result after the next round was paired; the pairings stay.
     """
     if match.is_completed and match.winner_id:
-        reason, plan = _undo_plan(match)
+        reason, plan = (_undo_plan(match, allow_paired_swiss) if allow_paired_swiss
+                        else _undo_plan(match))
         if reason:
             return False, reason
         db.session.flush()
@@ -690,12 +867,25 @@ def create_round_robin_playoffs(tournament_id, team_ids):
     db.session.commit()
 
 
+def playoff_cut_tie(standings, spots=4):
+    """Teams tied (same wins, +/- and points for) across the playoff cut-off,
+    e.g. 4th and 5th place level: their order is arbitrary, so an admin must
+    decide. [] when the cut is clear."""
+    eligible = [e for e in standings if not e.get('withdrawn')]
+    if len(eligible) <= spots:
+        return []
+    key = standing_key(eligible[spots - 1])
+    if standing_key(eligible[spots]) != key:
+        return []
+    return [e for e in eligible if standing_key(e) == key]
+
+
 def seed_playoffs(tournament_id):
     """Put the group stage's top 4 into the semifinals (1v4, 2v3).
-    Returns (ok, error_message). Does not commit."""
-    standings = calculate_standings(tournament_id)
+    Withdrawn teams are skipped. Returns (ok, error_message). Does not commit."""
+    standings = [e for e in calculate_standings(tournament_id) if not e.get('withdrawn')]
     if len(standings) < 4:
-        return False, 'Need at least 4 teams with results to start the playoffs'
+        return False, 'Need at least 4 teams in the standings to start the playoffs'
     semis = Match.query.filter_by(tournament_id=tournament_id, round_number=PLAYOFF_ROUND) \
         .order_by(Match.match_number).all()
     if len(semis) < 2:
@@ -766,6 +956,11 @@ def _pair_without_rematches(ranked, played, budget=20000):
 def create_next_swiss_round(tournament_id, commit=True):
     """Pair the next Swiss round by record, avoiding rematches where possible.
 
+    Everyone on the tournament's roster is paired (not only teams found in
+    the matches, so a team an admin swapped out of a match is not lost),
+    except withdrawn teams. With an odd count the bye goes to the
+    lowest-ranked team among those with the fewest byes.
+
     Returns (ok, message). Commits on success unless commit=False (then the
     caller commits, e.g. together with its audit entry).
     """
@@ -775,13 +970,18 @@ def create_next_swiss_round(tournament_id, commit=True):
     if any(not m.is_completed for m in matches):
         return False, 'Finish every match in the current round first'
 
-    teams, played, had_bye = set(), set(), set()
+    withdrawn = withdrawn_team_ids(tournament_id)
+    teams, played, byes = set(tournament_roster(tournament_id)), set(), {}
     for m in matches:
         teams.update(t for t in (m.team1_id, m.team2_id) if t)
         if m.team1_id and m.team2_id:
             played.add(frozenset((m.team1_id, m.team2_id)))
-        elif m.team1_id:
-            had_bye.add(m.team1_id)
+        elif m.team1_id or m.team2_id:
+            bye_team = m.team1_id or m.team2_id
+            byes[bye_team] = byes.get(bye_team, 0) + 1
+    teams -= withdrawn
+    if len(teams) < 2:
+        return False, 'Fewer than 2 teams are still in the tournament; nothing to pair'
 
     stats = {s['team_id']: s for s in calculate_standings(tournament_id)}
     ranked = list(teams)
@@ -791,8 +991,8 @@ def create_next_swiss_round(tournament_id, commit=True):
 
     bye = None
     if len(ranked) % 2:
-        candidates = [t for t in reversed(ranked) if t not in had_bye] or [ranked[-1]]
-        bye = candidates[0]
+        fewest = min(byes.get(t, 0) for t in ranked)
+        bye = next(t for t in reversed(ranked) if byes.get(t, 0) == fewest)
         ranked.remove(bye)
 
     pairs = _pair_without_rematches(ranked, played)
@@ -810,11 +1010,45 @@ def create_next_swiss_round(tournament_id, commit=True):
 
 # ==================== Standings & dispatch ====================
 
+def tournament_roster(tournament_id):
+    """Ids of the teams the tournament's bracket was generated for (from its
+    'bracket.generate' audit entry), plus every team in one of its group
+    matches. Teams that no longer exist are left out."""
+    from app.models import AuditLog, Team
+    ids = set()
+    entry = (AuditLog.query.filter_by(tournament_id=tournament_id, action='bracket.generate')
+             .order_by(AuditLog.id.desc()).first())
+    details = entry.details_dict() if entry else None
+    if isinstance(details, dict) and isinstance(details.get('team_ids'), list):
+        ids.update(t for t in details['team_ids'] if isinstance(t, int))
+    for t1, t2 in db.session.query(Match.team1_id, Match.team2_id).filter(
+            Match.tournament_id == tournament_id, Match.match_type == 'group'):
+        ids.update(t for t in (t1, t2) if t)
+    if not ids:
+        return set()
+    return {t for (t,) in db.session.query(Team.id).filter(Team.id.in_(ids))}
+
+
+def standing_key(entry):
+    """What standings are ranked by: wins, then +/-, then points for."""
+    return (entry['wins'], entry['point_diff'], entry['points_for'])
+
+
 def calculate_standings(tournament_id):
-    """Standings from completed group-stage matches (playoff results excluded)."""
+    """Standings from completed group-stage matches (playoff results excluded).
+
+    Every team in the group stage is listed, also before it has played.
+    Teams level on wins, +/- and points for share a rank ('rank'; 'tied' is
+    True) and are listed by name; 'position' is the 1-based list position
+    (what playoff seeding uses). Withdrawn teams ('withdrawn': True) are
+    listed last."""
+    from app.models import Team
+    if not Match.query.filter_by(tournament_id=tournament_id, match_type='group').first():
+        return []
     matches = Match.query.filter_by(
         tournament_id=tournament_id, is_completed=True, match_type='group'
     ).all()
+    withdrawn = withdrawn_team_ids(tournament_id)
 
     team_stats = {}
 
@@ -839,14 +1073,30 @@ def calculate_standings(tournament_id):
             elif match.winner_id:
                 s['losses'] += 1
 
+    missing = tournament_roster(tournament_id) - set(team_stats)
+    if missing:
+        for team in Team.query.filter(Team.id.in_(missing)).all():
+            entry(team.id, team)
+
     standings = []
     for team_id, stats in team_stats.items():
         stats['team_id'] = team_id
         stats['point_diff'] = stats['points_for'] - stats['points_against']
+        stats['withdrawn'] = team_id in withdrawn
         standings.append(stats)
-    standings.sort(key=lambda x: (x['wins'], x['point_diff'], x['points_for']), reverse=True)
+    standings.sort(key=lambda x: ((x['team'].name if x['team'] else '').lower(), x['team_id']))
+    standings.sort(key=lambda x: (not x['withdrawn'],) + standing_key(x), reverse=True)
+    previous = None
     for i, e in enumerate(standings):
-        e['rank'] = i + 1
+        e['position'] = i + 1
+        e['tied'] = False
+        key = (e['withdrawn'],) + standing_key(e)
+        if previous is not None and key == previous[0]:
+            e['rank'] = previous[1]['rank']
+            e['tied'] = previous[1]['tied'] = True
+        else:
+            e['rank'] = i + 1
+        previous = (key, e)
     return standings
 
 
@@ -860,7 +1110,17 @@ GENERATORS = {
 
 
 def generate_bracket(tournament_id, format_type, team_ids):
-    """Create the matches for a tournament in the given format."""
+    """Create the matches for a tournament in the given format. A tournament
+    that was still waiting to start is now in progress (saved with the
+    matches)."""
+    from app.models import Tournament
+    tournament = db.session.get(Tournament, tournament_id)
+    if tournament is not None:
+        if tournament.status in (None, 'registration', 'ready'):
+            tournament.status = 'in_progress'
+        if tournament.current_phase in (None, 'registration'):
+            tournament.current_phase = ('group' if format_type in ('round_robin', 'round_robin_playoffs',
+                                                                   'swiss') else 'bracket')
     GENERATORS.get(format_type, create_single_elimination_bracket)(tournament_id, team_ids)
 
 

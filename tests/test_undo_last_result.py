@@ -386,7 +386,8 @@ class TestLastResultApi:
         names = {}
         for e in tv.get_received():
             names.setdefault(e['name'], []).append(e['args'][0])
-        assert names['current_match_changed'][-1] == {'match_id': mid, 'tournament_id': tid}
+        changed = names['current_match_changed'][-1]
+        assert (changed['match_id'], changed['tournament_id']) == (mid, tid)
         assert names['bracket_update'][-1] == {'tournament_id': tid}
         assert names['score_update'][-1]['match_id'] == mid
         disp = names['display_update'][-1]
@@ -447,16 +448,20 @@ class TestLastResultApi:
             assert db.session.get(Tournament, tid).status == 'in_progress'
             assert current(tid).id == played[0]
 
-    def test_admin_reset_is_protected_too(self, app, authenticated_client):
+    def test_admin_may_correct_a_paired_swiss_result(self, app, authenticated_client):
+        # The iPad undo stays refused once the next Swiss round is paired, but
+        # an admin can still correct the result (the pairings stay)
         tid, played = _setup_api(app, 'swiss', 4, plays=2)
         with app.app_context():
             assert create_next_swiss_round(tid)[0]
             m = db.session.get(Match, played[0])
             form = {'team1_id': str(m.team1_id), 'team2_id': str(m.team2_id), 'action': 'reset'}
+        r = authenticated_client.get(f'/api/tournament/{tid}/last-result')
+        assert 'Ask an admin' in (r.get_json()['reason'] or '')
         r = authenticated_client.post(f'/admin/match/{played[0]}/edit', data=form, follow_redirects=True)
-        assert 'Swiss round 2 has already been paired' in r.get_data(as_text=True)
+        assert 'reset to 0' in r.get_data(as_text=True)
         with app.app_context():
-            assert db.session.get(Match, played[0]).is_completed
+            assert not db.session.get(Match, played[0]).is_completed
 
 
 # ---------------------------------------------------------------- iPad page

@@ -107,6 +107,10 @@ def test_smart_scheduling_continuity(client, tournament_with_matches):
     resp = client.get(f'/api/tournament/{t_id}/next-match')
     data = resp.get_json()
     
-    assert data['next_match']['id'] == m_c.id
-    assert data['next_match']['is_continuity'] == True
+    # The next match is the one the bracket really plays next (the same
+    # order the TVs and set_next_current_match use), not a 'continuity' pick
+    playable = [m for m in (m_b, m_c) if m.team1_id and m.team2_id]
+    expected = min(playable, key=lambda m: (m.round_number, m.match_number))
+    assert data['next_match']['id'] == expected.id
+    assert data['next_match']['is_continuity'] is False
     
