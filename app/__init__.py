@@ -1,5 +1,7 @@
+import functools
 import logging
 import os
+import secrets
 import sys
 
 from flask import Flask
@@ -9,10 +11,91 @@ from flask_socketio import SocketIO
 from flask_wtf.csrf import CSRFProtect
 from config import Config
 
+# The iPad replays the taps it queued while offline in one HTTP long-polling
+# payload; engine.io's default refuses a payload of more than 16 packets
+# ("Too many packets in payload") and every tap in it is lost.
+from engineio.payload import Payload
+Payload.max_decode_packets = 500
+
+
+def _check_socket_session():
+    """Re-check a socket's copy of the login session before each event (see
+    app.blueprints.auth.session_admin): a deleted user, changed password or
+    logout ends it, so every handler sees the admin as logged out."""
+    from flask import session
+    if 'admin_id' in session:
+        from app.blueprints.auth import session_admin
+        session_admin()
+
+
+class _CheckedSocketIO(SocketIO):
+    """SocketIO whose event handlers all start with _check_socket_session()."""
+
+    def on(self, message, namespace=None):
+        register = super().on(message, namespace)
+        if message == 'disconnect':
+            return register
+
+        def decorator(handler):
+            @functools.wraps(handler)
+            def checked(*args):
+                _check_socket_session()
+                return handler(*args)
+            register(checked)
+            return handler
+        return decorator
+
+
 db = SQLAlchemy()
 migrate = Migrate()
-socketio = SocketIO()
+socketio = _CheckedSocketIO()
 csrf = CSRFProtect()
+
+log = logging.getLogger(__name__)
+
+# The hash of the password that older versions gave the first admin when
+# ADMIN_PASSWORD was not set. Nobody can be told that password, so an admin
+# still holding it is reset from ADMIN_PASSWORD at startup (_ensure_admin).
+BUILTIN_DEFAULT_HASH = (
+    'scrypt:32768:8:1$D0zJEmIs28mRYCkq$26009d8dff433e1d903b8ee16f17e19429a3e8ce9eb1a7c6ecc77c4a854e0ea0b6'
+    'bc4ea85b7b7420f22d23876b8781f21aeec8df7bad52562edf9f1296f8e9d4')
+
+EPHEMERAL_SQLITE_MESSAGE = (
+    'No DATABASE_URL: on Heroku the app would use SQLite on the dyno disk and lose all data '
+    'at every restart. Add Heroku Postgres (heroku addons:create heroku-postgresql) or set '
+    'ALLOW_EPHEMERAL_SQLITE=1.')
+
+
+def _env_flag(name):
+    return os.environ.get(name, '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _check_persistent_database(app):
+    """On Heroku (DYNO is set) refuse to run on SQLite: the dyno disk is wiped
+    at every restart and deploy, taking every tournament and score with it.
+    This also fails the release phase (`flask db upgrade`)."""
+    if not os.environ.get('DYNO'):
+        return
+    if not str(app.config.get('SQLALCHEMY_DATABASE_URI') or '').startswith('sqlite'):
+        return
+    if _env_flag('ALLOW_EPHEMERAL_SQLITE'):
+        log.warning('ALLOW_EPHEMERAL_SQLITE is set: running on SQLite on the dyno disk. '
+                    'ALL DATA IS LOST at every restart and deploy.')
+        return
+    log.critical(EPHEMERAL_SQLITE_MESSAGE)
+    raise RuntimeError(EPHEMERAL_SQLITE_MESSAGE)
+
+
+def _warn_missing_secret_key(app):
+    if app.config.get('SECRET_KEY_FROM_ENV') is not False:
+        return  # set in the environment, or a config class that sets it itself
+    if os.environ.get('DYNO'):
+        log.warning('SECRET_KEY is not set: on Heroku every restart and deploy makes a new one, '
+                    'which logs out every admin and iPad. Set it once: '
+                    'heroku config:set SECRET_KEY=<long random string>')
+    else:
+        log.warning('SECRET_KEY is not set: using the key saved in .secret_key. Keep that file '
+                    '(a new key logs out every admin and iPad), or set SECRET_KEY.')
 
 
 def _detect_async_mode():
@@ -41,6 +124,20 @@ def _detect_async_mode():
 _asset_versions = {}
 
 
+def _flask_cli_command():
+    """The `flask` subcommand this process runs ('db', 'run', 'set-admin-password'...),
+    or None when it isn't the flask command (gunicorn, pytest, python run.py)."""
+    if os.environ.get('FLASK_RUN_FROM_CLI') != 'true':  # set by the flask command
+        return None
+    args = iter(sys.argv[1:])
+    for arg in args:
+        if arg in ('-A', '--app', '-e', '--env-file'):
+            next(args, None)  # the option's value
+        elif not arg.startswith('-'):
+            return arg
+    return None
+
+
 def _is_flask_db_command():
     """True when this process is `flask [options] db ...` (Flask-Migrate).
 
@@ -50,15 +147,13 @@ def _is_flask_db_command():
     database lacks the new column until the migration that `db migrate` is
     about to generate exists.
     """
-    if os.environ.get('FLASK_RUN_FROM_CLI') != 'true':  # set by the flask command
-        return False
-    args = iter(sys.argv[1:])
-    for arg in args:
-        if arg in ('-A', '--app', '-e', '--env-file'):
-            next(args, None)  # the option's value
-        elif not arg.startswith('-'):
-            return arg == 'db'
-    return False
+    return _flask_cli_command() == 'db'
+
+
+def _short_error(exc):
+    """The first line of an exception's message (the DB driver's own text)."""
+    text = str(getattr(exc, 'orig', None) or exc).strip()
+    return (text.splitlines() or [type(exc).__name__])[0][:300]
 
 
 def _prepare_schema(app):
@@ -72,16 +167,28 @@ def _prepare_schema(app):
     if not app.config.get('AUTO_MIGRATE', True):
         db.create_all()
         return
-    from app.db_upgrade import upgrade_database
+    from app.db_upgrade import check_connection, upgrade_database
+    # Refuse to start either way (gunicorn then exits "Worker failed to
+    # boot"; a failed Heroku release phase keeps the old release running),
+    # but say which problem it is: an unreachable database is not a failed
+    # migration, and restoring a backup would only lose data.
+    try:
+        check_connection()
+    except Exception as exc:
+        log.critical(
+            'Cannot connect to the database, so the app will not start: %s. '
+            'Check DATABASE_URL and that the database is running (Heroku: heroku pg:info). '
+            'Do NOT restore a backup: nothing was changed.', _short_error(exc), exc_info=True)
+        raise
     try:
         upgrade_database()
-    except Exception:
-        # Running against a half-upgraded schema would corrupt data or fail
-        # mid-event: refuse to start (gunicorn then exits "Worker failed to
-        # boot"; a failed Heroku release phase keeps the old release running).
-        logging.getLogger(__name__).critical(
-            'Database schema upgrade FAILED; the app will not start. '
-            'Restore the backup or fix the migration, then deploy again.', exc_info=True)
+    except Exception as exc:
+        # Running against a half-upgraded schema would corrupt data or fail mid-event
+        log.critical(
+            'Database schema upgrade FAILED, so the app will not start: %s. The upgrade was '
+            'rolled back and the database is unchanged; restarting retries it safely. Fix the '
+            'migration or deploy the previous release. Do NOT restore a backup.',
+            _short_error(exc), exc_info=True)
         raise
 
 
@@ -105,7 +212,9 @@ def _asset_url(filename):
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
-    
+    _check_persistent_database(app)
+    _warn_missing_secret_key(app)
+
     # CSRF protection
     app.config['WTF_CSRF_CHECK_DEFAULT'] = True
     
@@ -125,10 +234,29 @@ def create_app(config_class=Config):
     audit.reset_throttle()
     csrf.init_app(app)
 
+    if os.environ.get('DYNO'):
+        # Heroku's router puts the client's address in X-Forwarded-For; without
+        # this every login attempt would seem to come from the router (one
+        # lockout for everyone) and the audit log would show its address.
+        from werkzeug.middleware.proxy_fix import ProxyFix
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+
     # Register blueprints from the new modular structure
     from app.blueprints import register_blueprints
     register_blueprints(app)
-    
+    from app.blueprints.auth import reset_auth_state, session_admin
+    reset_auth_state()
+
+    @app.before_request
+    def _end_stale_admin_session():
+        # A deleted user, a changed password or a logout elsewhere ends the
+        # session here, before any route looks at session['admin_id']
+        from flask import request, session
+        if request.endpoint != 'static' and 'admin_id' in session:
+            session_admin()
+
+    _register_cli(app)
+
     # Exempt API blueprints from CSRF protection
     from app.blueprints.api import api
     from app.blueprints.external_api import external_api
@@ -164,39 +292,64 @@ def create_app(config_class=Config):
 
     with app.app_context():
         _prepare_schema(app)
-        _ensure_admin()
+        if _flask_cli_command() != 'set-admin-password':  # that command sets it itself
+            _ensure_admin()
 
     return app
 
 
+def _password_box(lines):
+    """A WARNING box that stands out in a scrolling log."""
+    width = max(len(line) for line in lines) + 4
+    border = '*' * width
+    return '\n'.join(['', border, *[f'* {line.ljust(width - 4)} *' for line in lines], border])
+
+
 def _ensure_admin():
-    """Runs after the schema exists. Creates the default admin on a new
-    database; on an old one where no admin has a password (f351f40 checked a
-    hard-coded hash and stored none), ADMIN_PASSWORD unlocks one of them."""
+    """Runs after the schema exists, at every start.
+
+    - New database: create user 'admin' with ADMIN_PASSWORD, or, when that
+      is not set, with a random password printed once to the log.
+    - ADMIN_PASSWORD set and an admin still has the old built-in default
+      password (which nobody can be told): it becomes ADMIN_PASSWORD.
+    - Old database where no admin has a password at all (f351f40 stored
+      none): ADMIN_PASSWORD unlocks one of them.
+    A password someone chose is never overwritten from ADMIN_PASSWORD; use
+    `flask --app run set-admin-password` for that.
+    """
     from app.models import Admin
     from app import audit
-    log = logging.getLogger(__name__)
     initial_password = os.environ.get('ADMIN_PASSWORD')
     if not Admin.query.first():
-        # Password hash is pre-computed using werkzeug.security.generate_password_hash
-        # NEVER store plaintext passwords in code
         default_admin = Admin(username='admin')
+        generated = None
         if initial_password:
             default_admin.set_password(initial_password)
         else:
-            # Pre-computed hash of the built-in default password.
-            default_admin.password_hash = 'scrypt:32768:8:1$D0zJEmIs28mRYCkq$26009d8dff433e1d903b8ee16f17e19429a3e8ce9eb1a7c6ecc77c4a854e0ea0b6bc4ea85b7b7420f22d23876b8781f21aeec8df7bad52562edf9f1296f8e9d4'
-            log.warning(
-                "Created default admin 'admin' with the built-in default password. "
-                "Change it immediately, or set ADMIN_PASSWORD before first start.")
+            generated = secrets.token_urlsafe(12)
+            default_admin.set_password(generated)
         db.session.add(default_admin)
         audit.record('user.create', 'Default admin "admin" created at startup',
                      details={'username': 'admin', 'from_env': bool(initial_password)})
         db.session.commit()
-    elif not Admin.query.filter(Admin.password_hash.isnot(None), Admin.password_hash != '').first():
+        if generated:
+            log.warning(_password_box([
+                'FIRST LOGIN: no ADMIN_PASSWORD was set, so a random password was made.',
+                '',
+                '    username: admin',
+                f'    password: {generated}',
+                '',
+                'It is shown only this once. Log in at /login and change it under',
+                'Admin > Users. Lost it? Run: flask --app run set-admin-password admin',
+            ]))
+        else:
+            log.warning("Created admin 'admin' with the password from ADMIN_PASSWORD")
+        return
+
+    if not Admin.query.filter(Admin.password_hash.isnot(None), Admin.password_hash != '').first():
         if not initial_password:
-            log.warning('No admin account has a password, so nobody can log in: '
-                        'set ADMIN_PASSWORD and restart to set one.')
+            log.warning('No admin account has a password, so nobody can log in: set '
+                        'ADMIN_PASSWORD and restart, or run: flask --app run set-admin-password')
             return
         admin = (Admin.query.filter_by(username='admin').first()
                  or Admin.query.order_by(Admin.id).first())
@@ -206,3 +359,65 @@ def _ensure_admin():
         db.session.commit()
         log.warning('No admin had a password: set the password of %r from ADMIN_PASSWORD',
                     admin.username)
+        return
+
+    on_default = Admin.query.filter_by(password_hash=BUILTIN_DEFAULT_HASH).order_by(Admin.id).all()
+    if on_default and initial_password:
+        for admin in on_default:
+            admin.set_password(initial_password)
+            audit.record('user.password', f'Password of "{admin.username}" set from ADMIN_PASSWORD '
+                         'at startup (it still had the built-in default)',
+                         details={'username': admin.username})
+        db.session.commit()
+        log.warning('Set the password of %s from ADMIN_PASSWORD (it was still the built-in default)',
+                    ', '.join(repr(a.username) for a in on_default))
+    elif on_default:
+        log.warning('Admin %s still has the old built-in default password. Set ADMIN_PASSWORD and '
+                    'restart, or run: flask --app run set-admin-password %s',
+                    ', '.join(repr(a.username) for a in on_default), on_default[0].username)
+    elif initial_password:
+        log.info('ADMIN_PASSWORD is not used: every admin already has a password. To reset one, '
+                 'change it under Admin > Users or run: flask --app run set-admin-password')
+
+
+def _register_cli(app):
+    import click
+
+    @app.cli.command('set-admin-password')
+    @click.argument('username', default='admin')
+    @click.option('--password', help='The new password (asked for when left out).')
+    def set_admin_password(username, password):
+        """Set (or reset) an admin's password; creates the admin if missing.
+
+        Works without the event server running, e.g. after a lost password:
+        flask --app run set-admin-password admin
+        (Heroku: heroku run flask --app run set-admin-password admin)
+        Every browser and iPad logged in as that user is logged out.
+        """
+        from app.models import Admin
+        from app import audit
+        username = (username or '').strip()
+        if not username or len(username) > 80:
+            raise click.UsageError('USERNAME must be 1-80 characters.')
+        if password is None:
+            password = click.prompt(f'New password for {username}', hide_input=True,
+                                    confirmation_prompt=True)
+        if len(password) < 8:
+            raise click.UsageError('The password must be at least 8 characters.')
+        admin = Admin.query.filter_by(username=username).first()
+        created = admin is None
+        if created:
+            admin = Admin(username=username)
+            db.session.add(admin)
+        admin.set_password(password)
+        admin.is_active = True
+        db.session.flush()
+        if created:
+            audit.record('user.create', f'Admin user "{username}" created with set-admin-password',
+                         details={'user_id': admin.id, 'username': username})
+        else:
+            audit.record('user.password', f'Password of "{username}" set with set-admin-password',
+                         details={'user_id': admin.id, 'username': username})
+        db.session.commit()
+        click.echo(f'{"Created admin" if created else "Password set for"} {username!r}. '
+                   'Log in at /login.')

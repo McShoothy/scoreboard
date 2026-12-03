@@ -811,11 +811,24 @@ def delete_user(user_id):
         return redirect(url_for('admin.manage_users'))
     
     admin_user = db.get_or_404(Admin, user_id)
-    audit.record('user.delete', f'Admin user "{admin_user.username}" deleted',
-                 details={'user_id': admin_user.id, 'username': admin_user.username})
+    username = admin_user.username
+    # Their API tokens die with them (api_token.admin_id can't be empty, and a
+    # departed volunteer's token must stop working). Their tournaments stay,
+    # unowned, so every admin still sees them.
+    tokens = APIToken.query.filter_by(admin_id=admin_user.id).all()
+    for token in tokens:
+        db.session.delete(token)
+    owned = Tournament.query.filter_by(owner_id=admin_user.id).all()
+    for tournament in owned:
+        tournament.owner_id = None
+    audit.record('user.delete', f'Admin user "{username}" deleted',
+                 details={'user_id': admin_user.id, 'username': username,
+                          'api_tokens_deleted': [f'{t.name} ({t.token_prefix}…)' for t in tokens],
+                          'tournaments_unowned': [t.id for t in owned]})
     db.session.delete(admin_user)
     db.session.commit()
-    flash(f'Admin {admin_user.username} deleted', 'success')
+    note = f' and their {len(tokens)} API token{"s" if len(tokens) != 1 else ""}' if tokens else ''
+    flash(f'Admin {username}{note} deleted. Anyone logged in as {username} is logged out.', 'success')
     return redirect(url_for('admin.manage_users'))
 
 
@@ -832,7 +845,15 @@ def change_user_password(user_id):
     audit.record('user.password', f'Password changed for admin user "{admin_user.username}"',
                  details={'user_id': admin_user.id, 'username': admin_user.username})
     db.session.commit()
-    flash(f'Password changed for {admin_user.username}', 'success')
+    if admin_user.id == session.get('admin_id'):
+        from app.blueprints.auth import refresh_admin_session
+        refresh_admin_session(admin_user)  # this browser stays logged in
+        flash(f'Password changed for {admin_user.username}. Your other devices (iPads, other '
+              'browsers) logged in as you are logged out: log in there with the new password.',
+              'success')
+    else:
+        flash(f'Password changed for {admin_user.username}. Every device logged in as '
+              f'{admin_user.username} is logged out and needs the new password.', 'success')
     return redirect(url_for('admin.manage_users'))
 
 
@@ -1037,16 +1058,22 @@ def admin_regenerate_code(tournament_id):
 @admin.route('/api-tokens')
 @login_required
 def manage_api_tokens():
-    """Manage API tokens for external integrations."""
-    admin_id = session.get('admin_id')
-    tokens = APIToken.query.filter_by(admin_id=admin_id).order_by(APIToken.created_at.desc()).all()
+    """Manage API tokens for external integrations.
+
+    Admins are peers: every admin sees, revokes and deletes every token (a
+    departed volunteer's token must not be out of everyone else's reach)."""
+    tokens = APIToken.query.order_by(APIToken.created_at.desc(), APIToken.id.desc()).all()
     tournaments = Tournament.query.all()
     scopes = APIToken.SCOPES
-    
-    return render_template('admin/api_tokens.html', 
-                          tokens=tokens, 
+    now = utc_now()
+    # The DB hands back naive datetimes: compare in aware UTC (as_utc)
+    expired_ids = {t.id for t in tokens if t.expires_at and as_utc(t.expires_at) < now}
+
+    return render_template('admin/api_tokens.html',
+                          tokens=tokens,
                           tournaments=tournaments,
-                          scopes=scopes)
+                          scopes=scopes,
+                          expired_ids=expired_ids)
 
 
 @admin.route('/api-tokens/create', methods=['POST'])
@@ -1120,8 +1147,7 @@ def create_api_token():
 @login_required
 def revoke_api_token(token_id):
     """Revoke an API token."""
-    admin_id = session.get('admin_id')
-    token = APIToken.query.filter_by(id=token_id, admin_id=admin_id).first()
+    token = db.session.get(APIToken, token_id)  # any admin's token: admins are peers
     
     if not token:
         return jsonify({'success': False, 'error': 'Token not found'}), 404
@@ -1139,8 +1165,7 @@ def revoke_api_token(token_id):
 @login_required
 def delete_api_token(token_id):
     """Delete an API token."""
-    admin_id = session.get('admin_id')
-    token = APIToken.query.filter_by(id=token_id, admin_id=admin_id).first()
+    token = db.session.get(APIToken, token_id)  # any admin's token: admins are peers
     
     if not token:
         return jsonify({'success': False, 'error': 'Token not found'}), 404
@@ -1157,9 +1182,8 @@ def delete_api_token(token_id):
 @admin.route('/api-tokens/list', methods=['GET'])
 @login_required
 def list_api_tokens():
-    """List all API tokens for current admin (JSON)."""
-    admin_id = session.get('admin_id')
-    tokens = APIToken.query.filter_by(admin_id=admin_id).all()
+    """List every admin's API tokens (JSON); see manage_api_tokens."""
+    tokens = APIToken.query.order_by(APIToken.created_at.desc(), APIToken.id.desc()).all()
     
     return jsonify({
         'tokens': [t.to_dict() for t in tokens]

@@ -610,6 +610,19 @@ class TestSourcesAndSummaries:
 
 class TestAnonymousFlood:
     def test_failed_logins_are_rate_limited_per_address(self, app, client):
+        # The login lockout stops the address after 5 failures (one lock row);
+        # the refused attempts write nothing
+        for i in range(25):
+            client.post('/login', data={'username': f'guess{i}', 'password': 'x'})
+        with app.app_context():
+            assert len(rows('auth.login_failed')) == 5
+            (locked,) = rows('auth.login_locked')
+            assert json.loads(locked.details)['failed_total'] == 5
+
+    def test_audit_rows_of_failed_logins_are_rate_limited_per_address(self, app, client, monkeypatch):
+        from app.blueprints.auth import login_limiter
+        monkeypatch.setattr(login_limiter, 'IP_LIMIT', 1000)
+        monkeypatch.setattr(login_limiter, 'USER_LIMIT', 1000)
         for i in range(25):
             client.post('/login', data={'username': f'guess{i}', 'password': 'x'})
         with app.app_context():
@@ -625,6 +638,9 @@ class TestAnonymousFlood:
 
     def test_skipped_count_is_reported_after_the_window(self, app, client, monkeypatch):
         import time as _time
+        from app.blueprints.auth import login_limiter
+        monkeypatch.setattr(login_limiter, 'IP_LIMIT', 1000)  # the audit throttle, not the lockout
+        monkeypatch.setattr(login_limiter, 'USER_LIMIT', 1000)
         now = [1000.0]
         monkeypatch.setattr(audit.time, 'monotonic', lambda: now[0])
         for i in range(12):
