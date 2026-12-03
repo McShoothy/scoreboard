@@ -35,6 +35,26 @@ def _detect_async_mode():
     return 'threading'
 
 
+_asset_versions = {}
+
+
+def _asset_url(filename):
+    """URL for a file in app/static with a content hash, so browsers (TVs that
+    stay open all day) load the new file after a deploy instead of a cached one."""
+    import hashlib
+    from flask import current_app, url_for
+    version = _asset_versions.get(filename)
+    if version is None or current_app.debug:
+        path = os.path.join(current_app.static_folder, filename)
+        try:
+            with open(path, 'rb') as f:
+                version = hashlib.md5(f.read()).hexdigest()[:10]
+        except OSError:
+            version = '0'
+        _asset_versions[filename] = version
+    return url_for('static', filename=filename, v=version)
+
+
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
@@ -75,6 +95,7 @@ def create_app(config_class=Config):
 
     from app.brackets import round_title
     app.jinja_env.globals['round_title'] = round_title
+    app.jinja_env.globals['asset_url'] = _asset_url
 
     with app.app_context():
         db.create_all()

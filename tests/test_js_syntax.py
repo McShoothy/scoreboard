@@ -61,3 +61,30 @@ def test_inline_scripts_parse(authenticated_client, pages, tmp_path):
             if result.returncode:
                 failures.append(f'{url} script #{i}: {result.stderr.strip().splitlines()[-1]}')
     assert not failures, '\n'.join(failures)
+
+
+STATIC_JS_RE = re.compile(r'<script[^>]*\bsrc="(/static/[^"?]+)(?:\?[^"]*)?"', re.I)
+STATIC_CSS_RE = re.compile(r'<link[^>]*\bhref="(/static/[^"?]+\.css)(?:\?[^"]*)?"', re.I)
+
+
+def test_static_js_files_parse():
+    """Every JavaScript file in app/static must parse."""
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parent.parent / 'app' / 'static'
+    failures = []
+    for f in sorted(root.rglob('*.js')):
+        result = subprocess.run([NODE, '--check', str(f)], capture_output=True, text=True)
+        if result.returncode:
+            failures.append(f'{f.relative_to(root)}: {result.stderr.strip().splitlines()[-1]}')
+    assert not failures, '\n'.join(failures)
+
+
+def test_referenced_static_assets_exist(authenticated_client, pages):
+    """Every /static script or stylesheet a page links to must be served."""
+    missing = set()
+    for url in pages:
+        html = authenticated_client.get(url).get_data(as_text=True)
+        for asset in STATIC_JS_RE.findall(html) + STATIC_CSS_RE.findall(html):
+            if authenticated_client.get(asset).status_code != 200:
+                missing.add(f'{url} -> {asset}')
+    assert not missing, '\n'.join(sorted(missing))
