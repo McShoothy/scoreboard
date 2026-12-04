@@ -302,14 +302,16 @@
                 {% if tournament.require_email %}
                 <div class="col-12 mb-3">
                     <label class="form-label">Email <span class="text-danger">*</span></label>
-                    <input type="email" name="email" class="form-control" placeholder="contact@example.com" required>
+                    <input type="email" name="email" class="form-control" placeholder="contact@example.com" required
+                        maxlength="100" pattern="{{ email_pattern }}" title="An email address like name@example.com"
+                        value="{{ prefill.get('email', '') }}">
                     <small class="text-muted">Only so the organisers can contact you. No automatic emails are
                         sent.</small>
                 </div>
                 {% endif %}
             </div>
 
-            <button type="submit" class="btn btn-submit mt-3">
+            <button type="submit" class="btn btn-submit mt-3" id="register-submit">
                 <i class="bi bi-check-circle me-2"></i>Register Team
             </button>
 
@@ -369,6 +371,31 @@
 </div>
 
 <script>
+    // Send the form once: a double tap or an impatient second tap on slow
+    // Wi-Fi would otherwise register the team and then show "name taken".
+    (function () {
+        const form = document.getElementById('registration-form');
+        const button = document.getElementById('register-submit');
+        if (!form || !button) return;
+        const label = button.innerHTML;
+        form.addEventListener('submit', function (e) {
+            if (form.dataset.sent) {
+                e.preventDefault();
+                return;
+            }
+            form.dataset.sent = '1';
+            button.disabled = true;
+            button.textContent = 'Registering…';
+        });
+        // Coming back with the Back button shows the page from the cache:
+        // make the button usable again
+        window.addEventListener('pageshow', function () {
+            delete form.dataset.sent;
+            button.disabled = false;
+            button.innerHTML = label;
+        });
+    })();
+
     function updateCharCount(input, max) {
         const count = input.value.length;
         const countEl = document.getElementById(input.name + '-count');

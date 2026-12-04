@@ -20,16 +20,27 @@
                 <form method="POST">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
                     <div class="mb-3">
+                        <label class="form-label" for="add-team-target">Add to</label>
+                        <select name="tournament_id" id="add-team-target" class="form-select">
+                            {% for t in open_tournaments %}
+                            <option value="{{ t.id }}">{{ t.name }}</option>
+                            {% endfor %}
+                            <option value="">Team pool (no tournament yet)</option>
+                        </select>
+                        <small class="text-muted">Only tournaments that have not started are listed. Pool teams play
+                            only once you pick them when creating a tournament with registration closed.</small>
+                    </div>
+                    <div class="mb-3">
                         <label class="form-label">Team Name</label>
                         <input type="text" name="name" class="form-control" required maxlength="20">
                     </div>
                     <div class="mb-3">
-                        <label class="form-label">Player 1</label>
-                        <input type="text" name="player1" class="form-control" required>
+                        <label class="form-label">Player 1 <small class="text-muted">(optional)</small></label>
+                        <input type="text" name="player1" class="form-control" maxlength="30">
                     </div>
                     <div class="mb-3">
-                        <label class="form-label">Player 2</label>
-                        <input type="text" name="player2" class="form-control" required>
+                        <label class="form-label">Player 2 <small class="text-muted">(optional)</small></label>
+                        <input type="text" name="player2" class="form-control" maxlength="30">
                     </div>
                     <button type="submit" class="btn btn-ru w-100">
                         <i class="bi bi-plus-circle me-1"></i>Add Team
@@ -63,7 +74,7 @@
                                 <td>{{ team.id }}</td>
                                 <td>
                                     <strong class="text-break">{{ team.name }}</strong>
-                                    {% if team.tournament %}<br><small class="text-muted">{{ team.tournament.name }}</small>{% endif %}
+                                    <br><small class="text-muted">{{ team.tournament.name if team.tournament else 'Team pool' }}</small>
                                 </td>
                                 <td>{{ team.player1 or '—' }}</td>
                                 <td>{{ team.player2 or '—' }}</td>
@@ -86,6 +97,9 @@
                                             <button type="submit" class="btn btn-sm btn-ru w-100">Save</button>
                                         </form>
                                     </details>
+                                    {% if team.id in in_bracket %}
+                                    <small class="text-muted" title="Teams in a bracket can't be deleted: rename them, or withdraw them on the tournament's Teams &amp; check-in page">In a bracket</small>
+                                    {% else %}
                                     <form method="POST" action="{{ url_for('admin.delete_team', team_id=team.id) }}"
                                         style="display: inline;" data-team-name="{{ team.name }}"
                                         onsubmit="return confirm('Delete team &quot;' + this.dataset.teamName + '&quot;? This cannot be undone.')">
@@ -94,6 +108,7 @@
                                             <i class="bi bi-trash"></i> Delete
                                         </button>
                                     </form>
+                                    {% endif %}
                                 </td>
                             </tr>
                             {% endfor %}
