@@ -438,3 +438,35 @@ class TestLongNames:
         html = page(authenticated_client, f'/input/tournament/{tid}/ipad')
         assert ('<span class="confirm-score-nums"><b id="confirm-team1-score">0</b> – '
                 '<b id="confirm-team2-score">0</b></span>') in html
+
+
+# ---------------------------------------------------------------- review follow-ups
+
+@needs_node
+class TestReviewFollowUps:
+    def test_own_switch_sides_is_not_reported_as_another_device(self, tmp_path):
+        out = run(tmp_path, cfg(team1Score=2, team2Score=5), [
+            ['call', 'switchSides', []],
+            ['event', 'score_update', {'match_id': 10, 'tournament_id': 1, 'team1_score': 5, 'team2_score': 2,
+                                       'swap': True}],
+            ['timers'],
+        ], responses={'/api/match/10/swap-teams': {'__hang': True}})
+        assert 'another device' not in el(out, 'ipad-toast-text')['text']
+        assert out['reloaded']
+
+    def test_new_version_waits_while_the_start_dialog_is_open(self, tmp_path):
+        out = run(tmp_path, cfg(team1Score=1), [
+            ['event', 'server_info', {'version': 'abc'}],
+            ['call', 'startCountdown', []],
+            ['event', 'server_info', {'version': 'def'}],
+        ])
+        assert 'active' in el(out, 'start-score-overlay')['classes']
+        assert not out['reloaded']
+        assert 'd-none' not in el(out, 'update-banner')['classes']
+
+    def test_find_tvs_with_only_a_phone_says_so(self, tmp_path):
+        out = run(tmp_path, cfg(), [
+            ['call', 'removeTV', ['PHONE1']],
+            ['call', 'discoverTVs', []],
+        ], responses={'/api/tv/sessions': [tv('PHONE1', None)], '/input/tv-devices': {'phones': ['PHONE1']}})
+        assert 'Only a phone has the TV page open' in el(out, 'ipad-toast-text')['text']

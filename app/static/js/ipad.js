@@ -289,9 +289,11 @@
             const fresh = res.data.filter(tv => tv.online !== false && !connectedTVs.includes(tv.code) &&
                 !isPhone(tv.code) && (tv.tournament_id == null || tv.tournament_id === tournamentId));
             if (!fresh.length) {
-                const online = res.data.filter(tv => tv.online !== false).length;
+                const online = res.data.filter(tv => tv.online !== false && !isPhone(tv.code)).length;
+                const phones = res.data.filter(tv => tv.online !== false && isPhone(tv.code)).length;
                 showToast(online ? 'All TVs that are on are already in the list.'
-                                 : 'No TV is on right now. Open the TV display page on the screen first.', 'info');
+                                 : phones ? 'Only a phone has the TV page open – no TV. Open the TV display page on the screen.'
+                                          : 'No TV is on right now. Open the TV display page on the screen first.', 'info');
                 return;
             }
             Promise.all(fresh.map(tv => assignTV(tv.code, { quiet: true }))).then(results => {
@@ -489,14 +491,15 @@
     });
 
     function anyDialogOpen() {
-        return isOverlayOpen() || document.getElementById('undo-overlay').classList.contains('active');
+        return isOverlayOpen() || ['undo-overlay', 'start-score-overlay']
+            .some(id => document.getElementById(id).classList.contains('active'));
     }
 
     // Reload into the new version, but never under a pending tap or an open
     // dialog: then a banner asks the operator to reload
     function reloadForUpdateWhenIdle() {
         if (!updateWaiting) return;
-        if (pendingTaps.size === 0 && !anyDialogOpen() && !confirmBusy && !undoBusy) {
+        if (pendingTaps.size === 0 && !anyDialogOpen() && !confirmBusy && !undoBusy && !resetBusy && !startBusy) {
             reloadPage();
             return;
         }
@@ -762,6 +765,11 @@
             // Taps already sent name their team, so they still count for it;
             // new taps wait for the reload.
             sidesSwitched = true;
+            if (switchingHere) {
+                // Our own Switch Sides: its answer reloads the page
+                reloadWhenTapsSaved();
+                return;
+            }
             if (isOverlayOpen()) {
                 reloadOrExplain('The teams were switched on another device.');
                 return;
@@ -1218,6 +1226,8 @@
         });
     }
 
+    // This iPad's own Switch Sides is on its way (its score_update is no news)
+    let switchingHere = false;
     function switchSides() {
         if (!currentMatchId) return;
         if (pendingTaps.size > 0) {
@@ -1225,7 +1235,9 @@
             return;
         }
         if (!confirm('Switch teams (Red/Blue) and their scores?')) return;
+        switchingHere = true;
         apiFetch(`/api/match/${currentMatchId}/swap-teams`, { method: 'POST', body: {} }).then(res => {
+            switchingHere = false;
             if (res.ok) {
                 reloadPage();
             } else {
