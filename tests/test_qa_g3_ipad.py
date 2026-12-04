@@ -275,8 +275,11 @@ class TestScoreTaps:
             ['ack', 'update_score', {'ok': True, 'match_id': 10, 'team1_score': 6, 'team2_score': 7}],
             ['ack', 'update_score', {'ok': True, 'match_id': 10, 'team1_score': 6, 'team2_score': 6}],
         ])
-        assert emitted(out, 'update_score') == [
-            {'match_id': 10, 'team1_delta': 1}, {'match_id': 10, 'team1_delta': 1}, {'match_id': 10, 'team2_delta': -1}]
+        # C10: taps name the team (contract C9 adds a tap_id, see test_qa2_h3.py)
+        sent = emitted(out, 'update_score')
+        assert [{k: v for k, v in p.items() if k != 'tap_id'} for p in sent] == [
+            {'match_id': 10, 'team_id': 101, 'delta': 1}, {'match_id': 10, 'team_id': 101, 'delta': 1},
+            {'match_id': 10, 'team_id': 102, 'delta': -1}]
         assert out['evals'] == [6]  # shown at once, before the server answered
         # Another device had added points to team 2: the server's totals are shown
         assert el(out, 'team1-score')['text'] == '6' and el(out, 'team2-score')['text'] == '6'
@@ -335,13 +338,19 @@ class TestScoreTaps:
         assert out['reloaded']
 
     def test_unconfirmed_tap_warns_and_resyncs(self, tmp_path):
+        # C9 (round 2): an unanswered tap is kept, sent again with the same
+        # tap_id, and the server's answer settles it
         out = run(tmp_path, cfg(), [
             ['call', 'updateScore', [1, 1]],
             ['ackTimeout', 'update_score'],
+            ['eval', "document.getElementById('team1-score').textContent"],
+            ['eval', "document.getElementById('tap-status').textContent"],
+            ['ack', 'update_score', {'ok': True, 'match_id': 10, 'team1_score': 1, 'team2_score': 0}],
         ], responses={'/api/display/state': state(current={'id': 10, 'team1_score': 1, 'team2_score': 0})})
-        assert 'not confirmed' in el(out, 'ipad-toast-text')['text']
-        assert 'toast-error' in el(out, 'ipad-toast')['classes']
+        assert out['evals'][0] == 1  # not rolled back while unanswered
+        assert 'Do NOT tap again' in out['evals'][1]
         assert el(out, 'team1-score')['text'] == '1'  # what the server really has
+        assert 'taps are saved' in el(out, 'ipad-toast-text')['text']
 
     def test_old_server_without_ack_is_not_success(self, tmp_path):
         out = run(tmp_path, cfg(), [
@@ -522,12 +531,19 @@ class TestConfirmWinner:
         assert out['reloaded']
 
     def test_switched_sides_elsewhere_reloads_even_with_a_tap_in_flight(self, tmp_path):
+        # Round 2 (R3.1): the reload waits for the tap's answer, so the tap
+        # (which names its team) is never dropped by the reload
         out = run(tmp_path, cfg(team1Score=2, team2Score=5), [
             ['call', 'updateScore', [1, 1]],
             ['event', 'score_update', {'match_id': 10, 'tournament_id': 1, 'team1_score': 5, 'team2_score': 2,
                                        'swap': True}],
             ['timers'],
+            ['eval', 'location.reloaded === true'],
+            ['ack', 'update_score', {'ok': True, 'match_id': 10, 'team1_score': 5, 'team2_score': 3}],
+            ['timers'],
+            ['timers'],
         ])
+        assert out['evals'] == [False]
         assert out['reloaded']
 
     def test_lower_scoring_winner_is_flagged_and_scores_are_labelled(self, tmp_path):

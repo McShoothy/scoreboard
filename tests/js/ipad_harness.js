@@ -10,7 +10,8 @@
 //   confirmAnswer: true,                // what confirm() answers
 //   responses: {"<url prefix>": json | [json, json, ...]},
 //       // longest prefix wins; a list is answered in order (the last repeats);
-//       // {"__status": 409, ...} answers with that status; {"__network": true} rejects
+//       // {"__status": 409, ...} answers with that status; {"__network": true} rejects;
+//       // {"__hang": true} never answers until a "release" step
 //   steps: [
 //     ["event", name, payload]          // a server event reaches the page
 //     ["call", fnName, [args]]          // the operator taps something
@@ -21,6 +22,7 @@
 //     ["advance", ms]                   // time passes (no timers run)
 //     ["timers"]                        // run the setTimeout callbacks queued so far
 //     ["eval", expression]              // record the value of an expression (in `evals`)
+//     ["release", urlPrefix, json]      // answer the oldest hanging fetch to that URL
 //   ]
 // }
 'use strict';
@@ -43,6 +45,7 @@ const evals = [];
 const location = { href: '', pathname: '/input/tournament/1/ipad', reload() { this.reloaded = true; } };
 let fakeNow = scenario.now || 1700000000000;
 const responseCounters = {};
+const hanging = [];
 
 function makeElement(id) {
     const classes = new Set();
@@ -100,6 +103,9 @@ function respond(url) {
     }
     if (body && typeof body === 'object' && body.__network) {
         return Promise.reject(new TypeError('Failed to fetch'));
+    }
+    if (body && typeof body === 'object' && body.__hang) {
+        return new Promise(resolve => hanging.push({ url, resolve }));
     }
     let status = 200;
     if (body && typeof body === 'object' && !Array.isArray(body) && '__status' in body) {
@@ -208,6 +214,18 @@ function takeAck(name) {
             fakeNow += name;
         } else if (kind === 'timers') {
             pendingTimeouts.splice(0).forEach(fn => fn());
+        } else if (kind === 'release') {
+            const i = hanging.findIndex(h => h.url.startsWith(name));
+            if (i < 0) throw new Error('no hanging fetch for ' + name);
+            const h = hanging.splice(i, 1)[0];
+            let status = 200;
+            let body = arg;
+            if (body && typeof body === 'object' && '__status' in body) {
+                status = body.__status;
+                body = Object.assign({}, body);
+                delete body.__status;
+            }
+            h.resolve({ ok: status >= 200 && status < 300, status, json: () => Promise.resolve(body) });
         } else if (kind === 'eval') {
             evals.push(vm.runInContext(name, context));
         }

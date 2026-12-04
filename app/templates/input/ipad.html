@@ -13,6 +13,11 @@
     <i class="bi bi-exclamation-octagon-fill me-2"></i><span id="conn-banner-text"></span>
 </div>
 
+<!-- A new version was deployed while this page was open (C11) -->
+<div class="update-banner d-none" id="update-banner" role="alert" onclick="reloadPage()">
+    <i class="bi bi-arrow-repeat me-2"></i>The scoreboard was updated. Tap here to reload this page when the current tap or dialog is done.
+</div>
+
 <!-- Short messages: saved / NOT saved / what to do next -->
 <div class="ipad-toast d-none" id="ipad-toast" role="status" onclick="hideToast()">
     <span id="ipad-toast-text"></span>
@@ -91,6 +96,8 @@
             </div>
         </div>
     </div>
+    <!-- Taps the server has not answered yet -->
+    <div class="tap-status d-none" id="tap-status" role="status"></div>
 </div>
 
 <!-- Main Controls -->
@@ -363,9 +370,10 @@
             <i class="bi bi-trophy-fill me-2"></i><span id="confirm-title">Confirm Winner?</span>
         </div>
         <div class="confirm-winner-name" id="confirm-winner-name">-</div>
+        <!-- name | score – score | name: a long name wraps in its own column -->
         <div class="confirm-score">
             <span class="confirm-team-name confirm-team1" id="confirm-team1-name"></span>
-            <b id="confirm-team1-score">0</b> – <b id="confirm-team2-score">0</b>
+            <span class="confirm-score-nums"><b id="confirm-team1-score">0</b> – <b id="confirm-team2-score">0</b></span>
             <span class="confirm-team-name confirm-team2" id="confirm-team2-name"></span>
         </div>
         <div id="confirm-score-warning" class="alert alert-danger py-2 mb-3" style="display: none;"></div>
@@ -394,6 +402,26 @@
             <button class="btn btn-outline-secondary btn-sm" id="confirm-cancel-btn" onclick="cancelConfirmation()">
                 Cancel (Continue Match)
             </button>
+        </div>
+    </div>
+</div>
+
+<!-- Start Match with points already on the board -->
+<div class="confirm-overlay" id="start-score-overlay">
+    <div class="confirm-panel">
+        <div class="confirm-title">
+            <i class="bi bi-play-circle-fill me-2"></i><span id="start-score-title">The score is not 0–0</span>
+        </div>
+        <div class="undo-message" id="start-score-text"></div>
+        <div class="confirm-error" id="start-score-error" role="alert"></div>
+        <div class="d-grid gap-2">
+            <button class="btn btn-success btn-lg" id="start-reset-btn" onclick="startFromZero()">
+                <i class="bi bi-arrow-counterclockwise me-2"></i>Reset to 0–0 and start
+            </button>
+            <button class="btn btn-warning" id="start-keep-btn" onclick="startKeepingScore()">
+                <i class="bi bi-play-fill me-2"></i><span id="start-keep-label">Keep the score and start</span>
+            </button>
+            <button class="btn btn-outline-secondary" onclick="closeStartScoreDialog()">Cancel</button>
         </div>
     </div>
 </div>

@@ -3,11 +3,11 @@ Input blueprint - iPad controller routes.
 """
 from datetime import timedelta
 
-from flask import Blueprint, render_template, request, session
+from flask import Blueprint, jsonify, render_template, request, session
 
 from app import db, presence
 from app.models import Tournament, Match, Team, TVSession, as_utc, utc_now
-from app.blueprints.auth import login_required
+from app.blueprints.auth import api_login_required, login_required
 
 input_bp = Blueprint('input', __name__)
 
@@ -24,10 +24,21 @@ def _online_tv_codes():
         return set()
 
 
+def _phone_tv_codes():
+    """Codes of the TV pages open right now on a phone (a spectator on the TV
+    URL, not a real screen; Health flags them the same way)."""
+    try:
+        return {entry.get('tv_code') for entry in presence.live_tvs()
+                if entry.get('tv_code') and entry.get('device') == 'phone'}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
 def _tv_rows(tv_codes):
     """Every active TV session as a row for the landing page: online first,
     then the most recently seen. Long-gone codes are left out (counted)."""
     online = _online_tv_codes()
+    phones = _phone_tv_codes()
     now = utc_now()
     rows, hidden = [], 0
     for tv in TVSession.query.filter_by(is_active=True).all():
@@ -42,6 +53,7 @@ def _tv_rows(tv_codes):
             'tournament_id': tv.tournament_id,
             'tournament_name': tv.tournament.name if tv.tournament else None,
             'online': is_online,
+            'phone': tv.code in phones,
             'minutes_ago': minutes,
         })
     rows.sort(key=lambda r: (not r['online'], r['minutes_ago'] if r['minutes_ago'] is not None else 10 ** 9))
@@ -69,11 +81,19 @@ def input_index():
                           tournaments=tournaments,
                           tv_rows=tv_rows,
                           hidden_tvs=hidden_tvs,
-                          online_tv_count=sum(1 for r in tv_rows if r['online']),
+                          online_tv_count=sum(1 for r in tv_rows if r['online'] and not r['phone']),
                           current_tv_code=current_tv_code,
                           tv_codes=tv_codes,
                           control_all=control_all,
                           pair_tv=pair_tv)
+
+
+@input_bp.route('/tv-devices')
+@api_login_required
+def tv_devices():
+    """For the iPad's TV list: which of the TV pages open right now are on a
+    phone, so they are not shown as a working TV."""
+    return jsonify({'phones': sorted(_phone_tv_codes())})
 
 
 @input_bp.route('/tournament/<int:tournament_id>')
