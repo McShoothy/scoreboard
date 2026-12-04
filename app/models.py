@@ -507,3 +507,22 @@ class APIToken(db.Model):
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'expires_at': self.expires_at.isoformat() if self.expires_at else None
         }
+
+@db.event.listens_for(Tournament, 'before_insert')
+def _never_reuse_a_deleted_tournament_id(mapper, connection, target):
+    """SQLite gives a new row max(id) + 1, so after the newest tournament is
+    deleted (a rehearsal deleted on event morning) the next one would get its
+    id, and with it the deleted tournament's audit history: withdrawals,
+    forfeits and undos are derived from the audit log by tournament id. The
+    new tournament gets an id above every deleted one instead. PostgreSQL
+    sequences never hand an id out twice (and must not be bypassed)."""
+    if target.id is not None or connection.dialect.name != 'sqlite':
+        return
+    deleted = connection.execute(
+        db.select(db.func.max(AuditLog.tournament_id))
+        .where(AuditLog.action == 'tournament.delete')).scalar()
+    if not deleted:
+        return
+    highest = connection.execute(db.select(db.func.max(Tournament.id))).scalar() or 0
+    if deleted >= highest:
+        target.id = deleted + 1

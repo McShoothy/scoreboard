@@ -352,12 +352,27 @@ def _hide_champion_screen(tournament_id):
 
 # ==================== Withdrawn teams ====================
 
+def history_floor(tournament_id):
+    """The id of the newest 'tournament.delete' audit row for this tournament
+    id (0 if none). The audit log outlives a deleted tournament, and SQLite
+    hands the ids of the newest deleted rows out again, so a new tournament
+    (and its teams and matches) can have the ids of a deleted one. Audit
+    rows up to this id belong to the deleted tournament: state derived from
+    the audit log (withdrawals, forfeits, undos) only reads rows after it."""
+    from app.models import AuditLog
+    floor = (db.session.query(db.func.max(AuditLog.id))
+             .filter(AuditLog.tournament_id == tournament_id,
+                     AuditLog.action == 'tournament.delete').scalar())
+    return floor or 0
+
+
 def withdrawn_team_ids(tournament_id):
     """Teams withdrawn from this tournament (admin 'Withdraw' and not
     reinstated since). Kept in the audit log, so no schema change is needed."""
     from app.models import AuditLog
     rows = (AuditLog.query
             .filter(AuditLog.tournament_id == tournament_id,
+                    AuditLog.id > history_floor(tournament_id),
                     AuditLog.action.in_(('team.withdraw', 'team.reinstate')))
             .order_by(AuditLog.id).all())
     withdrawn = set()
@@ -375,7 +390,9 @@ def withdrawn_team_ids(tournament_id):
 
 def forfeit_withdrawn(tournament_id, withdrawn=None):
     """Complete every unfinished match with a withdrawn team: the opponent
-    wins by forfeit (scores stay as they are). When both teams withdrew,
+    wins by forfeit. The score is set to 0-0 (a forfeit counts only as a win
+    and a loss, never in the +/- tiebreak); a score the match had when the
+    team withdrew is kept in the audit entry. When both teams withdrew,
     nobody plays it: a group match is closed without a winner, and in a
     bracket team 1 moves on (its next match is then forfeited in turn), so
     such a match never becomes the live match. Repeats, since a forfeit can
@@ -401,6 +418,9 @@ def forfeit_withdrawn(tournament_id, withdrawn=None):
             opponent = target.team1_id if target.match_type in ELIMINATION_TYPES else None
         else:
             opponent = target.team2_id if target.team1_id in withdrawn else target.team1_id
+        partial = (target.team1_score or 0, target.team2_score or 0)
+        target.team1_score = 0
+        target.team2_score = 0
         target.winner_id = opponent
         target.is_completed = True
         target.completed_at = utc_now()
@@ -426,7 +446,7 @@ def forfeit_withdrawn(tournament_id, withdrawn=None):
                      tournament_id=tournament_id, match_id=target.id,
                      details={'winner_id': opponent, 'withdrawn_team_id': withdrawn_ids[0],
                               'withdrawn_team_ids': withdrawn_ids,
-                              'team1_score': target.team1_score, 'team2_score': target.team2_score})
+                              'team1_score': partial[0], 'team2_score': partial[1]})
         resolve_byes(tournament_id)
         db.session.flush()
         done.append(target)
@@ -495,7 +515,9 @@ def _untouched_since_undo(target):
     if target.is_completed or target.completed_at is not None:
         return False
     try:
-        last = (AuditLog.query.filter(AuditLog.match_id == target.id)
+        last = (AuditLog.query.filter(AuditLog.match_id == target.id,
+                                      AuditLog.tournament_id == target.tournament_id,
+                                      AuditLog.id > history_floor(target.tournament_id))
                 .order_by(AuditLog.id.desc()).first())
     except Exception:  # noqa: BLE001 - no history: be safe and refuse
         return False
@@ -513,7 +535,7 @@ def _plan_undo(match, plan):
             if reset.is_completed and reset.team2_id:
                 return 'The grand final reset has already been played; reset it first'
             if not reset.is_completed and (reset.team1_score or reset.team2_score):
-                if _untouched_since_undo(reset):
+                if reset.id == plan.get('clearable') or _untouched_since_undo(reset):
                     plan['clear_scores'].add(reset.id)
                 else:
                     return ('The grand final reset has already started '
@@ -535,9 +557,11 @@ def _plan_undo(match, plan):
                 return (f'{_team_label(team_id)} has already played {_match_label(target)}; '
                         f'reset it first')
         elif target.team1_score or target.team2_score:
-            if _untouched_since_undo(target):
+            if target.id == plan.get('clearable') or _untouched_since_undo(target):
                 # Its score is the result that was just undone (kept for
-                # correcting); pulling a team out makes it meaningless
+                # correcting), or it is the live match the operator agreed
+                # to send back to waiting: pulling a team out makes it
+                # meaningless
                 plan['clear_scores'].add(target.id)
             else:
                 return (f'{_match_label(target)} has already started '
@@ -547,14 +571,26 @@ def _plan_undo(match, plan):
     return None
 
 
-def undo_blocker(match, allow_paired_swiss=False):
+def undo_blocker(match, allow_paired_swiss=False, clearable=None):
     """Why this match's result can't be undone right now (None if it can).
-    Never changes anything."""
-    return _undo_plan(match, allow_paired_swiss)[0]
+    Never changes anything. `clearable`: see undo_match_result."""
+    return _undo_plan(match, allow_paired_swiss, clearable)[0]
 
 
-def _undo_plan(match, allow_paired_swiss=False):
-    plan = {'pulls': [], 'reopen': [], 'resets': [], 'clear_scores': set()}
+def fed_matches(match):
+    """Ids of the unfinished matches this result sent a team into (the team
+    is still there): undoing it pulls that team back out."""
+    ids = set()
+    for target_id, _, team_id in _feeds(match):
+        target = db.session.get(Match, target_id) if target_id and team_id else None
+        if target and not target.is_completed and team_id in (target.team1_id, target.team2_id):
+            ids.add(target.id)
+    return ids
+
+
+def _undo_plan(match, allow_paired_swiss=False, clearable=None):
+    plan = {'pulls': [], 'reopen': [], 'resets': [], 'clear_scores': set(),
+            'clearable': clearable}
     if not (match.is_completed and match.winner_id):
         return None, plan
     if not (match.team1_id and match.team2_id):
@@ -645,7 +681,8 @@ def _guarded_set(target, **values):
         setattr(target, name, value)
 
 
-def undo_match_result(match, keep_scores=False, claim=False, allow_paired_swiss=False):
+def undo_match_result(match, keep_scores=False, claim=False, allow_paired_swiss=False,
+                      clearable=None):
     """Reopen a completed match, pulling its winner/loser back out of the
     matches they were sent to (and reopening byes that result created).
 
@@ -665,10 +702,15 @@ def undo_match_result(match, keep_scores=False, claim=False, allow_paired_swiss=
 
     allow_paired_swiss=True (admin match editor only) lets an admin correct a
     Swiss result after the next round was paired; the pairings stay.
+
+    clearable=<match id>: the live match the operator agreed to send back to
+    waiting (iPad undo with force). If this result fed a team into it and it
+    already has points, its score is cleared instead of refusing the undo
+    (the caller keeps the old score in its audit entry).
     """
     if match.is_completed and match.winner_id:
-        reason, plan = (_undo_plan(match, allow_paired_swiss) if allow_paired_swiss
-                        else _undo_plan(match))
+        extra = (allow_paired_swiss, clearable) if allow_paired_swiss or clearable else ()
+        reason, plan = _undo_plan(match, *extra)
         if reason:
             return False, reason
         db.session.flush()
@@ -727,6 +769,8 @@ def _was_forfeited(match):
     forfeit_withdrawn, not undone or edited since)."""
     from app.models import AuditLog
     last = (AuditLog.query.filter(AuditLog.match_id == match.id,
+                                  AuditLog.tournament_id == match.tournament_id,
+                                  AuditLog.id > history_floor(match.tournament_id),
                                   AuditLog.action.in_(('match.forfeit', 'match.complete',
                                                        'match.undo', 'match.reset')))
             .order_by(AuditLog.id.desc()).first())
@@ -1142,6 +1186,7 @@ def tournament_roster(tournament_id):
     from app.models import AuditLog, Team
     ids = set()
     entry = (AuditLog.query.filter_by(tournament_id=tournament_id, action='bracket.generate')
+             .filter(AuditLog.id > history_floor(tournament_id))
              .order_by(AuditLog.id.desc()).first())
     details = entry.details_dict() if entry else None
     if isinstance(details, dict) and isinstance(details.get('team_ids'), list):

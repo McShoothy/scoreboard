@@ -14,17 +14,24 @@ Switch Sides on another iPad can't send the point to the other team.
 A tap may carry a "tap_id" (a string of up to 64 characters, unique per tap
 batch). A tap_id already applied is never applied again: an iPad that got no
 answer resends the same tap_id, and the server answers
-{ok: true, duplicate: true, match_id, team1_score, team2_score}.
+{ok: true, duplicate: true, match_id, team1_score, team2_score}. Applied tap
+ids are remembered in memory and kept in the tap's audit entry (saved in the
+same commit as the score), so a tap resent after a server restart is
+recognised too.
 
 Only the tournament's current, unfinished match with two teams can be scored
 (the conditions are part of the UPDATE, so a match finished a moment ago is
 never changed). Finished results are corrected in the admin match editor.
 """
+import json
+import logging
 from collections import OrderedDict
 
 from app import db, audit
 from app.models import Match
 from app.utils import MAX_SCORE, parse_id, parse_score
+
+logger = logging.getLogger(__name__)
 
 ERRORS = {
     'not_found': 'This match no longer exists. Reload.',
@@ -51,6 +58,24 @@ def _remember_tap(key):
     _applied_taps.move_to_end(key)
     while len(_applied_taps) > MAX_REMEMBERED_TAPS:
         _applied_taps.popitem(last=False)
+
+
+def _applied_before(match_id, tap_id):
+    """The tap was applied by an earlier run of the server (its audit entry
+    carries the tap_id): a resend after a restart must not count again."""
+    from app.models import AuditLog
+    try:
+        rows = (AuditLog.query
+                .filter(AuditLog.match_id == match_id, AuditLog.action == 'match.score',
+                        AuditLog.details.contains(json.dumps(tap_id, ensure_ascii=False),
+                                                  autoescape=True))
+                .all())
+    except Exception:  # noqa: BLE001 - the in-memory check still holds
+        db.session.rollback()
+        logger.exception('Could not look up tap %r of match %s', tap_id, match_id)
+        return False
+    return any(isinstance(row.details_dict(), dict) and row.details_dict().get('tap_id') == tap_id
+               for row in rows)
 
 
 def forget_taps():
@@ -156,8 +181,16 @@ def change_score(match_id, data):
                 return None, False, refusal('not_found')
             return None, False, {**ack(match), 'duplicate': True}
         _taps_in_flight.add(tap_key)
+        # (claimed first: this lookup is I/O, so another greenlet may run)
+        if _applied_before(match_id, tap_id):
+            _taps_in_flight.discard(tap_key)
+            _remember_tap(tap_key)
+            match = db.session.get(Match, match_id)
+            if match is None:
+                return None, False, refusal('not_found')
+            return None, False, {**ack(match), 'duplicate': True}
     try:
-        result = _apply(match_id, values, team_tap, mode)
+        result = _apply(match_id, values, team_tap, mode, tap_id=tap_id)
     finally:
         if tap_key is not None:
             _taps_in_flight.discard(tap_key)
@@ -166,7 +199,7 @@ def change_score(match_id, data):
     return result
 
 
-def _apply(match_id, values, team_tap, mode, retry=True):
+def _apply(match_id, values, team_tap, mode, retry=True, tap_id=None):
     match = db.session.get(Match, match_id)
     reason = _why_not(match)
     if reason:
@@ -202,10 +235,10 @@ def _apply(match_id, values, team_tap, mode, retry=True):
             db.session.refresh(match)
         if team_tap is not None and retry and _why_not(match) is None:
             # Sides switched meanwhile: the point goes to the team's new side
-            return _apply(match_id, {}, team_tap, mode, retry=False)
+            return _apply(match_id, {}, team_tap, mode, retry=False, tap_id=tap_id)
         return None, False, _why_not(match) or refusal('not_current')
     db.session.refresh(match)
-    audit.record_score(match, before, source=None)
+    audit.record_score(match, before, source=None, tap_id=tap_id)
     db.session.commit()
     return match, (match.team1_score, match.team2_score) != before or mode == 'absolute', None
 

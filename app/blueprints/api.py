@@ -11,6 +11,7 @@ from app.utils import sanitize_text, sanitize_message, generate_theme_css, THEME
 from app.registration import register_team
 from app.brackets import (complete_match_with_winner, MatchAlreadyCompleted, MatchNotCurrent,
                           find_last_result, undo_blocker, undo_match_result, ResultAlreadyUndone,
+                          fed_matches,
                           BracketChanged, left_out_reason)
 from app.realtime import (emit_score_update, emit_match_complete, emit_current_match_changed,
                           emit_display_update, emit_bracket_update, display_payload, match_summary)
@@ -94,7 +95,7 @@ def complete_match(match_id):
     a match another device has moved away from. The match list and other
     callers leave it out and may record a result for any unfinished match.
     A withdrawn team can't be the winner, and a group match left out at
-    playoff seeding can't get a result (400; the admin editor still can)."""
+    playoff seeding can't get a result (400; nor in the admin editor)."""
     match = db.get_or_404(Match, match_id)
     data = json_body()
     require_current = data.get('require_current') is True
@@ -244,9 +245,20 @@ def _match_being_played(tournament_id, undone, state):
     return None
 
 
-def _being_played_text(live):
-    return (f'{audit.team_name(live.team1)} vs {audit.team_name(live.team2)} is already being '
-            f'played (clock running or points scored). Undo anyway? That match goes back to waiting.')
+def _clears_live_score(live, undone):
+    """Undoing `undone` pulls a team out of the live match, which has points:
+    its score is cleared (undo-last with force)."""
+    return bool((live.team1_score or live.team2_score) and live.id in fed_matches(undone))
+
+
+def _being_played_text(live, undone=None):
+    text = (f'{audit.team_name(live.team1)} vs {audit.team_name(live.team2)} is already being '
+            f'played (clock running or points scored). Undo anyway? That match goes back to waiting')
+    if undone is not None and _clears_live_score(live, undone):
+        text += (f' and its score ({live.team1_score or 0}–{live.team2_score or 0}) is cleared, '
+                 'because a team in it goes back to the reopened match')
+    return text + '.'
+
 
 
 def _clock_left(state):
@@ -268,13 +280,15 @@ def get_last_result(tournament_id):
     match = find_last_result(tournament_id)
     if not match:
         return jsonify({'match': None, 'can_undo': False, 'reason': 'Nothing to undo'})
-    reason = undo_blocker(match)
+    state = DisplayState.query.filter_by(tournament_id=tournament_id).first()
+    live = _match_being_played(tournament_id, match, state)
+    # The live match's own score never blocks: undo-last asks first and
+    # (forced) sends it back to waiting
+    reason = undo_blocker(match, clearable=live.id if live is not None else None)
     result = {'match': _last_result_summary(match), 'can_undo': reason is None, 'reason': reason}
     if reason is None:
-        state = DisplayState.query.filter_by(tournament_id=tournament_id).first()
-        live = _match_being_played(tournament_id, match, state)
         if live is not None:
-            result['warning'] = _being_played_text(live)
+            result['warning'] = _being_played_text(live, match)
             result['live_match'] = {'id': live.id,
                                     'team1': live.team1.to_dict() if live.team1 else None,
                                     'team2': live.team2.to_dict() if live.team2 else None,
@@ -321,22 +335,25 @@ def undo_last_result(tournament_id):
     match = last
     live = _match_being_played(tournament_id, match, state)
     if live is not None and data.get('force') is not True:
-        reason = undo_blocker(match)  # a hard refusal says more than "undo anyway?"
+        # a hard refusal says more than "undo anyway?"
+        reason = undo_blocker(match, clearable=live.id)
         if reason:
             return jsonify({'error': reason, 'reason': reason}), 400
-        return jsonify({'error': _being_played_text(live), 'code': 'next_match_started',
+        return jsonify({'error': _being_played_text(live, match), 'code': 'next_match_started',
                         'live_match_id': live.id}), 409
     stopped = None
     if live is not None:
         stopped = {'match_id': live.id, 'teams': audit.match_teams(live),
                    'team1_score': live.team1_score or 0, 'team2_score': live.team2_score or 0,
-                   'clock_left': _clock_left(state)}
+                   'clock_left': _clock_left(state),
+                   'score_cleared': _clears_live_score(live, match)}
     before = audit.match_state(match)
     winner_id = match.winner_id
     winner_name = audit.team_name(match.winner, None)
     loser_name = audit.team_name(match.team2 if winner_id == match.team1_id else match.team1, None)
     try:
-        ok, reason = undo_match_result(match, keep_scores=True, claim=True)
+        ok, reason = undo_match_result(match, keep_scores=True, claim=True,
+                                       clearable=live.id if live is not None else None)
     except BracketChanged:
         return jsonify({'error': 'The bracket changed while undoing (the next match was just '
                                  'scored or completed); check it again',
@@ -372,7 +389,9 @@ def undo_last_result(tournament_id):
                  f'Undid result: {winner_name or "?"} beat {loser_name or "?"} '
                  f'{audit.score_text(*scores)} ({round_label}); match reopened'
                  + (f'; {stopped["teams"]} ({audit.score_text(stopped["team1_score"], stopped["team2_score"])}'
-                    f') was being played and went back to waiting' if stopped else ''),
+                    f') was being played and went back to waiting'
+                    + (' with its score cleared' if stopped['score_cleared'] else '')
+                    if stopped else ''),
                  tournament_id=tournament_id, match_id=match.id, source='ipad',
                  details=details)
     db.session.commit()
@@ -387,7 +406,8 @@ def undo_last_result(tournament_id):
     message = (f'Result undone – {team1} vs {team2} is live again with scores {t1}–{t2}. '
                'Pick the right winner when it is decided.')
     if stopped:
-        message += f' {stopped["teams"]} went back to waiting.'
+        message += (f' {stopped["teams"]} went back to waiting'
+                    + (' and its score was cleared.' if stopped['score_cleared'] else '.'))
     return jsonify({'success': True, 'match': match.to_dict(), 'message': message,
                     'team1_score': t1, 'team2_score': t2,
                     'stopped_match_id': stopped['match_id'] if stopped else None})
