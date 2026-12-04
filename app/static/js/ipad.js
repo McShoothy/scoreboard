@@ -146,6 +146,8 @@
         .filter(code => typeof code === 'string' && TV_CODE_RE.test(code));
     // code -> {online, tournament_id, tournament_name} from /api/tv/sessions
     let tvInfo = {};
+    // Codes whose TV page is open on a phone right now (not a real screen)
+    let phoneCodes = new Set();
 
     function saveTVs() {
         localStorage.setItem('connectedTVs_' + tournamentId, JSON.stringify(connectedTVs));
@@ -186,7 +188,9 @@
     // Re-read every recent TV: which are online, which follow this tournament,
     // and which were moved to another tournament since.
     function refreshTVs() {
-        return apiFetch('/api/tv/sessions').then(res => {
+        return Promise.all([apiFetch('/api/tv/sessions'), apiFetch('/input/tv-devices')]).then(([res, devices]) => {
+            phoneCodes = new Set(devices.ok && devices.data && Array.isArray(devices.data.phones)
+                ? devices.data.phones : []);
             if (!res.ok || !Array.isArray(res.data)) {
                 updateTVListDisplay();
                 return;
@@ -281,12 +285,15 @@
                 return;
             }
             res.data.forEach(tv => { tvInfo[tv.code] = tv; });
+            // Phones on the TV URL are not screens: not added
             const fresh = res.data.filter(tv => tv.online !== false && !connectedTVs.includes(tv.code) &&
-                (tv.tournament_id == null || tv.tournament_id === tournamentId));
+                !isPhone(tv.code) && (tv.tournament_id == null || tv.tournament_id === tournamentId));
             if (!fresh.length) {
-                const online = res.data.filter(tv => tv.online !== false).length;
+                const online = res.data.filter(tv => tv.online !== false && !isPhone(tv.code)).length;
+                const phones = res.data.filter(tv => tv.online !== false && isPhone(tv.code)).length;
                 showToast(online ? 'All TVs that are on are already in the list.'
-                                 : 'No TV is on right now. Open the TV display page on the screen first.', 'info');
+                                 : phones ? 'Only a phone has the TV page open – no TV. Open the TV display page on the screen.'
+                                          : 'No TV is on right now. Open the TV display page on the screen first.', 'info');
                 return;
             }
             Promise.all(fresh.map(tv => assignTV(tv.code, { quiet: true }))).then(results => {
@@ -328,6 +335,10 @@
         return !!(tvInfo[code] && tvInfo[code].online);
     }
 
+    function isPhone(code) {
+        return phoneCodes.has(code) || !!(tvInfo[code] && tvInfo[code].device === 'phone');
+    }
+
     function updateTVListDisplay() {
         const listEl = document.getElementById('tv-list');
         const noTVsEl = document.getElementById('no-tvs-message');
@@ -339,12 +350,17 @@
             noTVsEl.style.display = 'none';
             listEl.innerHTML = connectedTVs.map(code => {
                 const online = isTVOnline(code);
+                // A phone on the TV URL is no screen for the audience
+                const phone = online && isPhone(code);
+                const state = phone ? 'Phone (not a TV)' : online ? 'Online' : 'Offline';
+                const title = phone ? 'This TV page is open on a phone, not on a TV. Open the TV page on the real screen.'
+                                    : state;
                 return `
-                <div class="tv-chip ${online ? '' : 'offline'}" data-code="${code}">
-                    <span class="status-dot" title="${online ? 'Online' : 'Offline'}"></span>
-                    <i class="bi bi-tv"></i>
-                    <span class="tv-code">${code}</span>
-                    <span class="tv-state">${online ? 'Online' : 'Offline'}</span>
+                <div class="tv-chip ${online ? '' : 'offline'}${phone ? ' phone' : ''}" data-code="${code}">
+                    <span class="status-dot" title="${title}"></span>
+                    <i class="bi ${phone ? 'bi-phone' : 'bi-tv'}"></i>
+                    <span class="tv-code" title="${title}">${code}</span>
+                    <span class="tv-state">${state}</span>
                     <span class="remove-tv" onclick="removeTV('${code}')" title="Remove from this list">
                         <i class="bi bi-x-circle"></i>
                     </span>
@@ -449,12 +465,46 @@
         hasConnected = true;
         setOffline(false);
         if (reconnected) {
+            // Taps still waiting for an answer go out again (same tap_id)
+            resendPendingTaps();
             // Anything may have changed while this iPad was away
             loadDisplayState({ resync: true });
             loadOutcome();
             showToast('Connection back. Scores re-loaded from the server.', 'success', 4000);
         }
     });
+
+    // C11: the server's version, sent on every connect. A different one after
+    // a reconnect means a new version was deployed: this page runs old code.
+    let serverVersion = null;
+    let updateWaiting = false;
+    socket.on('server_info', function (data) {
+        const version = data && data.version != null ? String(data.version) : '';
+        if (!version) return;
+        if (serverVersion === null) {
+            serverVersion = version;
+            return;
+        }
+        if (version === serverVersion) return;
+        updateWaiting = true;
+        reloadForUpdateWhenIdle();
+    });
+
+    function anyDialogOpen() {
+        return isOverlayOpen() || ['undo-overlay', 'start-score-overlay']
+            .some(id => document.getElementById(id).classList.contains('active'));
+    }
+
+    // Reload into the new version, but never under a pending tap or an open
+    // dialog: then a banner asks the operator to reload
+    function reloadForUpdateWhenIdle() {
+        if (!updateWaiting) return;
+        if (pendingTaps.size === 0 && !anyDialogOpen() && !confirmBusy && !undoBusy && !resetBusy && !startBusy) {
+            reloadPage();
+            return;
+        }
+        document.getElementById('update-banner').classList.remove('d-none');
+    }
 
     socket.on('disconnect', function () {
         setOffline(true);
@@ -483,23 +533,71 @@
     });
 
     // ==================== Scores (taps are sent as +1/-1) ====================
+    // Each tap names its team (not the side, so a Switch Sides on another
+    // device can't redirect it) and carries a tap_id. The server applies a
+    // tap_id once, so a tap whose answer is late is sent again with the same
+    // id until the server answers: it never counts twice, and it is never
+    // taken off the screen unless the server explicitly refuses it.
     let serverScores = [PAGE.team1Score || 0, PAGE.team2Score || 0];
-    let pendingDelta = [0, 0];
-    let inflight = 0;
+    // tap_id -> {id, matchId, idx, delta, payload, attempts, unconfirmed}
+    const pendingTaps = new Map();
+    let inflight = 0;  // taps not yet answered (pendingTaps.size)
     let tapSeq = 0;
     let lastAppliedSeq = 0;
     let scoresDirty = false;
+    // A tap went unanswered: told the operator once, until all are answered
+    let stallWarned = false;
+    // Another device switched the sides: this page reloads once its taps are in
+    let sidesSwitched = false;
+
+    function newTapId() {
+        try {
+            if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+        } catch (e) { /* not a secure context: fall through */ }
+        return 't' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12) +
+            '-' + (++tapSeq).toString(36);
+    }
+
+    function pendingDeltaFor(idx) {
+        let total = 0;
+        pendingTaps.forEach(tap => {
+            if (tap.idx === idx && tap.matchId === currentMatchId) total += tap.delta;
+        });
+        return total;
+    }
+
+    function unconfirmedCount() {
+        let n = 0;
+        pendingTaps.forEach(tap => { if (tap.unconfirmed) n++; });
+        return n;
+    }
 
     function renderScores() {
-        team1Score = Math.max(0, serverScores[0] + pendingDelta[0]);
-        team2Score = Math.max(0, serverScores[1] + pendingDelta[1]);
+        const pending = [pendingDeltaFor(0), pendingDeltaFor(1)];
+        team1Score = Math.max(0, serverScores[0] + pending[0]);
+        team2Score = Math.max(0, serverScores[1] + pending[1]);
         const el1 = document.getElementById('team1-score');
         const el2 = document.getElementById('team2-score');
         el1.textContent = team1Score;
         el2.textContent = team2Score;
-        el1.classList[pendingDelta[0] ? 'add' : 'remove']('score-pending');
-        el2.classList[pendingDelta[1] ? 'add' : 'remove']('score-pending');
+        el1.classList[pending[0] ? 'add' : 'remove']('score-pending');
+        el2.classList[pending[1] ? 'add' : 'remove']('score-pending');
+        renderTapStatus();
         renderClock();
+    }
+
+    // Under the scores: taps the server has not answered yet
+    function renderTapStatus() {
+        const status = document.getElementById('tap-status');
+        const waiting = unconfirmedCount();
+        if (!waiting) {
+            status.classList.add('d-none');
+            status.textContent = '';
+            return;
+        }
+        status.textContent = 'Sending ' + waiting + ' tap' + (waiting > 1 ? 's' : '') + '… ' +
+            'No answer from the server yet. Do NOT tap again – the score updates when it answers.';
+        status.classList.remove('d-none');
     }
 
     function setServerScores(s1, s2) {
@@ -517,51 +615,101 @@
             showConnBanner();
             return;
         }
+        if (sidesSwitched) {
+            showToast('The teams were switched on another device. This page is reloading – tap again after it has.');
+            return;
+        }
         if (!isConnected()) {
             setOffline(true);
             showToast('Offline: that tap was NOT sent. Tap again when the red bar is gone.');
             return;
         }
         const idx = team === 1 ? 0 : 1;
-        const matchId = currentMatchId;
-        const seq = ++tapSeq;
-        pendingDelta[idx] += delta;
-        inflight++;
+        const teamId = team === 1 ? team1Id : team2Id;
+        if (teamId == null) {
+            showToast('This match does not have two teams yet.');
+            return;
+        }
+        const id = newTapId();
+        const tap = {
+            id: id, matchId: currentMatchId, idx: idx, delta: delta, attempts: 0, unconfirmed: false,
+            payload: { match_id: currentMatchId, team_id: teamId, delta: delta, tap_id: id },
+        };
+        pendingTaps.set(id, tap);
+        inflight = pendingTaps.size;
         renderScores();
+        sendTap(tap);
+    }
 
-        const payload = { match_id: matchId };
-        payload[team === 1 ? 'team1_delta' : 'team2_delta'] = delta;
-        emitWithAck('update_score', payload, (err, res) => {
-            inflight--;
-            pendingDelta[idx] -= delta;
-            if (matchId !== currentMatchId) return;
-            if (!err && res && res.ok) {
-                // Acks may overtake each other: never step back to an older one
-                if (seq > lastAppliedSeq && typeof res.team1_score === 'number' &&
-                    typeof res.team2_score === 'number') {
-                    lastAppliedSeq = seq;
-                    serverScores = [res.team1_score, res.team2_score];
-                } else {
-                    scoresDirty = true;
-                }
-            } else {
-                scoresDirty = true;
-                if (res && res.code === 'auth') {
-                    setLoggedOut();
-                } else if (res && (res.code === 'completed' || res.code === 'not_current')) {
-                    matchGone(res.error || 'This match is no longer the current match.');
-                } else if (err) {
-                    showToast('A score tap was not confirmed by the server. Check the score on the TV.');
-                } else {
-                    showToast('Score NOT saved: ' + ((res && res.error) || 'the server refused it') + '.');
-                }
+    function sendTap(tap) {
+        const attempt = ++tap.attempts;
+        const seq = ++tapSeq;
+        emitWithAck('update_score', tap.payload, (err, res) => onTapAnswer(tap, attempt, seq, err, res));
+    }
+
+    // Send again every tap still waiting for its answer (same tap_id: the
+    // server applies each one once)
+    function resendPendingTaps() {
+        if (loggedOut || !isConnected()) return;
+        pendingTaps.forEach(tap => {
+            if (tap.unconfirmed && tap.matchId === currentMatchId) sendTap(tap);
+        });
+    }
+
+    function onTapAnswer(tap, attempt, seq, err, res) {
+        if (pendingTaps.get(tap.id) !== tap) return;  // already answered
+        if (err) {
+            // No answer in time. The tap may still arrive (a slow network
+            // delays it, it doesn't lose it): keep it on screen and send it
+            // again with the same id. A newer attempt is already on its way.
+            if (attempt !== tap.attempts) return;
+            tap.unconfirmed = true;
+            if (!stallWarned) {
+                stallWarned = true;
+                showToast('No answer from the server yet. Your tap is kept and sent again – do NOT tap again.',
+                          'error', 10000);
             }
             renderScores();
-            if (inflight === 0 && scoresDirty) {
-                scoresDirty = false;
-                loadDisplayState({ resync: true });
+            // Offline: sent again on reconnect (see 'connect')
+            if (!loggedOut && isConnected()) sendTap(tap);
+            return;
+        }
+        pendingTaps.delete(tap.id);
+        inflight = pendingTaps.size;
+        if (tap.matchId !== currentMatchId) return;
+        if (res && res.ok) {
+            // Acks may overtake each other: never step back to an older one.
+            // After a Switch Sides elsewhere the server's team 1 is our team 2:
+            // don't show its numbers under our names (the page reloads).
+            if (!sidesSwitched && seq > lastAppliedSeq && typeof res.team1_score === 'number' &&
+                typeof res.team2_score === 'number') {
+                lastAppliedSeq = seq;
+                serverScores = [res.team1_score, res.team2_score];
+            } else {
+                scoresDirty = true;
             }
-        });
+        } else {
+            // Refused (or no ok at all): this tap was not saved
+            scoresDirty = true;
+            if (res && res.code === 'auth') {
+                setLoggedOut();
+            } else if (res && (res.code === 'completed' || res.code === 'not_current')) {
+                matchGone(res.error || 'This match is no longer the current match.');
+            } else {
+                showToast('Score NOT saved: ' + ((res && res.error) || 'the server refused it').replace(/\.+$/, '') + '.');
+            }
+        }
+        renderScores();
+        if (inflight === 0) {
+            if (stallWarned) {
+                stallWarned = false;
+                if (res && res.ok) showToast('The server answered: your taps are saved.', 'success', 4000);
+            }
+            if (scoresDirty) {
+                scoresDirty = false;
+                if (!sidesSwitched) loadDisplayState({ resync: true });
+            }
+        }
     }
 
     // The current match was finished or replaced elsewhere: say so, then load
@@ -613,8 +761,21 @@
     socket.on('score_update', function (data) {
         if (!data || data.match_id !== currentMatchId) return;
         if (data.swap) {
-            // Teams changed sides: this page's team 1/team 2 are now wrong
-            reloadOrExplain('The teams were switched on another device.');
+            // Teams changed sides: this page's team 1/team 2 are now wrong.
+            // Taps already sent name their team, so they still count for it;
+            // new taps wait for the reload.
+            sidesSwitched = true;
+            if (switchingHere) {
+                // Our own Switch Sides: its answer reloads the page
+                reloadWhenTapsSaved();
+                return;
+            }
+            if (isOverlayOpen()) {
+                reloadOrExplain('The teams were switched on another device.');
+                return;
+            }
+            showToast('The teams were switched on another device. Reloading so the sides match…', 'info', 8000);
+            reloadWhenTapsSaved();
             return;
         }
         if (inflight > 0) {
@@ -662,6 +823,16 @@
             return;
         }
         setTimeout(reloadPage, 300);
+    }
+
+    // Reload, but only once every tap sent from here has been answered (a
+    // reload would drop a tap the server has not taken yet)
+    function reloadWhenTapsSaved() {
+        if (pendingTaps.size === 0) {
+            setTimeout(reloadPage, 300);
+            return;
+        }
+        setTimeout(reloadWhenTapsSaved, 500);
     }
 
     // What the tournament's screens show changed (this or another iPad, the
@@ -790,7 +961,9 @@
         }
         if (info.state === 'idle') {
             el.textContent = formatTime(PAGE.timerDuration || 0);
-            label.textContent = 'Clock not started';
+            // Points but no clock: stopped (an undo or a match switch clears
+            // it), or tapped before the start
+            label.textContent = (serverScores[0] || serverScores[1]) ? 'Clock stopped' : 'Clock not started';
             el.classList.add('clock-idle');
         } else if (info.state === 'countdown') {
             el.textContent = '3-2-1';
@@ -807,7 +980,11 @@
             el.classList.add('clock-overtime');
         } else {
             el.textContent = 'TIME';
-            label.textContent = 'Time is up – confirm the winner';
+            // Also right after a reload, when the TV's prompt is gone: say
+            // which button confirms the result
+            const leader = serverScores[0] > serverScores[1] ? team1Name : team2Name;
+            label.textContent = leader ? 'Time is up – tap "' + leader + ' Wins" to confirm'
+                                       : 'Time is up – confirm the winner';
             el.classList.add('clock-time');
         }
     }
@@ -944,7 +1121,79 @@
             !confirm('This match has already been started. Restart the 3-2-1 and a new clock?')) {
             return;
         }
+        if (loggedOut) {
+            showConnBanner();
+            showToast('Start NOT sent: you are logged out. Log in again.');
+            return;
+        }
+        if (info.state === 'idle' && (team1Score || team2Score)) {
+            // Points before the start (a test tap, or a reopened match): ask
+            openStartScoreDialog();
+            return;
+        }
+        sendStart();
+    }
 
+    // ---- "Score is 1–0 before the start" dialog
+    function openStartScoreDialog() {
+        const score = team1Score + '–' + team2Score;
+        document.getElementById('start-score-title').textContent = 'The score is ' + score + ' before the start';
+        document.getElementById('start-score-text').textContent =
+            (team1Name || 'Team 1') + ' ' + team1Score + ', ' + (team2Name || 'Team 2') + ' ' + team2Score +
+            '. Keep these points, or reset to 0–0?';
+        document.getElementById('start-keep-label').textContent = 'Keep ' + score + ' and start';
+        document.getElementById('start-score-error').textContent = '';
+        document.getElementById('start-score-overlay').classList.add('active');
+    }
+
+    function closeStartScoreDialog() {
+        document.getElementById('start-score-overlay').classList.remove('active');
+    }
+
+    function startKeepingScore() {
+        closeStartScoreDialog();
+        sendStart();
+    }
+
+    let resetBusy = false;
+    function startFromZero() {
+        if (resetBusy) return;
+        if (pendingTaps.size > 0) {
+            document.getElementById('start-score-error').textContent = 'Wait a moment: a score tap is still being saved.';
+            return;
+        }
+        if (!isConnected()) {
+            setOffline(true);
+            document.getElementById('start-score-error').textContent =
+                'Offline: nothing was changed. Try again when the red bar is gone.';
+            return;
+        }
+        resetBusy = true;
+        const matchId = currentMatchId;
+        // Absolute 0–0 (the same for either side order)
+        emitWithAck('update_score', { match_id: matchId, team1_score: 0, team2_score: 0 }, (err, res) => {
+            resetBusy = false;
+            if (!err && res && res.ok) {
+                if (matchId === currentMatchId) setServerScores(0, 0);
+                closeStartScoreDialog();
+                sendStart();
+                return;
+            }
+            if (res && res.code === 'auth') setLoggedOut();
+            if (res && (res.code === 'completed' || res.code === 'not_current')) {
+                closeStartScoreDialog();
+                matchGone(res.error || 'This match is no longer the current match.');
+                return;
+            }
+            document.getElementById('start-score-error').textContent = err
+                ? 'No answer from the server. Check the score, then try again.'
+                : 'Score NOT reset: ' + ((res && res.error) || 'the server refused it') + '. The match was not started.';
+            loadDisplayState({ resync: true });
+        });
+    }
+
+    function sendStart() {
+        if (startBusy) return;
         const minutes = parseInt(document.getElementById('timer-minutes').value) || 0;
         const seconds = parseInt(document.getElementById('timer-seconds').value) || 0;
         const timerDuration = minutes * 60 + seconds || PAGE.timerDuration;
@@ -977,10 +1226,18 @@
         });
     }
 
+    // This iPad's own Switch Sides is on its way (its score_update is no news)
+    let switchingHere = false;
     function switchSides() {
         if (!currentMatchId) return;
+        if (pendingTaps.size > 0) {
+            showToast('Wait a moment: a score tap is still being saved.', 'info');
+            return;
+        }
         if (!confirm('Switch teams (Red/Blue) and their scores?')) return;
+        switchingHere = true;
         apiFetch(`/api/match/${currentMatchId}/swap-teams`, { method: 'POST', body: {} }).then(res => {
+            switchingHere = false;
             if (res.ok) {
                 reloadPage();
             } else {
@@ -996,7 +1253,9 @@
             return;
         }
         if (inflight > 0) {
-            showToast('Wait a moment: a score tap is still being saved.', 'info');
+            showToast(unconfirmedCount() ? 'Wait: a score tap has no answer from the server yet. ' +
+                      'Pick the winner once the score has updated.'
+                                         : 'Wait a moment: a score tap is still being saved.', 'info');
             return;
         }
         pendingWinner = {
@@ -1012,6 +1271,9 @@
     }
 
     // ==================== Winner confirmation ====================
+    // After this long without an answer the dialog says the result may still be saved
+    const CONFIRM_SLOW_MS = 8000;
+    let confirmToken = 0;
     let confirmBusy = false;
     let completedHere = false;
     let resultRecordedElsewhere = false;
@@ -1116,15 +1378,35 @@
         if (!pendingWinner || pendingWinner.winner_id == null || confirmBusy) return;
         const btn = document.getElementById('confirm-winner-btn');
         const sent = pendingWinner;
+        const label = document.getElementById('confirm-winner-label');
+        const labelBefore = label.textContent;
+        const token = ++confirmToken;
         confirmBusy = true;
         btn.disabled = true;
+        label.textContent = 'Saving…';
         setConfirmError('');
+        // While the result is on its way it can't be called back: no Cancel
+        document.getElementById('confirm-adjust-btn').classList.add('d-none');
+        document.getElementById('confirm-cancel-btn').classList.add('d-none');
+        setTimeout(() => {
+            if (!confirmBusy || token !== confirmToken) return;
+            setConfirmError('No answer from the server yet. The result may still be saved – do NOT confirm again. ' +
+                            'Wait, or tap "OK – load the current match" to see what was saved.');
+            document.getElementById('confirm-reload-btn').classList.remove('d-none');
+        }, CONFIRM_SLOW_MS);
         apiFetch('/api/match/' + sent.match_id + '/complete', {
             method: 'POST',
             body: { winner_id: sent.winner_id },
         }).then(res => {
+            if (token !== confirmToken) return;
             confirmBusy = false;
             btn.disabled = false;
+            label.textContent = labelBefore;
+            if (!res.ok) {
+                document.getElementById('confirm-reload-btn').classList.add('d-none');
+                document.getElementById('confirm-adjust-btn').classList.remove('d-none');
+                document.getElementById('confirm-cancel-btn').classList.remove('d-none');
+            }
             if (res.ok) {
                 completedHere = true;
                 hideConfirmation();
@@ -1456,6 +1738,7 @@
     function describeResult(match) {
         const winner = match.winner ? match.winner.name : '?';
         const loser = match.loser ? match.loser.name : '?';
+        if (match.forfeit) return winner + ' won by forfeit (' + loser + ' withdrew)';
         return winner + ' beat ' + loser + ' ' + match.winner_score + '–' + match.loser_score;
     }
 
@@ -1499,21 +1782,39 @@
             });
     }
 
-    function confirmUndoLast() {
+    function confirmUndoLast(force) {
         if (!undoMatchId || undoBusy) return;
         undoBusy = true;
         document.getElementById('undo-confirm-btn').disabled = true;
+        const body = Object.assign({ match_id: undoMatchId }, undoConfirmed || {}, force === true ? { force: true } : {});
         fetch('/api/tournament/' + tournamentId + '/undo-last', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(Object.assign({ match_id: undoMatchId }, undoConfirmed || {}))
+            body: JSON.stringify(body)
         })
-            .then(r => r.json().then(data => ({ ok: r.ok, status: r.status, data: data })))
+            .then(r => Promise.resolve(r.json()).catch(() => ({}))
+                .then(data => ({ ok: r.ok, status: r.status, data: data || {} })))
             .then(({ ok, status, data }) => {
                 undoBusy = false;
                 if (ok && data.success) {
                     closeUndoLast();
-                    location.reload();
+                    // Said after the reload, which shows the reopened match
+                    saveNotice(undoneText(data.match));
+                    reloadPage();
+                    return;
+                }
+                if (status === 409 && data && data.code === 'next_match_started' && force !== true) {
+                    // C14: the next match is being played. Ask, then undo anyway.
+                    if (confirm(data.error || 'The next match is already being played. Undo anyway? ' +
+                                'That match goes back to waiting.')) {
+                        confirmUndoLast(true);
+                        return;
+                    }
+                    undoMatchId = null;
+                    setUndoDialog({ title: 'Not undone', result: document.getElementById('undo-result').textContent,
+                                    round: document.getElementById('undo-round').textContent,
+                                    message: 'Nothing was changed. The match being played goes on.',
+                                    canUndo: false });
                     return;
                 }
                 if (status === 401 || (data && data.code === 'auth')) setLoggedOut();
@@ -1535,4 +1836,42 @@
         document.getElementById('undo-overlay').classList.remove('active');
     }
 
+    // "Result undone – A vs B is live again with scores 2–1"
+    function undoneText(match) {
+        if (!match) return 'Result undone – the match is live again. Pick the right winner.';
+        const name = t => (t && t.name) || 'TBD';
+        return 'Result undone – ' + name(match.team1) + ' vs ' + name(match.team2) + ' is live again with scores ' +
+            (match.team1_score || 0) + '–' + (match.team2_score || 0) + '. Correct the score or pick the right winner.';
+    }
+
+    // ==================== Messages that outlive a reload ====================
+    const NOTICE_KEY = 'ipadNotice_' + tournamentId;
+
+    function saveNotice(text) {
+        try {
+            localStorage.setItem(NOTICE_KEY, JSON.stringify({ text: text, at: Date.now() }));
+        } catch (e) { /* private mode: the reload still shows the match */ }
+    }
+
+    function showSavedNotice() {
+        let notice = null;
+        try {
+            notice = JSON.parse(localStorage.getItem(NOTICE_KEY) || 'null');
+            localStorage.removeItem(NOTICE_KEY);
+        } catch (e) { notice = null; }
+        // Only right after the reload it was saved for
+        if (notice && notice.text && Date.now() - Number(notice.at) < 60000) {
+            showToast(notice.text, 'success', 10000);
+        }
+    }
+
+    // The tab comes back (iPad woke up): re-check login, TVs and scores
+    document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') {
+            refreshTVs();
+            if (pendingTaps.size === 0) loadDisplayState({ resync: true });
+        }
+    });
+
     renderScores();
+    showSavedNotice();

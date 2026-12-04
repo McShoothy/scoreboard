@@ -17,12 +17,19 @@
         font-size: 1.5rem;
         font-weight: bold;
         margin-bottom: 0.3rem;
+        /* A 20-character name without spaces wraps inside its own panel
+           instead of running into the other team's name */
+        min-width: 0;
+        overflow-wrap: anywhere;
+        line-height: 1.15;
     }
 
     .team-players {
         font-size: 0.9rem;
         color: #9a9ab0;
         margin-bottom: 0.5rem;
+        min-width: 0;
+        overflow-wrap: anywhere;
     }
 
     .score-display {
@@ -351,10 +358,19 @@
         color: #ffc107;
     }
 
+    /* name | score – score | name: long names wrap in their own column */
     .confirm-score {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+        align-items: center;
+        gap: 0.75rem;
         font-size: 2rem;
         color: #e8e8e8;
         margin-bottom: 1.5rem;
+    }
+
+    .confirm-score-nums {
+        white-space: nowrap;
     }
 
     .overtime-badge {
@@ -687,14 +703,71 @@
     .confirm-team-name {
         font-size: 1rem;
         color: #9a9ab0;
+        min-width: 0;
+        overflow-wrap: anywhere;
+        line-height: 1.2;
     }
 
     .confirm-team-name.confirm-team1 {
         color: #4dabf7;
+        text-align: right;
     }
 
     .confirm-team-name.confirm-team2 {
         color: #ff6b6b;
+        text-align: left;
+    }
+
+    .confirm-winner-name {
+        overflow-wrap: anywhere;
+    }
+
+    .confirm-error:empty {
+        display: none;
+    }
+
+    /* Taps sent but not answered by the server yet */
+    .tap-status {
+        margin-top: 0.75rem;
+        padding: 0.5rem 0.8rem;
+        border-radius: 8px;
+        background: rgba(255, 193, 7, 0.15);
+        border: 1px solid #ffc107;
+        color: #ffe066;
+        font-weight: 600;
+        text-align: center;
+    }
+
+    /* A new version was deployed: reload when convenient (under the
+       connection banner, which matters more; clear of the toasts) */
+    .update-banner {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        z-index: 10000;
+        padding: 0.9rem 1rem;
+        font-size: 1.05rem;
+        font-weight: 600;
+        text-align: center;
+        color: #212529;
+        background: #ffd43b;
+        cursor: pointer;
+        text-decoration: underline;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+    }
+
+    /* A TV page open on a phone: not a screen the audience sees */
+    .tv-chip.phone {
+        opacity: 0.6;
+    }
+
+    .tv-chip.phone .tv-state {
+        color: #adb5bd;
+    }
+
+    .tv-chip.phone .status-dot {
+        background: #adb5bd;
     }
 
     .confirm-level-text {

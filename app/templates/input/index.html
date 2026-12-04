@@ -195,7 +195,9 @@
                         id="tv-row-{{ tv.code }}">
                         <div>
                             <span class="tv-code">{{ tv.code }}</span>
-                            {% if tv.online %}
+                            {% if tv.online and tv.phone %}
+                            <span class="badge bg-secondary ms-2" title="This TV page is open on a phone. Open the TV page on the real screen.">Phone (not a TV)</span>
+                            {% elif tv.online %}
                             <span class="badge bg-success ms-2"><i class="bi bi-circle-fill me-1"></i>Online</span>
                             {% else %}
                             <span class="badge bg-secondary ms-2">Offline{% if tv.minutes_ago is not none %} · seen {{ tv.minutes_ago }} min ago{% endif %}</span>
