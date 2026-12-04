@@ -7,8 +7,9 @@ import io
 import base64
 
 from app import db, audit, presence
-from app.models import Tournament, Match, Team, TVSession
+from app.models import DisplayState, Tournament, Match, Team, TVSession
 from app import tournament_state
+from app.utils import generate_theme_css
 
 display = Blueprint('display', __name__)
 
@@ -70,6 +71,91 @@ def display_tournament(tournament_id):
                            view=tournament_state.bracket_view(tournament, matches))
 
 
+# A bracket column taller than this many matches is unreadable on a 1080p
+# TV once the whole tree is scaled to fit the screen height (a 720p screen
+# asks for fewer: ?rows=4); more columns side by side than WIDE_BRACKET are
+# too small across the width
+BIG_ROUND = 8
+WIDE_BRACKET = 8
+
+
+def _open_focus(matches):
+    """The match the bracket is about now: the live one, else the next one
+    that can be played, else the next one still open."""
+    order = sorted(matches, key=lambda m: (m.round_number, m.match_number, m.id))
+    for test in (lambda m: m.is_current and not m.is_completed,
+                 lambda m: not m.is_completed and m.team1_id and m.team2_id,
+                 lambda m: not m.is_completed):
+        found = next((m for m in order if test(m)), None)
+        if found:
+            return found
+    return None
+
+
+def _sections(match, count, parts):
+    """Which of `parts` equal slices of the tree (1-based) a match belongs
+    to: round r match n feeds round r+1 match ceil(n/2), so the first half
+    of every round is one half of the tree, and so on."""
+    c, n = count[match.round_number], match.match_number
+    if c >= parts:
+        return {-(-n * parts // c)}
+    span = parts // c
+    return set(range((n - 1) * span + 1, n * span + 1))
+
+
+def elimination_focus(tournament, matches, rows=BIG_ROUND):
+    """For a big elimination bracket (16+ teams), the part a TV can show
+    readably: (matches to show, note for the header or None).
+
+    - big rounds that are over are left out (their winners are in the next
+      round);
+    - a round still too tall (round 1 of 32 teams) shows only the half (or
+      quarter) of the tree with the live match;
+    - a double-elimination bracket too wide shows the winners or the losers
+      side (with the grand final), whichever the live match is in.
+    Smaller brackets are shown whole."""
+    fmt = tournament.format or 'single_elimination'
+    if fmt not in tournament_state.ELIMINATION_FORMATS or not matches:
+        return matches, None
+    count = {}
+    for m in matches:
+        count[m.round_number] = count.get(m.round_number, 0) + 1
+    if max(count.values()) <= rows and len(count) <= WIDE_BRACKET:
+        return matches, None
+
+    notes = []
+    focus = _open_focus(matches)
+    shown = matches
+    if fmt == 'double_elimination' and len(count) > WIDE_BRACKET and focus:
+        losers = focus.match_type == 'losers_bracket'
+        shown = [m for m in shown if m.match_type in ('finals', 'finals_reset')
+                 or (m.match_type == 'losers_bracket') == losers]
+        notes.append('Losers bracket' if losers else 'Winners bracket')
+
+    done = {r for r in count if count[r] > max(2, rows // 2)
+            and all(m.is_completed for m in shown if m.round_number == r)}
+    if done and any(m.round_number not in done for m in shown):
+        shown = [m for m in shown if m.round_number not in done]
+        notes.append('finished rounds hidden')
+
+    splittable = [m for m in shown if m.match_type == 'bracket']
+    parts = 1
+    while splittable and max(count[m.round_number] for m in splittable) / parts > rows:
+        parts *= 2
+    if parts > 1:
+        anchor = focus if focus in splittable else _open_focus(splittable)
+        if anchor:
+            part = min(_sections(anchor, count, parts))
+            shown = [m for m in shown
+                     if m.match_type != 'bracket' or part in _sections(m, count, parts)]
+            notes.append(('top half' if part == 1 else 'bottom half') if parts == 2
+                         else f'part {part} of {parts}')
+    if not notes:
+        return matches, None
+    note = ', '.join(notes)
+    return shown, note[0].upper() + note[1:]
+
+
 @display.route('/bracket/<int:tournament_id>')
 def display_bracket(tournament_id):
     """Dedicated bracket display - optimized for TV screens."""
@@ -89,9 +175,20 @@ def display_bracket(tournament_id):
         if focus is None and group:
             focus = max(m.round_number for m in group)
         shown = [m for m in matches if m.match_type != 'group' or m.round_number == focus]
+    # ?rows=N: the most matches a column may have on this screen (the page
+    # asks for fewer on a small TV)
+    rows = request.args.get('rows', type=int) or BIG_ROUND
+    shown, focus_note = elimination_focus(tournament, shown, rows=max(2, min(rows, 16)))
     registered = Team.query.filter_by(tournament_id=tournament_id).count()
+    # The TV's theme (the bracket is a page of its own inside the TV page);
+    # read only: no display state is created for a page view
+    state = DisplayState.query.filter_by(tournament_id=tournament_id).first()
+    theme_id = (state.theme if state else None) or 'dark-orange'
     return render_template('display/bracket.html', tournament=tournament, matches=shown, teams=teams,
                            all_matches=matches, standings=standings, registered=registered,
+                           focus_note=focus_note,
+                           forfeit_ids=tournament_state.forfeit_match_ids(tournament_id),
+                           theme_id=theme_id, theme_css=generate_theme_css(theme_id),
                            view=tournament_state.bracket_view(tournament, matches))
 
 
@@ -100,7 +197,10 @@ def display_scoreboard(tournament_id):
     """Display the scoreboard."""
     tournament = db.get_or_404(Tournament, tournament_id)
     current_match = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
-    return render_template('display/scoreboard.html', tournament=tournament, current_match=current_match)
+    # Nothing live: say where the tournament stands (finished: the champion)
+    outcome = None if current_match else tournament_state.outcome(tournament)
+    return render_template('display/scoreboard.html', tournament=tournament, current_match=current_match,
+                           outcome=outcome)
 
 
 def _viewer_request():

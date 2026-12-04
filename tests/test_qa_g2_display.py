@@ -164,8 +164,8 @@ class TestOutcome:
             _play_all(tid, pick=lambda m: m.team1_id if (m.team1_id, m.team2_id) in beats else m.team2_id)
             o = _outcome(tid)
             assert o['finished'] is True and o['champion'] is None
-            assert len(o['tied']) == 3 and 'tied for first' in o['message']
-            assert o['display_message'] == 'Final standings'
+            assert len(o['tied']) == 3 and 'tied for 1st' in o['message']
+            assert o['display_message'] == 'Final standings – tied for 1st'
 
     def test_swiss_between_rounds_and_end(self, app):
         with app.app_context():

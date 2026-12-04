@@ -162,7 +162,16 @@
     }
 
     /* Sizes below scale with the screen height (clamp), capped at their
-       1080p values, so 720p/768p TVs and projectors show everything */
+       1080p values, so 720p/768p TVs and projectors show everything.
+       Above 1080p (a 4K TV at 100% scaling) the root size grows with the
+       screen, so the rem caps grow too: 1080 / 67.5 = 16px, so 1080p and
+       below are unchanged and 2160p is twice the size. */
+    @media (min-height: 1081px) {
+        html {
+            font-size: calc(100vh / 67.5);
+        }
+    }
+
     .display-container {
         height: 100vh;
         display: flex;
@@ -181,7 +190,7 @@
     }
 
     .scoreboard-view .tournament-title img {
-        height: clamp(40px, 7.5vh, 80px);
+        height: clamp(2.5rem, 7.5vh, 5rem);
         width: auto;
         margin-bottom: clamp(0.25rem, 1.5vh, 1rem);
     }
@@ -192,6 +201,7 @@
         letter-spacing: 5px;
         color: var(--ru-primary);
         margin-bottom: 0;
+        overflow-wrap: anywhere;
     }
 
     /* Playing Next Indicator */
@@ -244,7 +254,7 @@
         border-radius: 12px;
         padding: clamp(1rem, 3vh, 3rem);
         width: 100%;
-        max-width: 1400px;
+        max-width: 87.5rem;
         transition: background-color 0.2s;
         position: relative;
         overflow: hidden;
@@ -274,6 +284,19 @@
         text-overflow: ellipsis;
         min-width: 0;
         max-width: 100%;
+    }
+
+    /* Too long for one line even at the floor size (live.js fitText): two
+       lines, cut off only beyond that */
+    .fit-name.fit-wrap {
+        white-space: normal;
+        overflow-wrap: anywhere;
+        text-overflow: clip;
+        line-height: 1.1;
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        line-clamp: 2;
     }
 
     .team-name {
@@ -350,7 +373,8 @@
         font-size: clamp(2.5rem, 8vh, 5rem);
         font-weight: bold;
         color: #f8f9fa;
-        text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85), 0 0 2px rgba(0, 0, 0, 0.9);
+        /* !important: base.html turns every text-shadow off */
+        text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85), 0 0 2px rgba(0, 0, 0, 0.9) !important;
         text-align: center;
         padding: clamp(0.15rem, 0.8vh, 0.5rem) 2rem;
         font-family: 'Courier New', monospace;
@@ -366,12 +390,14 @@
         color: #ff6b6b;
     }
 
+    /* 'TIME!' and 'OVERTIME' sit on a full red/orange bar: white text (the
+       bar's colour already says which state it is) */
     .timer-display.finished {
-        color: #dc3545;
+        color: #fff;
     }
 
     .timer-display.overtime {
-        color: #ff6b00;
+        color: #fff;
         animation: overtimePulse 1s ease-in-out infinite;
     }
 
@@ -390,7 +416,7 @@
     }
 
     .timer-progress.overtime {
-        background: linear-gradient(90deg, rgba(255, 107, 0, 0.4) 0%, rgba(255, 107, 0, 0.7) 100%);
+        background: linear-gradient(90deg, rgba(255, 107, 0, 0.35) 0%, rgba(255, 107, 0, 0.55) 100%);
         width: 100% !important;
         animation: overtimeProgressPulse 1s ease-in-out infinite;
     }
@@ -427,14 +453,50 @@
     /* Live Badge */
     .live-badge {
         position: absolute;
-        top: 20px;
-        right: 20px;
+        top: 1.25rem;
+        right: 1.25rem;
         background: #dc3545;
         color: white;
         padding: 0.5rem 1.5rem;
         border-radius: 4px;
         font-size: 1.2rem;
         font-weight: 600;
+        transition: opacity 0.3s;
+    }
+
+    /* Connection lost: the score shown may be out of date */
+    .live-badge.stale {
+        opacity: 0.35;
+        filter: grayscale(1);
+    }
+
+    .conn-lost {
+        position: fixed;
+        left: 1rem;
+        bottom: 1rem;
+        z-index: 1100;
+        display: none;
+        align-items: center;
+        gap: 0.5rem;
+        padding: 0.35rem 0.8rem;
+        border-radius: 999px;
+        background: rgba(20, 20, 31, 0.85);
+        border: 1px solid rgba(255, 193, 7, 0.5);
+        color: #ffd43b;
+        font-size: 0.95rem;
+        font-weight: 600;
+    }
+
+    .conn-lost.visible {
+        display: flex;
+    }
+
+    .conn-lost-dot {
+        width: 0.6rem;
+        height: 0.6rem;
+        border-radius: 50%;
+        background: #ffc107;
+        animation: blink 1.5s ease-in-out infinite;
     }
 
     /* Waiting Screen */
@@ -443,7 +505,7 @@
     }
 
     .waiting-view .logo img {
-        height: clamp(70px, 16vh, 180px);
+        height: clamp(4.375rem, 16vh, 11.25rem);
         width: auto;
     }
 
@@ -523,7 +585,7 @@
     }
 
     .next-vs-badge {
-        font-size: 2.5rem;
+        font-size: clamp(1.75rem, 4.5vh, 2.5rem);
         color: var(--ru-primary);
         font-weight: bold;
         padding: 0 1rem;
@@ -630,6 +692,11 @@
         display: none;
     }
 
+    /* Not over the bracket (it would cover a match's score) */
+    .tv-pairing-badge.over-bracket {
+        display: none;
+    }
+
     /* Hide pairing badge when connected */
     .tv-pairing-badge.connected {
         opacity: 0;
@@ -644,7 +711,7 @@
     }
 
     .match-winner-view .logo img {
-        height: clamp(60px, 11vh, 120px);
+        height: clamp(3.75rem, 11vh, 7.5rem);
         width: auto;
         margin-bottom: clamp(0.5rem, 2.5vh, 1.5rem);
     }
@@ -736,7 +803,7 @@
     }
 
     .message-view img {
-        height: clamp(70px, 14vh, 150px);
+        height: clamp(4.375rem, 14vh, 9.375rem);
         width: auto;
         margin-bottom: clamp(0.75rem, 3vh, 1.5rem);
     }
@@ -785,7 +852,7 @@
     }
 
     .winner-view .winner-logo {
-        height: clamp(50px, 9vh, 100px);
+        height: clamp(3.125rem, 9vh, 6.25rem);
         width: auto;
         margin-top: clamp(0.75rem, 3vh, 1.5rem);
     }
@@ -833,6 +900,36 @@
 
     .tv-standings tr.leader td {
         color: #ffd700;
+    }
+
+    .tv-standings caption {
+        caption-side: top;
+        text-align: center;
+        color: #9a9ab0;
+        font-size: 0.8em;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 3px;
+        padding: 0.2em 0 0.1em;
+    }
+
+    /* A shared first place: every tied team the same, nobody in gold */
+    .tv-standings tr.tied-first td {
+        font-weight: 700;
+        background: rgba(255, 255, 255, 0.07);
+    }
+
+    .tv-standings tr.withdrawn td {
+        opacity: 0.55;
+    }
+
+    .tv-standings .standings-tag {
+        font-size: 0.7em;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 1px;
+        color: #9a9ab0;
+        margin-left: 0.6em;
     }
 
     .winner-view .confetti {
@@ -908,7 +1005,7 @@
     }
 
     .countdown-view img {
-        height: clamp(60px, 11vh, 120px);
+        height: clamp(3.75rem, 11vh, 7.5rem);
         width: auto;
         margin-bottom: clamp(0.5rem, 2.5vh, 1.5rem);
     }
@@ -1108,4 +1205,96 @@
     /* The logo file is white-only: draw it dark on light backgrounds */
     body.theme-light img.ru-logo {
         filter: brightness(0) opacity(0.75);
+    }
+
+    /* Phones in portrait (spectators on /display/live/<id>?view=1): the TV
+       layout is too narrow for team names side by side */
+    @media (max-width: 600px) {
+        .display-container {
+            padding: 0.5rem;
+        }
+
+        /* Scoreboard: a narrow VS column, the rest for the teams */
+        .scoreboard-view .match-display {
+            padding: 0.75rem 0.5rem;
+        }
+
+        .scoreboard-view .match-display .row > .col-2 {
+            flex: 0 0 auto;
+            width: auto;
+            padding: 0 0.15rem;
+        }
+
+        .scoreboard-view .match-display .row > .col-5 {
+            flex: 1 1 0;
+            width: auto;
+            padding: 0 0.25rem;
+        }
+
+        .vs-badge {
+            font-size: 1.25rem;
+        }
+
+        .team-name {
+            font-size: clamp(1.25rem, 6vw, 2rem);
+        }
+
+        .scoreboard-view .tournament-title h1 {
+            font-size: 1.5rem;
+            letter-spacing: 2px;
+        }
+
+        /* Waiting screen: team 1 / VS / team 2 stacked, full width each */
+        .next-match-preview {
+            flex-direction: column;
+            gap: 0.25rem;
+            width: 100%;
+            padding: 0.75rem 1rem;
+        }
+
+        .next-team {
+            width: 100%;
+            max-width: 100%;
+            flex: 0 0 auto;
+        }
+
+        .next-vs-badge {
+            font-size: 1.5rem;
+            padding: 0;
+        }
+
+        .up-next-teams {
+            flex-direction: column;
+            gap: 0.25rem;
+        }
+
+        .up-next-team {
+            max-width: 90vw;
+        }
+
+        /* Playing next: at the bottom, not over the LIVE badge */
+        .playing-next-indicator {
+            top: auto;
+            bottom: 0.5rem;
+            left: 0.5rem;
+            right: 0.5rem;
+            padding: 0.4rem 0.75rem;
+            text-align: center;
+        }
+
+        .playing-next-teams {
+            font-size: 0.95rem;
+            overflow-wrap: anywhere;
+        }
+
+        .live-badge {
+            top: 0.5rem;
+            right: 0.5rem;
+            padding: 0.2rem 0.75rem;
+            font-size: 0.9rem;
+        }
+
+        .tv-standings td.team-cell {
+            max-width: 55vw;
+        }
     }

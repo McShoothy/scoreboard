@@ -3,6 +3,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     const tvCode = PAGE.tvCode;
     const GROUP_FORMATS = ['round_robin', 'round_robin_playoffs', 'swiss'];
     const isGroupFormat = GROUP_FORMATS.indexOf(PAGE.format) !== -1;
+    const DEFAULT_MESSAGE = 'Welcome!';  // live.html's text in message mode
     const socket = io();
     let currentMatchId = null;
     let isControllerConnected = false;
@@ -86,17 +87,39 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     }
 
     // Shrink a team name until it fits its box (long names must never overlap
-    // or be cut off); CSS ellipsis is the last resort below the floor size.
+    // or be cut off). Below the floor size a name goes on two lines (at word
+    // breaks when it has spaces, e.g. on a phone), shrinking further down to
+    // FIT_WRAP_MIN_PX; CSS cuts it off only as the very last resort.
     const FIT_MIN_PX = 22;
+    const FIT_WRAP_MIN_PX = 14;
     function fitText(e) {
         if (!e || !e.style || typeof getComputedStyle !== 'function') return;
         e.style.fontSize = '';
+        if (e.classList) e.classList.remove('fit-wrap');
         if (!e.clientWidth) return;  // hidden: fitted when its view is shown
-        let size = parseFloat(getComputedStyle(e).fontSize) || 0;
-        let guard = 0;
-        while (e.scrollWidth > e.clientWidth + 1 && size > FIT_MIN_PX && guard++ < 40) {
-            size = Math.max(FIT_MIN_PX, size * 0.92);
-            e.style.fontSize = size + 'px';
+        const full = parseFloat(getComputedStyle(e).fontSize) || 0;
+        let size = full;
+        const tooWide = () => e.scrollWidth > e.clientWidth + 1;
+        const tooTall = () => e.scrollHeight > e.clientHeight + 1;
+        const shrink = (floor, over) => {
+            let guard = 0;
+            while (over() && size > floor && guard++ < 60) {
+                size = Math.max(floor, size * 0.92);
+                e.style.fontSize = size + 'px';
+            }
+        };
+        shrink(FIT_MIN_PX, tooWide);
+        if (!tooWide() || !e.classList) return;
+        if (/\s/.test((e.textContent || '').trim())) {
+            // Several words: two lines, as large as they fit
+            e.classList.add('fit-wrap');
+            size = full;
+            e.style.fontSize = '';
+            shrink(FIT_WRAP_MIN_PX, tooTall);
+        } else {
+            // One long word: smaller on one line, split only if it must
+            shrink(FIT_WRAP_MIN_PX, tooWide);
+            if (tooWide()) e.classList.add('fit-wrap');
         }
     }
 
@@ -122,9 +145,12 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         outcomeTarget = null;
         const badge = el('tv-pairing-badge');
         if (badge) {
-            // Full badge (QR) only on the waiting screen; small elsewhere
+            // Full badge (QR) only on the waiting screen; small elsewhere;
+            // none over the bracket (it would cover a match's score)
             if (viewId === 'view-waiting') badge.classList.remove('compact');
             else badge.classList.add('compact');
+            if (viewId === 'view-bracket') badge.classList.add('over-bracket');
+            else badge.classList.remove('over-bracket');
         }
         fitNames();
     }
@@ -136,9 +162,12 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
 
     // ------------------------------------------------------------ socket
 
+    let socketConnected = false;
+
     // Connect (and every reconnect): join the rooms, then resync, because
     // whatever was broadcast while this screen was offline is lost
     socket.on('connect', function () {
+        socketConnected = true;
         socket.emit('join_tournament', { tournament_id: tournamentId });
 
         // Join TV-specific room for targeted control
@@ -148,9 +177,65 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             sendHeartbeat();
         }
 
-        loadDisplayState();
+        // The "reconnecting" sign goes once the screen has caught up
+        loadDisplayState().then(() => {
+            if (socketConnected) showConnectionLost(false);
+        });
         checkController();
         console.log('TV Display connected, code:', tvCode);
+    });
+
+    // Connection lost (server restart, Wi-Fi drop): what this screen shows
+    // may be out of date. A small corner sign and a dimmed LIVE badge say
+    // so, after a few seconds (a quick reconnect shows nothing).
+    const CONNECTION_LOST_AFTER_MS = 3000;
+    function showConnectionLost(lost) {
+        const sign = el('conn-lost');
+        if (sign && sign.classList) {
+            if (lost) sign.classList.add('visible');
+            else sign.classList.remove('visible');
+        }
+        const badge = el('live-badge');
+        if (badge && badge.classList) {
+            if (lost) badge.classList.add('stale');
+            else badge.classList.remove('stale');
+        }
+    }
+
+    function connectionLost() {
+        socketConnected = false;
+        setTimeout(() => {
+            if (!socketConnected) showConnectionLost(true);
+        }, CONNECTION_LOST_AFTER_MS);
+    }
+
+    socket.on('disconnect', connectionLost);
+    socket.on('connect_error', connectionLost);
+    if (typeof window.addEventListener === 'function') {
+        window.addEventListener('offline', connectionLost);
+        // Back before the socket even noticed the drop: catch up quietly
+        window.addEventListener('online', () => {
+            if (socket.connected) {
+                socketConnected = true;
+                showConnectionLost(false);
+                resyncInBackground();
+            }
+        });
+    }
+
+    // C11: the server says which version it runs on every connect. A
+    // different version after a reconnect means a deploy: this page's code
+    // is outdated, so load the new one (the screen resumes from the server).
+    let serverVersion = null;
+    socket.on('server_info', function (data) {
+        const version = data && data.version;
+        if (!version) return;
+        if (serverVersion === null) {
+            serverVersion = version;
+        } else if (version !== serverVersion) {
+            console.log('New server version', version, '- reloading');
+            location.reload();
+        }
     });
 
     // Heartbeat to keep TV session alive
@@ -390,11 +475,15 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         }
         cancelWinnerScreenTimeout();
 
-        // C3: the server stopped the match clock (undo, match switch, result):
-        // drop this screen's clock, whatever the mode
-        if (!state.timer_started_at && (timerInterval || isOvertime || activeClockStart)) {
+        // C3: no match clock on the server (not started yet, undo, match
+        // switch, result): this screen shows the idle clock, whatever the
+        // mode. Always, also when this screen's clock already stopped: a
+        // 'TIME!', 'OVERTIME' or frozen time must never stay on screen.
+        if (!state.timer_started_at) {
             stopTimer();
             activeClockStart = null;
+            const idle = state.tournament && state.tournament.timer_duration;
+            if (idle) timerDuration = idle;
             resetTimerDisplay();
         }
 
@@ -409,7 +498,9 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
 
         if (mode === 'message') {
             showView('view-message');
-            if (state.custom_message) setText('message-text', state.custom_message);
+            // Every screen the same, also after the message was cleared
+            // (a new or reloaded TV shows the page's default too)
+            setText('message-text', state.custom_message || DEFAULT_MESSAGE);
         } else if (mode === 'winner') {
             showWinnerMode(state);
         } else if (mode === 'scoreboard' && state.current_match) {
@@ -474,12 +565,14 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         return parseInt(el('team1-score').textContent) === parseInt(el('team2-score').textContent);
     }
 
+    // The idle clock: full time, full bar, no 'TIME!'/'OVERTIME' left over
     function resetTimerDisplay() {
         const d = timerDuration || PAGE.timerDuration || 150;
         timerRemaining = d;
         setText('match-timer', formatTime(d));
         const progress = el('timer-progress');
         if (progress && progress.style) progress.style.width = '100%';
+        setStyleVar(el('match-display'), '--timer-progress', '100%');
     }
 
     // The display mode is 'countdown'. Returns the mode to show instead
@@ -601,7 +694,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             return;
         }
         if (target === 'champion-standings') {
-            renderStandings('winner-standings', o.standings, 5);
+            renderStandings('winner-standings', o.standings, 5, standingsOptions(o));
             return;
         }
         if (champion) {
@@ -614,7 +707,14 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         setShown('next-match-preview', false);
         setShown('waiting-subtext', o.waiting_for === 'start');
         setText('next-match-label', o.display_message || 'Waiting for the next match');
-        renderStandings('waiting-standings', o.standings, 12);
+        renderStandings('waiting-standings', o.standings, 12, standingsOptions(o));
+    }
+
+    // With playoffs the standings are the group stage's: labelled so, and
+    // its #1 is not styled as the winner (the champion won the playoffs)
+    function standingsOptions(o) {
+        const label = o.standings_label || (o.format === 'round_robin_playoffs' ? 'Group stage' : null);
+        return { caption: label, noLeader: !!label };
     }
 
     function showChampion(champion, outcome) {
@@ -626,7 +726,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         showView('view-winner');
         championShownId = champion.id;
         hideLiveExtras();
-        if (outcome) renderStandings('winner-standings', outcome.standings, 5);
+        if (outcome) renderStandings('winner-standings', outcome.standings, 5, standingsOptions(outcome));
         if (!sameChampion) createConfetti();
     }
 
@@ -648,8 +748,12 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         }
     }
 
-    // A compact standings table (built with textContent: names are user input)
-    function renderStandings(containerId, rows, max) {
+    // A compact standings table (built with textContent: names are user input).
+    // opts.caption: what the table is (e.g. 'Group stage'); opts.noLeader:
+    // no gold #1 row. A shared first place (C16) is never one gold row: every
+    // tied team is highlighted the same and marked 'Tied 1st'.
+    function renderStandings(containerId, rows, max, opts) {
+        opts = opts || {};
         const box = el(containerId);
         if (!box) return;
         box.innerHTML = '';
@@ -658,6 +762,11 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             return;
         }
         const table = document.createElement('table');
+        if (opts.caption) {
+            const caption = document.createElement('caption');
+            caption.textContent = opts.caption;
+            table.appendChild(caption);
+        }
         const head = document.createElement('tr');
         ['#', 'Team', 'W', 'L', '+/-'].forEach(h => {
             const th = document.createElement('th');
@@ -665,15 +774,31 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             head.appendChild(th);
         });
         table.appendChild(head);
+        const top = rows[0];
+        const firstTied = !!(top.played && (top.tied || (rows[1] && rows[1].rank === top.rank)));
         rows.slice(0, max).forEach((row, i) => {
             const tr = document.createElement('tr');
-            if (i === 0 && row.played) tr.className = 'leader';
+            const tiedFirst = firstTied && row.played && row.rank === top.rank && (row.tied || i === 0);
+            const classes = [];
+            if (i === 0 && row.played && !firstTied && !opts.noLeader) classes.push('leader');
+            if (tiedFirst) classes.push('tied-first');
+            if (row.withdrawn) classes.push('withdrawn');
+            tr.className = classes.join(' ');
             const diff = row.point_diff || 0;
             [row.rank, row.team ? row.team.name : '', row.wins, row.losses, diff > 0 ? '+' + diff : String(diff)]
                 .forEach((value, col) => {
                     const td = document.createElement('td');
                     td.textContent = value;
-                    if (col === 1) td.className = 'team-cell';
+                    if (col === 1) {
+                        td.className = 'team-cell';
+                        const tag = tiedFirst ? 'Tied 1st' : row.withdrawn ? 'Withdrawn' : '';
+                        if (tag) {
+                            const span = document.createElement('span');
+                            span.className = 'standings-tag';
+                            span.textContent = tag;
+                            td.appendChild(span);
+                        }
+                    }
                     tr.appendChild(td);
                 });
             table.appendChild(tr);
@@ -768,6 +893,13 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         if (isOtherTournament(data)) return;
         console.log('Match complete:', data);
         noteController();
+        if (data && data.correction) {
+            // C15: an admin corrected a result. Nothing to announce: only
+            // the standings and what is shown are refreshed, quietly.
+            lastSignature = null;  // standings aren't in the signature
+            resyncInBackground();
+            return;
+        }
         if (currentMatchId !== null && data.match_id != null && data.match_id !== currentMatchId) {
             // Another match's result (an old match finished from the match
             // list, an admin correction): the match shown and its clock go on
@@ -775,9 +907,11 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             return;
         }
 
-        // The match clock stops with the match
+        // The match clock stops with the match, and its 'TIME!' or
+        // 'OVERTIME' must not come back with the next match or an undo
         stopTimer();
         activeClockStart = null;
+        resetTimerDisplay();
 
         // Show match winner announcement
         if (data.winner) {

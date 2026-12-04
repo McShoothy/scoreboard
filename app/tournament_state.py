@@ -80,6 +80,10 @@ def display_standings(tournament, matches=None):
             'points_for': s.get('points_for', 0),
             'points_against': s.get('points_against', 0),
             'point_diff': s.get('point_diff', 0),
+            # Shares its rank with another team (C16: a tie for first is
+            # shown as such, never as one champion)
+            'tied': bool(s.get('tied')),
+            'withdrawn': bool(s.get('withdrawn')),
         })
     unplayed = []
     for m in matches:
@@ -91,15 +95,33 @@ def display_standings(tournament, matches=None):
                 unplayed.append(team)
     for team in sorted(unplayed, key=lambda t: t.name.lower()):
         rows.append({'rank': len(rows) + 1, 'team': team_ref(team), 'played': 0, 'wins': 0,
-                     'losses': 0, 'points_for': 0, 'points_against': 0, 'point_diff': 0})
+                     'losses': 0, 'points_for': 0, 'points_against': 0, 'point_diff': 0,
+                     'tied': False, 'withdrawn': False})
     return rows
+
+
+def forfeit_match_ids(tournament_id):
+    """Matches won by forfeit (a team withdrew), from the audit log: the
+    result was not played, so screens label it. A forfeit that was later
+    reopened or replayed with another winner no longer counts."""
+    from app.models import AuditLog
+    entries = AuditLog.query.filter_by(tournament_id=tournament_id, action='match.forfeit').all()
+    ids = {}
+    for e in entries:
+        details = e.details_dict()
+        if e.match_id and isinstance(details, dict):
+            ids[e.match_id] = details.get('winner_id')
+    if not ids:
+        return set()
+    matches = Match.query.filter(Match.id.in_(ids)).all()
+    return {m.id for m in matches if m.is_completed and m.winner_id == ids[m.id]}
 
 
 def _top_is_tied(standings):
     if len(standings) < 2 or not standings[0]['played']:
         return False
     a, b = standings[0], standings[1]
-    if a['rank'] == b['rank']:
+    if a['rank'] == b['rank'] or a.get('tied'):
         return True
     key = ('wins', 'point_diff', 'points_for')
     return all(a[k] == b[k] for k in key)
@@ -142,8 +164,14 @@ def outcome(tournament):
             if _top_is_tied(standings):
                 top = standings[0]
                 tied = [r['team'] for r in standings
-                        if r['wins'] == top['wins'] and r['point_diff'] == top['point_diff']
+                        if not r.get('withdrawn') and r['wins'] == top['wins']
+                        and r['point_diff'] == top['point_diff']
                         and r['points_for'] == top['points_for']] or [standings[0]['team'], standings[1]['team']]
+                # Every row sharing first place says so (C16)
+                tied_ids = {t['id'] for t in tied if t}
+                for r in standings:
+                    if r['team'] and r['team']['id'] in tied_ids:
+                        r['tied'] = True
             elif standings and standings[0]['played']:
                 champion = standings[0]['team']
                 runner_up = standings[1]['team'] if len(standings) > 1 else None
@@ -172,9 +200,12 @@ def outcome(tournament):
         display_message = 'Tournament complete'
     elif finished and tied:
         names = ' and '.join(t['name'] for t in tied)
-        message = (f'Tournament complete – {names} are tied for first. '
-                   'Decide the winner (e.g. a tiebreak match).')
-        display_message = 'Final standings'
+        # The app can't add a decider match to these formats: say what works
+        message = (f'Tournament complete – {names} are tied for 1st. To decide it, play a tiebreak '
+                   'as a friendly match, then announce the champion on the TVs with Message'
+                   + (' (or pair another round: Admin > tournament > Next Swiss Round)'
+                      if fmt == 'swiss' else '') + '.')
+        display_message = 'Final standings – tied for 1st'
     elif finished:
         message = 'Tournament complete'
         display_message = 'Tournament complete'
@@ -210,6 +241,9 @@ def outcome(tournament):
         'runner_up': runner_up,
         'tied': tied,
         'standings': standings,
+        # What the standings table is, when it is not the final ranking
+        # (with playoffs the group table's #1 is not the champion)
+        'standings_label': 'Group stage' if fmt == 'round_robin_playoffs' and standings else None,
         'waiting_for': waiting_for,
         'message': message,
         'display_message': display_message,
