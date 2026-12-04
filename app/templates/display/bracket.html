@@ -150,7 +150,8 @@
         font-size: 0.9rem;
         text-transform: uppercase;
         letter-spacing: 1px;
-        color: white;
+        /* readable on the theme's primary colour (dark on the hacker green) */
+        color: var(--on-primary, white);
     }
     
     .round-title.finals {
@@ -223,7 +224,7 @@
     }
 
     .standings-panel th {
-        color: white;
+        color: var(--on-primary, white);
         background: var(--ru-primary, #ff6b00);
         font-size: 0.8rem;
         text-transform: uppercase;
@@ -400,6 +401,20 @@
         color: #ffd700;
     }
     
+    /* Light theme (princess): the green/gold meant for dark cards is
+       unreadable on light ones, so darker shades */
+    .theme-light .team.winner .team-name,
+    .theme-light .team.winner .team-score {
+        color: #1b6b30;
+        text-shadow: none;
+    }
+
+    .theme-light .match.champion .team.winner .team-name,
+    .theme-light .standings-panel tr.leader td,
+    .theme-light .trophy-icon {
+        color: #7a5600;
+    }
+
     /* Responsive scaling */
     @media (max-width: 1400px) {
         .round { min-width: 180px; }
@@ -422,7 +437,7 @@
 {% endblock %}
 
 {% block content %}
-<div class="bracket-screen">
+<div class="bracket-screen{% if theme_light %} theme-light{% endif %}" style="--on-primary: {{ text_on_primary or '#fff' }}">
     <div class="bracket-header">
         <div class="tournament-title">
             <i class="bi bi-trophy-fill"></i>

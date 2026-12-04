@@ -105,7 +105,8 @@ def forfeit_match_ids(tournament_id):
     result was not played, so screens label it. A forfeit that was later
     reopened or replayed with another winner no longer counts."""
     from app.models import AuditLog
-    entries = AuditLog.query.filter_by(tournament_id=tournament_id, action='match.forfeit').all()
+    entries = AuditLog.query.filter_by(tournament_id=tournament_id, action='match.forfeit') \
+        .order_by(AuditLog.id).all()
     ids = {}
     for e in entries:
         details = e.details_dict()

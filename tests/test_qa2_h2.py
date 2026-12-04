@@ -394,6 +394,39 @@ class TestBracketPage:
             assert '--ru-primary: #ff1493' in html
             assert "socket.on('theme_change'" in html
 
+    def test_double_elimination_side_note_does_not_claim_hidden_rounds(self, app, client):
+        # Only the winners side is shown: the losers rounds left out are not
+        # 'finished rounds' (nothing has been played yet)
+        with app.app_context():
+            tid, _ = _tournament('double_elimination', teams=16)
+            html = self._html(client, f'/display/bracket/{tid}')
+            assert 'Winners bracket' in html
+            assert 'finished rounds hidden' not in html
+            html = self._html(client, f'/display/bracket/{tid}?rows=4')
+            assert 'Winners bracket, top half' in html
+
+    def test_theme_colours_stay_readable(self, app, client):
+        with app.app_context():
+            tid, _ = _tournament('single_elimination', teams=4)
+            state = DisplayState.for_tournament(tid)
+            # Hacker: bright green round titles need dark text
+            state.theme = 'hacker'
+            db.session.commit()
+            html = self._html(client, f'/display/bracket/{tid}')
+            assert '--on-primary: #0a0a12' in html
+            assert 'bracket-screen theme-light' not in html
+            # Princess (light): white text on pink, darker winner colours
+            state.theme = 'princess'
+            db.session.commit()
+            html = self._html(client, f'/display/bracket/{tid}')
+            assert '--on-primary: #fff' in html
+            assert 'bracket-screen theme-light' in html
+            # The default theme keeps its look
+            state.theme = 'dark-orange'
+            db.session.commit()
+            html = self._html(client, f'/display/bracket/{tid}')
+            assert '--on-primary: #fff' in html and 'bracket-screen theme-light' not in html
+
     def test_bracket_page_does_not_create_a_display_state(self, app, client):
         with app.app_context():
             tid, _ = _tournament('single_elimination', teams=4)

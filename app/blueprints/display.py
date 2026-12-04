@@ -9,7 +9,7 @@ import base64
 from app import db, audit, presence
 from app.models import DisplayState, Tournament, Match, Team, TVSession
 from app import tournament_state
-from app.utils import generate_theme_css
+from app.utils import generate_theme_css, get_theme
 
 display = Blueprint('display', __name__)
 
@@ -132,7 +132,9 @@ def elimination_focus(tournament, matches, rows=BIG_ROUND):
                  or (m.match_type == 'losers_bracket') == losers]
         notes.append('Losers bracket' if losers else 'Winners bracket')
 
-    done = {r for r in count if count[r] > max(2, rows // 2)
+    # (only rounds still shown: the other side of a double elimination is
+    # not 'finished' just because none of its matches are left in `shown`)
+    done = {r for r in {m.round_number for m in shown} if count[r] > max(2, rows // 2)
             and all(m.is_completed for m in shown if m.round_number == r)}
     if done and any(m.round_number not in done for m in shown):
         shown = [m for m in shown if m.round_number not in done]
@@ -154,6 +156,21 @@ def elimination_focus(tournament, matches, rows=BIG_ROUND):
         return matches, None
     note = ', '.join(notes)
     return shown, note[0].upper() + note[1:]
+
+
+def _text_on(color):
+    """Text colour readable on a background of `color` (a theme's primary):
+    white, unless the colour is very light (the hacker theme's green)."""
+    c = (color or '').strip().lstrip('#')
+    if len(c) == 3:
+        c = ''.join(x * 2 for x in c)
+    try:
+        rgb = [int(c[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    except ValueError:
+        return '#fff'
+    lin = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+    luminance = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    return '#0a0a12' if luminance > 0.4 else '#fff'
 
 
 @display.route('/bracket/<int:tournament_id>')
@@ -184,11 +201,14 @@ def display_bracket(tournament_id):
     # read only: no display state is created for a page view
     state = DisplayState.query.filter_by(tournament_id=tournament_id).first()
     theme_id = (state.theme if state else None) or 'dark-orange'
+    theme = get_theme(theme_id)
     return render_template('display/bracket.html', tournament=tournament, matches=shown, teams=teams,
                            all_matches=matches, standings=standings, registered=registered,
                            focus_note=focus_note,
                            forfeit_ids=tournament_state.forfeit_match_ids(tournament_id),
                            theme_id=theme_id, theme_css=generate_theme_css(theme_id),
+                           theme_light=theme.get('type') == 'light',
+                           text_on_primary=_text_on(theme.get('primary')),
                            view=tournament_state.bracket_view(tournament, matches))
 
 
