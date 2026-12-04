@@ -429,7 +429,7 @@ class TestConfirmWinner:
             ['call', 'confirmWinner', []],
             ['timers'],
         ], responses={'/api/match/10/complete': {'id': 10, 'is_completed': True}})
-        assert posts(out, '/api/match/10/complete')[0]['body'] == {'winner_id': 101}
+        assert posts(out, '/api/match/10/complete')[0]['body'] == {'winner_id': 101, 'require_current': True}
         assert 'active' not in el(out, 'confirm-overlay')['classes']
         assert out['reloaded']
 
@@ -578,7 +578,7 @@ class TestConfirmWinner:
             ['call', 'pickWinner', [2]],
             ['call', 'confirmWinner', []],
         ], responses={'/api/match/10/complete': {'id': 10}})
-        assert posts(out, '/api/match/10/complete')[0]['body'] == {'winner_id': 102}
+        assert posts(out, '/api/match/10/complete')[0]['body'] == {'winner_id': 102, 'require_current': True}
 
     def test_prompt_naming_the_trailing_team_is_not_preselected(self, tmp_path):
         out = run(tmp_path, cfg(), [

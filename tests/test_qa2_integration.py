@@ -53,8 +53,17 @@ def test_deleting_a_user_ends_their_sockets(authenticated_client, calls, second_
 def test_password_change_ends_every_socket_of_that_user(authenticated_client, calls, second_admin):
     authenticated_client.post(f'/admin/users/{second_admin}/change-password',
                               data={'password': 'a-new-password-2'})
-    # No keep_login_id: this browser's own sockets hold the old session too
-    assert calls == [{'admin_id': second_admin}]
+    # Another admin's password: none of their sockets is kept
+    assert calls == [{'admin_id': second_admin, 'keep_login_id': None}]
+
+
+def test_own_password_change_keeps_this_browsers_sockets(app, calls, second_admin):
+    c = app.test_client()
+    _login(c, 'helper', 'helper-pass-1')
+    with c.session_transaction() as sess:
+        login_id = sess['login_id']
+    c.post(f'/admin/users/{second_admin}/change-password', data={'password': 'a-new-password-2'})
+    assert calls == [{'admin_id': second_admin, 'keep_login_id': login_id}]
 
 
 def test_refused_password_change_ends_nothing(authenticated_client, calls, second_admin):

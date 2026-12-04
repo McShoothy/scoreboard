@@ -1105,11 +1105,13 @@ def change_user_password(user_id):
     audit.record('user.password', f'Password changed for admin user "{admin_user.username}"',
                  details={'user_id': admin_user.id, 'username': admin_user.username})
     db.session.commit()
-    # Every open socket of that user, this browser's too: a socket keeps its
-    # own copy of the old session, so it would only fail at its next tap. The
-    # iPad's "Logged out" bar reloads the page, which picks up the new cookie.
-    presence.end_live_sockets(admin_id=user_id)
-    if admin_user.id == session.get('admin_id'):
+    # Open iPads of that user show "Logged out" now, not at their next tap.
+    # Your own password: this browser's login stays valid (also for its open
+    # sockets, see auth.refresh_admin_session), so keep its sockets.
+    own = admin_user.id == session.get('admin_id')
+    presence.end_live_sockets(admin_id=user_id,
+                              keep_login_id=session.get('login_id') if own else None)
+    if own:
         from app.blueprints.auth import refresh_admin_session
         refresh_admin_session(admin_user)  # this browser stays logged in
         flash(f'Password changed for {admin_user.username}. Your other devices (iPads, other '
