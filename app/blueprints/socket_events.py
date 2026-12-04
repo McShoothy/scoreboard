@@ -4,7 +4,7 @@ Socket.IO event handlers.
 from datetime import datetime, timedelta, timezone
 import logging
 
-from flask import request, session
+from flask import request, session, url_for
 from flask_socketio import emit, join_room, leave_room
 
 from app import db, presence, socketio
@@ -293,6 +293,15 @@ def handle_refresh_tv(data):
                      tournament_id=tv.tournament_id, details={'code': tv_code})
         audit.commit()
         emit('refresh_display', {}, to=f'tv_{tv_code}')
+        if tv.tournament_id is not None:
+            # A screen that went back to the pairing page (back button, kiosk
+            # home page) ignores refresh_display: send it back to the live
+            # page of its tournament (the live page ignores this for the
+            # tournament it already shows)
+            emit('redirect_to_live', {
+                'code': tv.code, 'tournament_id': tv.tournament_id,
+                'url': url_for('display.display_live', tournament_id=tv.tournament_id),
+            }, to=f'tv_{tv_code}')
         logger.info(f'Refresh sent to TV {tv_code}')
 
 

@@ -282,16 +282,21 @@ def safe(fn):
 
 
 @safe
-def record_score(match, before, source=None):
-    """Score change on a match; `before` is (team1_score, team2_score)."""
+def record_score(match, before, source=None, tap_id=None):
+    """Score change on a match; `before` is (team1_score, team2_score).
+    `tap_id`: the iPad's id for the tap, kept so that a tap resent after a
+    server restart is recognised (app/scoring.py)."""
     after = (match.team1_score or 0, match.team2_score or 0)
     before = (before[0] or 0, before[1] or 0)
     if before == after:
         return None
+    details = {'before': list(before), 'after': list(after)}
+    if tap_id is not None:
+        details['tap_id'] = tap_id
     return record('match.score',
                   f'Score {score_text(*after)}: {match_teams(match)} (was {score_text(*before)})',
                   tournament_id=match.tournament_id, match_id=match.id,
-                  details={'before': list(before), 'after': list(after)}, source=source)
+                  details=details, source=source)
 
 
 @safe

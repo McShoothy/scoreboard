@@ -767,15 +767,17 @@ class TestUndoTwice:
             assert len(teams_of(final)) == 1
             assert current(tid).id == semi2_id
 
-    def test_scored_again_after_undo_still_refused(self, app, authenticated_client):
+    def test_scored_again_after_undo_asks_first(self, app, authenticated_client):
         tid, played = _setup_api(app, 'single_elimination', 4, plays=3)
         final_id, semi2_id = played[2], played[1]
         authenticated_client.post(f'/api/tournament/{tid}/undo-last', json={'match_id': final_id})
-        # The operator plays the final again: its score is a game in progress
+        # The operator plays the final again: its score is a game in progress.
+        # Undoing the semifinal that fed it asks first (QA3 f0.2): the live
+        # final goes back to waiting and its score is cleared
         authenticated_client.post(f'/api/match/{final_id}/score', json={'team1_score': 1, 'team2_score': 0})
         last = authenticated_client.get(f'/api/tournament/{tid}/last-result').get_json()
-        assert last['match']['id'] == semi2_id and last['can_undo'] is False
-        assert 'set its score back to 0–0 first' in last['reason']
+        assert last['match']['id'] == semi2_id and last['can_undo'] is True
+        assert 'its score (1–0) is cleared' in last['warning']
 
     def test_double_elimination_reset_then_grand_final(self, app):
         tid = make('double_elimination', 4)

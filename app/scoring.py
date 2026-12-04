@@ -14,17 +14,24 @@ Switch Sides on another iPad can't send the point to the other team.
 A tap may carry a "tap_id" (a string of up to 64 characters, unique per tap
 batch). A tap_id already applied is never applied again: an iPad that got no
 answer resends the same tap_id, and the server answers
-{ok: true, duplicate: true, match_id, team1_score, team2_score}.
+{ok: true, duplicate: true, match_id, team1_score, team2_score}. Applied tap
+ids are remembered in memory and kept in the tap's audit entry (saved in the
+same commit as the score), so a tap resent after a server restart is
+recognised too.
 
 Only the tournament's current, unfinished match with two teams can be scored
 (the conditions are part of the UPDATE, so a match finished a moment ago is
 never changed). Finished results are corrected in the admin match editor.
 """
+import json
+import logging
 from collections import OrderedDict
 
 from app import db, audit
 from app.models import Match
 from app.utils import MAX_SCORE, parse_id, parse_score
+
+logger = logging.getLogger(__name__)
 
 ERRORS = {
     'not_found': 'This match no longer exists. Reload.',
@@ -38,8 +45,8 @@ ERRORS = {
 # HTTP status for each refusal (REST)
 HTTP_STATUS = {'not_found': 404, 'completed': 409, 'not_current': 409, 'invalid': 400}
 
-# Tap ids already applied, oldest first: (match_id, tap_id). In memory, one
-# process (see app/presence.py for the single-worker assumption).
+# Tap ids already applied, oldest first: (tournament_id, match_id, tap_id).
+# In memory, one process (see app/presence.py for the single-worker assumption).
 MAX_REMEMBERED_TAPS = 5000
 MAX_TAP_ID_LENGTH = 64
 _applied_taps = OrderedDict()
@@ -51,6 +58,30 @@ def _remember_tap(key):
     _applied_taps.move_to_end(key)
     while len(_applied_taps) > MAX_REMEMBERED_TAPS:
         _applied_taps.popitem(last=False)
+
+
+def _applied_before(tournament_id, match_id, tap_id):
+    """The tap was applied by an earlier run of the server (its audit entry
+    carries the tap_id): a resend after a restart must not count again.
+    Only this tournament's rows count: on SQLite a match of a deleted
+    tournament may have had the same id (and a robot client may reuse simple
+    tap ids such as "1" in every match)."""
+    from app.models import AuditLog
+    from app.brackets import history_floor
+    try:
+        rows = (AuditLog.query
+                .filter(AuditLog.match_id == match_id, AuditLog.action == 'match.score',
+                        AuditLog.tournament_id == tournament_id,
+                        AuditLog.id > history_floor(tournament_id),
+                        AuditLog.details.contains(json.dumps(tap_id, ensure_ascii=False),
+                                                  autoescape=True))
+                .all())
+    except Exception:  # noqa: BLE001 - the in-memory check still holds
+        db.session.rollback()
+        logger.exception('Could not look up tap %r of match %s', tap_id, match_id)
+        return False
+    return any(isinstance(row.details_dict(), dict) and row.details_dict().get('tap_id') == tap_id
+               for row in rows)
 
 
 def forget_taps():
@@ -146,18 +177,29 @@ def change_score(match_id, data):
     except ValueError as e:
         return None, False, refusal('invalid', str(e))
 
-    tap_key = (match_id, tap_id) if tap_id is not None else None
-    if tap_key is not None:
+    tap_key = None
+    if tap_id is not None:
+        match = db.session.get(Match, match_id)
+        if match is None:
+            return None, False, refusal('not_found')
+        # The tournament is part of the key: on SQLite a deleted tournament's
+        # match id can be handed out again while the server keeps running
+        tap_key = (match.tournament_id, match_id, tap_id)
         # Checked and claimed with no I/O in between (gevent switches only on
         # I/O), so the same tap arriving twice at once is applied once
         if tap_key in _applied_taps or tap_key in _taps_in_flight:
+            return None, False, {**ack(match), 'duplicate': True}
+        _taps_in_flight.add(tap_key)
+        # (claimed first: this lookup is I/O, so another greenlet may run)
+        if _applied_before(tap_key[0], match_id, tap_id):
+            _taps_in_flight.discard(tap_key)
+            _remember_tap(tap_key)
             match = db.session.get(Match, match_id)
             if match is None:
                 return None, False, refusal('not_found')
             return None, False, {**ack(match), 'duplicate': True}
-        _taps_in_flight.add(tap_key)
     try:
-        result = _apply(match_id, values, team_tap, mode)
+        result = _apply(match_id, values, team_tap, mode, tap_id=tap_id)
     finally:
         if tap_key is not None:
             _taps_in_flight.discard(tap_key)
@@ -166,7 +208,7 @@ def change_score(match_id, data):
     return result
 
 
-def _apply(match_id, values, team_tap, mode, retry=True):
+def _apply(match_id, values, team_tap, mode, retry=True, tap_id=None):
     match = db.session.get(Match, match_id)
     reason = _why_not(match)
     if reason:
@@ -202,10 +244,10 @@ def _apply(match_id, values, team_tap, mode, retry=True):
             db.session.refresh(match)
         if team_tap is not None and retry and _why_not(match) is None:
             # Sides switched meanwhile: the point goes to the team's new side
-            return _apply(match_id, {}, team_tap, mode, retry=False)
+            return _apply(match_id, {}, team_tap, mode, retry=False, tap_id=tap_id)
         return None, False, _why_not(match) or refusal('not_current')
     db.session.refresh(match)
-    audit.record_score(match, before, source=None)
+    audit.record_score(match, before, source=None, tap_id=tap_id)
     db.session.commit()
     return match, (match.team1_score, match.team2_score) != before or mode == 'absolute', None
 

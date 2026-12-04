@@ -17,7 +17,7 @@ from app.brackets import (
     FORMATS, generate_bracket, calculate_standings, seed_playoffs, create_next_swiss_round,
     complete_match_with_winner, MatchAlreadyCompleted, undo_match_result, ResultAlreadyUndone, set_next_current_match,
     PLAYOFF_ROUND, playoff_cut_tie, match_label, withdrawn_team_ids, forfeit_withdrawn,
-    mark_finished_if_done,
+    mark_finished_if_done, history_floor,
 )
 from app.realtime import (
     emit_score_update, emit_match_complete, emit_current_match_changed, emit_bracket_update,
@@ -351,6 +351,7 @@ def _forfeited_match_ids(tournament_id):
     result-changing entry in the audit log for the match is the forfeit."""
     rows = (db.session.query(AuditLog.match_id, AuditLog.action)
             .filter(AuditLog.tournament_id == tournament_id, AuditLog.match_id.isnot(None),
+                    AuditLog.id > history_floor(tournament_id),
                     AuditLog.action.in_(_RESULT_ACTIONS))
             .order_by(AuditLog.id))
     last = {}
@@ -547,6 +548,29 @@ def swiss_next_round(tournament_id):
     return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
 
 
+def _record_swiss_finish(tournament, matches, corrected=None):
+    """Audit a Swiss tournament's finish with its champion (or shared first
+    place) from the final standings. Returns (outcome, champion, shared names).
+    `corrected`: the label of the match whose result an admin corrected after
+    the finish (the tournament stays finished)."""
+    rounds = max(m.round_number for m in matches)
+    from app.tournament_state import outcome
+    db.session.flush()
+    result = outcome(tournament)
+    champion = result.get('champion')
+    shared = [t['name'] for t in (result.get('tied') or []) if t]
+    audit.record('tournament.finish',
+                 (f'Tournament "{tournament.name}" still finished after correcting {corrected}'
+                  if corrected else f'Tournament "{tournament.name}" finished after round {rounds}')
+                 + (f': champion {champion["name"]}' if champion else '')
+                 + (f': shared first place ({", ".join(shared)})' if shared and not champion else ''),
+                 tournament_id=tournament.id,
+                 details={'rounds': rounds, 'champion_id': champion['id'] if champion else None,
+                          'tied_for_first': shared,
+                          **({'corrected_match': corrected} if corrected else {})})
+    return result, champion, shared
+
+
 @admin.route('/tournaments/<int:tournament_id>/finish', methods=['POST'])
 @login_required
 def finish_tournament(tournament_id):
@@ -583,19 +607,7 @@ def finish_tournament(tournament_id):
     # The screens go to the champion screen (champion, or a shared first
     # place, and the final standings)
     show_champion_screen(tournament_id)
-    rounds = max(m.round_number for m in matches)
-    from app.tournament_state import outcome
-    db.session.flush()
-    result = outcome(tournament)
-    champion = result.get('champion')
-    shared = [t['name'] for t in (result.get('tied') or []) if t]
-    audit.record('tournament.finish',
-                 f'Tournament "{tournament.name}" finished after round {rounds}'
-                 + (f': champion {champion["name"]}' if champion else '')
-                 + (f': shared first place ({", ".join(shared)})' if shared and not champion else ''),
-                 tournament_id=tournament_id,
-                 details={'rounds': rounds, 'champion_id': champion['id'] if champion else None,
-                          'tied_for_first': shared})
+    result, champion, shared = _record_swiss_finish(tournament, matches)
     audit.record_display_change(state, display_before)
     db.session.commit()
     emit_bracket_update(tournament_id)
@@ -688,6 +700,7 @@ def edit_match(match_id):
     if action == 'save' and winner_choice is not None:
         action = 'mark_complete'  # the admin picked a winner: record it
     was_completed = bool(match.is_completed)
+    completed_before = match.completed_at
     before = audit.match_state(match)
     label = match_label(match)
     # Fetched (or created and committed) before anything changes
@@ -730,6 +743,9 @@ def edit_match(match_id):
             return refuse(f'those scores make {other_name} the winner. To change the result, '
                           f'pick {other_name} as the winner and press Complete.')
 
+    tournament = db.session.get(Tournament, match.tournament_id)
+    was_finished = bool(tournament and tournament.status == 'completed')
+
     # Reopening must happen before anything else changes, so the winner and
     # loser can be pulled back out of the matches they advanced into. An admin
     # may correct a Swiss result even after the next round was paired.
@@ -755,6 +771,12 @@ def edit_match(match_id):
         if winner_id is None or winner_id not in (match.team1_id, match.team2_id) \
                 or not (match.team1_id and match.team2_id):
             return refuse('pick a winner from the two teams in this match')
+        from app.brackets import left_out_reason
+        left_out = left_out_reason(match)
+        if left_out:
+            # Its result would change the group standings the playoffs
+            # were already seeded from
+            return refuse(left_out)
         # Same path as a normal result: advances winner/loser, resolves byes,
         # picks the next current match. The live clock only stops when this
         # was the live match.
@@ -764,6 +786,11 @@ def edit_match(match_id):
         except MatchAlreadyCompleted:
             flash('That match was just completed by someone else; reload and check', 'error')
             return back
+        if was_completed and completed_before is not None:
+            # A correction keeps the time the match was played: the iPad's
+            # "Undo last result" must still find the operator's last result,
+            # not an old match an admin just corrected
+            match.completed_at = completed_before
     elif action == 'set_current':
         if match.is_completed or not (match.team1_id and match.team2_id):
             return refuse('the live match needs two teams and must not be finished.')
@@ -776,6 +803,23 @@ def edit_match(match_id):
 
     if action != 'mark_complete':
         set_next_current_match(match.tournament_id)
+    # Correcting a result of a finished Swiss tournament reopened it (the
+    # undo above), and Swiss never finishes by itself: it stays finished, with
+    # the champion (or shared first place) from the corrected standings.
+    # The other formats finish again by themselves when their last match is.
+    refinished = None
+    if action == 'mark_complete' and was_finished and tournament.format == 'swiss' \
+            and tournament.status != 'completed' and not Match.query.filter_by(
+                tournament_id=match.tournament_id, is_completed=False).first():
+        from app.brackets import show_champion_screen
+        tournament.status = 'completed'
+        tournament.current_phase = 'completed'
+        Match.query.filter_by(tournament_id=match.tournament_id, is_current=True) \
+            .update({'is_current': False})
+        show_champion_screen(match.tournament_id)
+        refinished = _record_swiss_finish(
+            tournament, Match.query.filter_by(tournament_id=match.tournament_id).all(),
+            corrected=label)
     db.session.flush()
     current_after = _current_snapshot(match.tournament_id)
     # The clock belongs to the live match: stop it when that match changed
@@ -809,7 +853,7 @@ def edit_match(match_id):
     current = Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).first()
     if current:
         emit_current_match_changed(current)
-    if clock_stopped or display_changed:
+    if clock_stopped or display_changed or refinished:
         emit_display_update(state)
 
     label = match_label(match)
@@ -824,6 +868,17 @@ def edit_match(match_id):
         message = f'{label}: saved' + ('' if match.is_completed else ' (match still in progress)')
     if clock_stopped:
         message += '. The match clock was stopped'
+    if refinished:
+        _, champion, shared = refinished
+        message += ('. The tournament stays finished; '
+                    + (f'champion now {champion["name"]}' if champion else
+                       f'shared first place: {", ".join(shared)}' if shared else
+                       'the TVs show the corrected final standings'))
+    elif was_finished and tournament.status != 'completed':
+        message += ('. The tournament is no longer finished: '
+                    + ('finish this match, then press Finish tournament again'
+                       if tournament.format == 'swiss' else
+                       'it finishes again when its last match is played'))
     flash(message, 'success')
     return back
 
