@@ -19,6 +19,9 @@ class TestConfig:
     SECRET_KEY = 'test-secret-key'
     WTF_CSRF_ENABLED = False
     WTF_CSRF_CHECK_DEFAULT = False
+    # Fast path: create_all() instead of running the migrations
+    # (tests/test_migrations.py covers those)
+    AUTO_MIGRATE = False
 
 
 @pytest.fixture

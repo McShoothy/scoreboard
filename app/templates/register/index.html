@@ -55,7 +55,7 @@
     }
 
     .code-input::placeholder {
-        color: #555;
+        color: #77778a;
         letter-spacing: 0.3rem;
     }
 
@@ -97,6 +97,33 @@
         margin-bottom: 0.5rem;
         text-transform: uppercase;
         letter-spacing: 3px;
+        overflow-wrap: anywhere;
+    }
+
+    /* Phones: the card fills the width and the heading fits inside it */
+    @media (max-width: 576px) {
+        .register-container {
+            padding: 1rem 0.75rem;
+        }
+
+        .register-card {
+            padding: 1.75rem 1.25rem;
+        }
+
+        .title {
+            font-size: 1.5rem;
+            letter-spacing: 1px;
+        }
+
+        .code-input {
+            font-size: 1.8rem;
+            letter-spacing: 0.25rem;
+            padding: 0.75rem;
+        }
+
+        .btn-register {
+            padding: 0.9rem 1rem;
+        }
     }
 </style>
 {% endblock %}
@@ -111,20 +138,17 @@
         <h1 class="title">Team Registration</h1>
         <p class="instruction">Enter the tournament code to register your team</p>
 
-        {% with messages = get_flashed_messages(with_categories=true) %}
-        {% if messages %}
-        {% for category, message in messages %}
-        <div class="alert alert-{{ category if category != 'error' else 'danger' }} alert-dismissible fade show"
-            role="alert">
-            {{ message }}
-            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-        </div>
-        {% endfor %}
+        {# Flash messages are shown once, by base.html #}
+        {% if carry and carry.team_name %}
+        <p class="text-muted small">Your team <strong>{{ carry.team_name }}</strong> is kept: enter the code and
+            the form opens with it filled in.</p>
         {% endif %}
-        {% endwith %}
 
         <form action="{{ url_for('register.register_join') }}" method="POST">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            {% for key, value in (carry or {}).items() %}
+            <input type="hidden" name="{{ key }}" value="{{ value }}">
+            {% endfor %}
             <input type="text" name="code" class="code-input" placeholder="CODE" maxlength="20" autocomplete="off"
                 autocapitalize="characters" required>
 

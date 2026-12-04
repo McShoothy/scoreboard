@@ -10,17 +10,6 @@
     </a>
 </div>
 
-{% with messages = get_flashed_messages(with_categories=true) %}
-{% if messages %}
-{% for category, message in messages %}
-<div class="alert alert-{{ 'danger' if category == 'error' else 'success' }} alert-dismissible fade show">
-    {{ message }}
-    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-</div>
-{% endfor %}
-{% endif %}
-{% endwith %}
-
 <div class="row">
     <div class="col-md-8">
         <div class="card">
@@ -65,7 +54,7 @@
                                     {% if admin.id != session.admin_id %}
                                     <form action="{{ url_for('admin.delete_user', user_id=admin.id) }}" method="POST"
                                         class="d-inline"
-                                        onsubmit="return confirm('Delete admin {{ admin.username }}?')">
+                                        data-username="{{ admin.username }}" onsubmit="return confirm('Delete admin ' + this.dataset.username + '? Every device logged in as ' + this.dataset.username + ' is logged out, and their API tokens stop working.')">
                                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
                                         <button type="submit" class="btn btn-sm btn-outline-danger">
                                             <i class="bi bi-trash"></i>
@@ -88,10 +77,15 @@
                                             method="POST">
                                             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
                                             <div class="modal-body">
+                                                <p class="text-warning small">
+                                                    Every device logged in as {{ admin.username }}
+                                                    {%- if admin.id == session.admin_id %} (except this browser){% endif %}
+                                                    is logged out and needs the new password.
+                                                </p>
                                                 <div class="mb-3">
                                                     <label class="form-label">New Password</label>
                                                     <input type="password" name="password" class="form-control" required
-                                                        minlength="4">
+                                                        minlength="8">
                                                 </div>
                                             </div>
                                             <div class="modal-footer border-secondary">
@@ -125,7 +119,7 @@
                     </div>
                     <div class="mb-3">
                         <label class="form-label">Password</label>
-                        <input type="password" name="password" class="form-control" required minlength="4">
+                        <input type="password" name="password" class="form-control" required minlength="8">
                     </div>
                     <button type="submit" class="btn btn-ru w-100">
                         <i class="bi bi-plus-circle me-2"></i>Add Admin
@@ -143,9 +137,14 @@
                     <i class="bi bi-check-circle text-success me-2"></i>
                     Admins can manage tournaments, teams, and control TV displays.
                 </p>
-                <p class="text-muted mb-0">
+                <p class="text-muted mb-2">
                     <i class="bi bi-shield-lock text-warning me-2"></i>
                     You cannot delete your own account.
+                </p>
+                <p class="text-muted mb-0">
+                    <i class="bi bi-box-arrow-right text-warning me-2"></i>
+                    Lost iPad or a volunteer leaving? Change that user's password or delete the user:
+                    every device logged in as them is logged out at once.
                 </p>
             </div>
         </div>

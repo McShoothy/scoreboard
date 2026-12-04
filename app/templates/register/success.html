@@ -168,54 +168,169 @@
         color: white;
         transform: translateY(-2px);
     }
+
+    .success-card.pending {
+        border-color: #ffc107;
+        box-shadow: 0 0 60px rgba(255, 193, 7, 0.15);
+    }
+
+    .success-card.pending .success-icon,
+    .success-card.pending .success-title {
+        color: #ffc107;
+    }
+
+    .team-display-name,
+    .team-name,
+    .tournament-title {
+        overflow-wrap: anywhere;
+    }
+
+    .next-steps {
+        text-align: left;
+        background: #1a1a2e;
+        border-radius: 15px;
+        padding: 1rem 1.25rem;
+        margin-top: 1.5rem;
+        color: var(--ru-text);
+    }
+
+    .next-steps h5 {
+        color: var(--ru-primary);
+        font-size: 1rem;
+        text-transform: uppercase;
+        letter-spacing: 1px;
+    }
+
+    .next-steps li {
+        margin-bottom: 0.4rem;
+        color: var(--ru-text);
+    }
+
+    .status-link {
+        font-size: 0.8rem;
+        word-break: break-all;
+        color: var(--ru-muted);
+    }
+
+    @media (max-width: 576px) {
+        .success-container {
+            padding: 0.5rem;
+        }
+
+        .success-card,
+        .teams-preview {
+            padding: 1.5rem 1rem;
+        }
+
+        .team-display-name {
+            font-size: 1.5rem;
+        }
+    }
 </style>
 {% endblock %}
 
 {% block content %}
+{% set started = tournament.status in ('in_progress', 'completed') %}
+{% set finished = tournament.status == 'completed' or (outcome and outcome.finished) %}
+{% set players = [team.player1, team.player2]|select|join(' & ') %}
 <div class="success-container">
-    <div class="success-card">
+    <div class="success-card {{ '' if team.is_confirmed else 'pending' }}">
+        {% if team.is_confirmed %}
         <i class="bi bi-check-circle-fill success-icon"></i>
-        <h1 class="success-title">Registration Successful!</h1>
-        <p class="text-muted">Your team has been registered for</p>
-        <h2 style="color: var(--ru-text);">{{ tournament.name }}</h2>
-        
+        <h1 class="success-title">You're registered!</h1>
+        {% else %}
+        <i class="bi bi-hourglass-split success-icon"></i>
+        <h1 class="success-title">Registration received</h1>
+        {% endif %}
+        <p class="text-muted">Your team's registration for</p>
+        <h2 class="tournament-title" style="color: var(--ru-text);">{{ tournament.name }}</h2>
+
         <div class="team-display">
             <div class="team-display-name">{{ team.name }}</div>
-            <div class="team-display-players">{{ team.player1 }} & {{ team.player2 }}</div>
+            {% if players %}
+            <div class="team-display-players">{{ players }}</div>
+            {% endif %}
         </div>
-        
+
         {% if team.is_confirmed %}
             <div class="registration-number">
-                <i class="bi bi-hash"></i>Team #{{ teams.index(team) + 1 if team in teams else '?' }} of {{ tournament.max_teams }}
+                <i class="bi bi-check2 me-1"></i>Confirmed{% if position %} · Team #{{ position }}{% if started %} of {{ teams|length }}{% elif tournament.max_teams %} of up to {{ tournament.max_teams }}{% endif %}{% endif %}
             </div>
         {% else %}
             <div class="pending-badge">
                 <i class="bi bi-hourglass-split me-2"></i>Awaiting Admin Confirmation
             </div>
         {% endif %}
-        
-        <p class="info-text">
-            {% if tournament.event_date %}
-                <i class="bi bi-calendar me-2"></i>See you on {{ tournament.event_date.strftime('%B %d, %Y') }}!
-            {% else %}
-                <i class="bi bi-clock me-2"></i>Event details will be announced soon.
+
+        {% if started %}
+        <div class="next-steps">
+            {% if finished %}
+            <h5><i class="bi bi-flag-fill me-1"></i>Tournament finished</h5>
+            {% if outcome and outcome.champion %}
+            <p class="mb-2"><i class="bi bi-trophy-fill me-1" style="color: var(--ru-primary);"></i>Champion:
+                <strong>{{ outcome.champion.name }}</strong>{% if outcome.champion.id == team.id %} - that's you,
+                congratulations!{% endif %}</p>
+            {% elif outcome and outcome.tied %}
+            <p class="mb-2">Tied for first: <strong>{{ outcome.tied|map(attribute='name')|join(' and ') }}</strong>.
+                The organisers announce the winner.</p>
             {% endif %}
+            <p class="mb-2">See the final results in the bracket.</p>
+            {% else %}
+            <h5><i class="bi bi-play-fill me-1"></i>Tournament in progress</h5>
+            {% if team.is_confirmed %}
+            <p class="mb-2">Watch for your matches on the venue screens or in the live bracket.</p>
+            {% endif %}
+            {% endif %}
+            {% if not team.is_confirmed %}
+            <p class="mb-2">Your team was not confirmed before the start, so it is not in the bracket. Please talk to
+                the organisers.</p>
+            {% endif %}
+            <a href="{{ url_for('display.display_bracket', tournament_id=tournament.id) }}" class="btn btn-sm btn-outline-light">
+                <i class="bi bi-diagram-3 me-1"></i>View the bracket
+            </a>
+        </div>
+        {% else %}
+        <div class="next-steps">
+            <h5><i class="bi bi-list-check me-1"></i>What happens next</h5>
+            <ol class="mb-0 ps-3">
+                <li><strong>Bookmark or screenshot this page.</strong> Reload it later to see your status - it does
+                    not update by itself.</li>
+                {% if not team.is_confirmed %}
+                <li>An organiser will confirm your team. Only confirmed teams play.</li>
+                {% endif %}
+                <li>On event day, check in at the organiser desk.</li>
+                <li>When the tournament starts, a link to the bracket appears here.</li>
+            </ol>
+            {% if tournament.require_email %}
+            <p class="small text-muted mt-2 mb-0">No automatic emails are sent; organisers may contact you.</p>
+            {% endif %}
+        </div>
+        {% endif %}
+
+        {% if tournament.event_date or tournament.location %}
+        <p class="info-text">
+            {% if tournament.event_date %}<i class="bi bi-calendar me-2"></i>{{ tournament.event_date.strftime('%B %d, %Y') }}{% endif %}
+            {% if tournament.location %}<i class="bi bi-geo-alt ms-2 me-1"></i>{{ tournament.location }}{% endif %}
         </p>
-        
+        {% endif %}
+
+        <p class="status-link mt-3 mb-0">Your status page: {{ status_url }}</p>
+
         <a href="{{ url_for('main.index') }}" class="btn-home">
             <i class="bi bi-house me-2"></i>Back to Home
         </a>
     </div>
-    
+
     {% if teams %}
     <div class="teams-preview">
-        <h4><i class="bi bi-people-fill me-2"></i>All Registered Teams</h4>
+        <h4><i class="bi bi-people-fill me-2"></i>Confirmed Teams</h4>
         {% for t in teams %}
+        {% set t_players = [t.player1, t.player2]|select|join(' & ') %}
         <div class="team-item {{ 'highlight' if t.id == team.id else '' }}">
             <div class="team-number">{{ loop.index }}</div>
             <div class="team-info">
                 <div class="team-name">{{ t.name }}{% if t.id == team.id %} <span style="color: var(--ru-primary);">(You)</span>{% endif %}</div>
-                <div class="team-players">{{ t.player1 }} & {{ t.player2 }}</div>
+                {% if t_players %}<div class="team-players">{{ t_players }}</div>{% endif %}
             </div>
         </div>
         {% endfor %}

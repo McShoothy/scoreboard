@@ -36,9 +36,3 @@ def register_blueprints(app):
     
     # Team registration
     app.register_blueprint(register, url_prefix='/register')
-
-
-def register_socket_events():
-    """Import socket events to register handlers."""
-    from app.blueprints import socket_events  # noqa: F401
-

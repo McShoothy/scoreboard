@@ -6,9 +6,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>{% block title %}RobotUprising Tournament{% endblock %}</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.1/font/bootstrap-icons.css" rel="stylesheet">
-    <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+    <link href="{{ asset_url('vendor/bootstrap/bootstrap.min.css') }}" rel="stylesheet">
+    <link href="{{ asset_url('vendor/bootstrap-icons/bootstrap-icons.css') }}" rel="stylesheet">
+    <script src="{{ asset_url('vendor/socket.io/socket.io.min.js') }}"></script>
     <style>
         :root {
             --ru-primary: #ff6b00;
@@ -179,6 +179,24 @@
         .form-control {
             box-shadow: none !important;
         }
+
+        /* Dark-theme input-group boxes ("min", "sec") instead of Bootstrap's white */
+        .input-group-text {
+            background-color: var(--ru-dark);
+            border-color: var(--ru-border);
+            color: var(--ru-muted);
+        }
+
+        .form-control::placeholder {
+            color: #8a8aa0;
+            opacity: 1;
+        }
+
+        /* Logos never widen a phone screen (keeps the height, scales inside) */
+        .fit-img {
+            max-width: 100%;
+            object-fit: contain;
+        }
     </style>
     {% block extra_css %}{% endblock %}
 </head>
@@ -189,7 +207,7 @@
         <div class="container">
             <a class="navbar-brand d-flex align-items-center" href="/">
                 <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" height="40"
-                    class="me-2">
+                    class="me-2 fit-img">
 
             </a>
             <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
@@ -204,16 +222,28 @@
                         <a class="nav-link" href="/input"><i class="bi bi-tablet me-1"></i>Input</a>
                     </li>
                     <li class="nav-item">
-                        <a class="nav-link" href="/display"><i class="bi bi-tv me-1"></i>Display</a>
+                        <a class="nav-link" href="{{ url_for('display.display_watch') }}"><i class="bi bi-tv me-1"></i>Display</a>
                     </li>
                     {% if session.admin_id %}
+                    <li class="nav-item">
+                        <a class="nav-link" href="{{ url_for('admin.event_health') }}"><i class="bi bi-heart-pulse me-1"></i>Health</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" href="{{ url_for('admin.audit_log') }}"><i class="bi bi-clock-history me-1"></i>Audit log</a>
+                    </li>
                     <li class="nav-item dropdown">
                         <a class="nav-link dropdown-toggle" href="#" role="button" data-bs-toggle="dropdown">
                             <i class="bi bi-person-circle me-1"></i>{{ session.admin_username }}
                         </a>
                         <ul class="dropdown-menu dropdown-menu-end dropdown-menu-dark">
+                            <li><a class="dropdown-item" href="{{ url_for('admin.manage_tournaments') }}"><i
+                                        class="bi bi-trophy me-2"></i>Tournaments</a></li>
+                            <li><a class="dropdown-item" href="{{ url_for('admin.manage_teams') }}"><i
+                                        class="bi bi-people-fill me-2"></i>All Teams</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('admin.manage_users') }}"><i
                                         class="bi bi-people me-2"></i>Manage Users</a></li>
+                            <li><a class="dropdown-item" href="{{ url_for('admin.manage_api_tokens') }}"><i
+                                        class="bi bi-key me-2"></i>API Tokens</a></li>
                             <li>
                                 <hr class="dropdown-divider">
                             </li>
@@ -234,10 +264,22 @@
     {% endblock %}
 
     <main class="container py-4">
+        {# Pages that show the messages themselves (login) override this block:
+           each message must appear once #}
+        {% block flashes %}
+        {% with messages = get_flashed_messages(with_categories=true) %}
+        {% for category, message in messages %}
+        <div class="alert alert-{{ {'error': 'danger', 'message': 'info'}.get(category, category) }} alert-dismissible fade show" role="alert">
+            {{ message }}
+            <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+        </div>
+        {% endfor %}
+        {% endwith %}
+        {% endblock %}
         {% block content %}{% endblock %}
     </main>
 
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="{{ asset_url('vendor/bootstrap/bootstrap.bundle.min.js') }}"></script>
     <script>
         // Auto-inject CSRF token into all forms that don't have one
         document.addEventListener('DOMContentLoaded', function () {

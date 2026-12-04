@@ -1,0 +1,161 @@
+{% extends "base.html" %}
+
+{% block title %}Audit log - RobotUprising{% endblock %}
+
+{% block extra_css %}
+<style>
+    /* Readable hint text on the dark inputs */
+    .form-control::placeholder { color: var(--ru-muted); opacity: 1; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+    <h1 class="mb-0"><i class="bi bi-clock-history me-2"></i>Audit log</h1>
+    <a href="{{ url_for('admin.admin_index') }}" class="btn btn-outline-light">
+        <i class="bi bi-arrow-left me-1"></i>Admin
+    </a>
+</div>
+
+<div class="card mb-3">
+    <div class="card-body">
+        <form method="GET" action="{{ url_for('admin.audit_log') }}" class="row g-2 align-items-end" id="audit-filters">
+            <div class="col-md-3">
+                <label class="form-label small text-muted" for="filter-tournament">Tournament</label>
+                <select class="form-select form-select-sm" name="tournament_id" id="filter-tournament">
+                    <option value="">All tournaments</option>
+                    {% for t in tournaments %}
+                    <option value="{{ t.id }}" {% if filters.tournament_id == t.id %}selected{% endif %}>{{ t.name }}</option>
+                    {% endfor %}
+                    {% if filters.tournament_id and filters.tournament_id not in tournaments|map(attribute='id')|list %}
+                    <option value="{{ filters.tournament_id }}" selected>#{{ filters.tournament_id }} (deleted)</option>
+                    {% endif %}
+                </select>
+            </div>
+            <div class="col-md-3">
+                <label class="form-label small text-muted" for="filter-action">Action</label>
+                <select class="form-select form-select-sm" name="action" id="filter-action">
+                    <option value="">All actions</option>
+                    {% for a in actions %}
+                    <option value="{{ a }}" {% if filters.action == a %}selected{% endif %}>{{ a }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="col-md-2">
+                <label class="form-label small text-muted" for="filter-match">Match id</label>
+                <input type="number" min="1" class="form-control form-control-sm" name="match_id" id="filter-match"
+                    value="{{ filters.match_id or '' }}">
+            </div>
+            <div class="col-md-2">
+                <label class="form-label small text-muted" for="filter-actor">Actor</label>
+                <input type="text" class="form-control form-control-sm" name="actor" id="filter-actor"
+                    value="{{ filters.actor }}" placeholder="e.g. admin, api:, tv:">
+            </div>
+            <div class="col-md-2 d-flex gap-2">
+                <button type="submit" class="btn btn-ru btn-sm flex-fill"><i class="bi bi-funnel me-1"></i>Filter</button>
+                <a href="{{ url_for('admin.audit_log') }}" class="btn btn-outline-secondary btn-sm">Clear</a>
+            </div>
+            <div class="col-12">
+                <div class="form-check mb-0">
+                    <input class="form-check-input" type="checkbox" name="scores" value="show" id="filter-scores"
+                        {% if scores_requested %}checked{% endif %}>
+                    <label class="form-check-label small" for="filter-scores">
+                        Show score taps (one row per +/− tap; always shown for one match or the match.score action)
+                    </label>
+                </div>
+            </div>
+        </form>
+    </div>
+</div>
+
+{% if show_scores_url %}
+<p class="small text-muted mb-2" id="scores-hidden-note">
+    <i class="bi bi-eye-slash me-1"></i>Score taps are hidden.
+    <a href="{{ show_scores_url }}">Show them</a>
+</p>
+{% endif %}
+
+<div class="card">
+    <div class="card-body p-0">
+        {% if entries %}
+        <div class="table-responsive">
+            <table class="table table-dark table-striped table-sm mb-0 align-middle" id="audit-table">
+                <thead>
+                    <tr>
+                        <th style="width: 13rem;">Time</th>
+                        <th>Actor</th>
+                        <th>Source</th>
+                        <th>Action</th>
+                        <th>Tournament</th>
+                        <th>Summary</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for e in entries %}
+                    <tr>
+                        <td>
+                            <div class="small"><time class="local-time" datetime="{{ e.created_at }}"
+                                title="{{ e.created_at }}">{{ e.created_at }}</time></div>
+                            <div class="small text-muted">{{ e.ago }}</div>
+                        </td>
+                        <td class="small">{{ e.actor }}</td>
+                        <td class="small"><span class="badge bg-secondary">{{ e.source }}</span></td>
+                        <td class="small"><code>{{ e.action }}</code></td>
+                        <td class="small">
+                            {% if e.tournament_id %}
+                            {% if e.tournament_name is not none %}{{ e.tournament_name }}{% else %}#{{ e.tournament_id }} (deleted){% endif %}
+                            {% else %}<span class="text-muted">-</span>{% endif %}
+                        </td>
+                        <td class="small">
+                            {{ e.summary }}
+                            {% if e.match_id %}
+                            <a href="{{ url_for('admin.audit_log', match_id=e.match_id) }}" class="ms-1 small"
+                                title="History of match {{ e.match_id }}">match #{{ e.match_id }}</a>
+                            {% endif %}
+                            {% if e.changes %}
+                            <div class="audit-changes mt-1"><span class="text-muted">Changed:</span> {{ e.changes }}</div>
+                            {% endif %}
+                            {% if e.details %}
+                            <details class="mt-1">
+                                <summary class="text-muted small">details</summary>
+                                <pre class="small mb-0 text-light" style="white-space: pre-wrap;">{{ e.details }}</pre>
+                            </details>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p class="text-muted p-3 mb-0">No audit entries{% if filters.values()|select|list %} match these filters{% endif %}.</p>
+        {% endif %}
+    </div>
+</div>
+
+<div class="d-flex justify-content-between mt-3">
+    <div>
+        {% if newest_url %}
+        <a href="{{ newest_url }}" class="btn btn-outline-light btn-sm"><i class="bi bi-chevron-double-left me-1"></i>Newest</a>
+        {% endif %}
+    </div>
+    <div>
+        {% if older_url %}
+        <a href="{{ older_url }}" class="btn btn-outline-light btn-sm" id="audit-older">Older<i class="bi bi-chevron-right ms-1"></i></a>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+// Times are stored in UTC; show them in this browser's (the venue's) local time
+document.querySelectorAll('time.local-time').forEach(function (node) {
+    var t = new Date(node.getAttribute('datetime') || '');
+    if (!isNaN(t.getTime())) {
+        node.textContent = t.toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric',
+            hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+});
+</script>
+{% endblock %}

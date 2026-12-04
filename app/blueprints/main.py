@@ -10,3 +10,9 @@ main = Blueprint('main', __name__)
 def index():
     """Landing page."""
     return render_template('index.html')
+
+
+@main.route('/favicon.ico')
+def favicon():
+    """No icon; answer quietly instead of logging a 404 on every page load."""
+    return '', 204

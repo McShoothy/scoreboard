@@ -20,9 +20,28 @@
         </span>
         {% endif %}
     </div>
-    <a href="{{ url_for('admin.manage_tournaments') }}" class="btn btn-outline-light">
-        <i class="bi bi-arrow-left me-1"></i>Back
-    </a>
+    <div class="d-flex flex-wrap gap-2 justify-content-end">
+        <a href="{{ url_for('admin.admin_tournament_registrations', tournament_id=tournament.id) }}"
+            class="btn {% if tournament.status == 'registration' %}btn-success{% else %}btn-outline-success{% endif %}">
+            <i class="bi bi-person-plus me-1"></i>{% if tournament.status == 'registration' %}Registrations{% else
+            %}Teams &amp; check-in{% endif %}
+        </a>
+        <a href="{{ url_for('admin.manage_tournaments') }}" class="btn btn-outline-light">
+            <i class="bi bi-arrow-left me-1"></i>Back
+        </a>
+        <form method="POST" action="{{ url_for('admin.delete_tournament', tournament_id=tournament.id) }}"
+            class="js-delete-tournament d-inline" data-name="{{ tournament.name }}"
+            data-teams="{{ registered_count }}" data-matches="{{ matches|length }}"
+            data-live="{{ '1' if is_live else '' }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="confirm_name" value="">
+            <input type="hidden" name="from" value="view">
+            <button type="submit" class="btn btn-outline-danger" title="Delete tournament">
+                <i class="bi bi-trash me-1"></i>Delete
+            </button>
+        </form>
+        <script src="{{ asset_url('js/admin-tournaments.js') }}"></script>
+    </div>
 </div>
 
 {% if standings %}
@@ -32,15 +51,81 @@
         <div class="card">
             <div class="card-header d-flex justify-content-between align-items-center">
                 <h5 class="mb-0"><i class="bi bi-list-ol me-2"></i>Standings</h5>
-                {% if tournament.format == 'round_robin_playoffs' and tournament.current_phase == 'group' %}
+                {% if tournament.format == 'round_robin_playoffs' and tournament.current_phase not in ('playoffs', 'completed') %}
+                {% set open_group = matches|selectattr('match_type', 'equalto', 'group')|rejectattr('is_completed')|selectattr('team1_id')|selectattr('team2_id')|list|length %}
+                {% set seeds = standings|rejectattr('withdrawn')|list %}
+                {% set cut_tied = [] %}
+                {% set ns = namespace(first=99, last=0) %}
+                {% if seeds|length > 4 and seeds[3].wins == seeds[4].wins and seeds[3].point_diff == seeds[4].point_diff and seeds[3].points_for == seeds[4].points_for %}
+                {# place = position among the teams still in (withdrawn teams are listed last) #}
+                {% for e in seeds %}{% if e.wins == seeds[3].wins and e.point_diff == seeds[3].point_diff and e.points_for == seeds[3].points_for %}{% set _ = cut_tied.append(e.team.name if e.team else '?') %}{% set ns.first = [ns.first, loop.index]|min %}{% set ns.last = [ns.last, loop.index]|max %}{% endif %}{% endfor %}
+                {% endif %}
+                {% set cut_text = '' %}
+                {% if cut_tied %}
+                {% set sfx = {1: 'st', 2: 'nd', 3: 'rd'} %}
+                {% set first_ord = ns.first ~ ('th' if 10 <= ns.first % 100 <= 20 else sfx.get(ns.first % 10, 'th')) %}
+                {% set last_ord = ns.last ~ ('th' if 10 <= ns.last % 100 <= 20 else sfx.get(ns.last % 10, 'th')) %}
+                {% set cut_seeds = 'seed 4' if ns.first == 4 else ('seeds 3 and 4' if ns.first == 3 else 'seeds ' ~ ns.first ~ '–4') %}
+                {% set cut_text = first_ord ~ '–' ~ last_ord ~ ' place are TIED (' ~ cut_tied|join(', ') ~ '): the order shown decides ' ~ cut_seeds ~ ' and who goes out' %}
+                {% endif %}
+                {% if seeds|length >= 4 %}
+                {% set playoff_confirm = 'Seed the semifinals: 1) ' ~ (seeds[0].team.name if seeds[0].team else '?') ~ ' vs 4) ' ~ (seeds[3].team.name if seeds[3].team else '?') ~ ', 2) ' ~ (seeds[1].team.name if seeds[1].team else '?') ~ ' vs 3) ' ~ (seeds[2].team.name if seeds[2].team else '?') ~ '.' ~ ((' ' ~ open_group ~ ' group match(es) are NOT finished: they will be left out and never played.') if open_group else '') ~ ((' ' ~ cut_text ~ '.') if cut_tied else '') ~ ' This cannot be undone. Continue?' %}
+                {% else %}
+                {% set playoff_confirm = 'Seed the semifinals from the current standings? This cannot be undone.' %}
+                {% endif %}
                 <form method="POST" action="{{ url_for('admin.advance_to_playoffs', tournament_id=tournament.id) }}"
                     style="display: inline;">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    {% if open_group %}<input type="hidden" name="force" value="1">{% endif %}
+                    {% if cut_tied %}<input type="hidden" name="confirm_tie" value="1">{% endif %}
                     <button type="submit" class="btn btn-warning"
-                        onclick="return confirm('Advance top 4 teams to playoffs?')">
+                        onclick="return confirm({{ playoff_confirm|tojson|forceescape }})">
                         <i class="bi bi-arrow-right-circle me-1"></i>Advance Top 4 to Playoffs
                     </button>
+                    {% if open_group %}<small class="text-warning ms-2">{{ open_group }} group match{{ 'es' if open_group != 1 else '' }} still to play</small>{% endif %}
+                    {% if cut_tied %}<small class="text-danger ms-2">{{ cut_text }}</small>{% endif %}
                 </form>
+                {% endif %}
+                {% if tournament.format == 'swiss' %}
+                {% set swiss_open = matches|rejectattr('is_completed')|list|length %}
+                {% set swiss_next = (matches|map(attribute='round_number')|max + 1) if matches else 1 %}
+                <form method="POST" action="{{ url_for('admin.swiss_next_round', tournament_id=tournament.id) }}"
+                    style="display: inline;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-warning" {% if swiss_open %}disabled title="Finish every match of this round first"{% endif %}
+                        onclick="return confirm({{ (('This tournament is finished: pairing another round reopens it. ' if tournament.status == 'completed' else '') ~ 'Pair Swiss round ' ~ swiss_next ~ ' from the current standings? Check the results first: pairings cannot be undone (an admin can still correct an earlier result).')|tojson|forceescape }})">
+                        <i class="bi bi-shuffle me-1"></i>Next Swiss Round
+                    </button>
+                    {% if swiss_open %}<small class="text-muted ms-2">{{ swiss_open }} match{{ 'es' if swiss_open != 1 else '' }} left in this round</small>{% endif %}
+                </form>
+                {% if tournament.status == 'completed' %}
+                <span class="badge bg-success fs-6 ms-2"><i class="bi bi-flag-fill me-1"></i>Finished</span>
+                {% elif matches %}
+                {% set leader = standings[0] if standings else none %}
+                {% set leader_name = leader.team.name if leader and leader.team and leader.matches_played else '' %}
+                {% set first_tied = standings|rejectattr('withdrawn')|selectattr('rank', 'equalto', leader.rank)|list if leader_name else [] %}
+                {% if first_tied|length > 1 %}
+                {% set finish_confirm = 'End the tournament after round ' ~ (swiss_next - 1) ~ '? ' ~ first_tied|map(attribute='team')|map(attribute='name')|join(', ') ~ ' are TIED for first.\n\nOK = finish with a SHARED first place (the TVs show "Tied for 1st", no single champion).\nCancel = decide it first: Swiss can\'t add a decider match, so play the tiebreak as a friendly (e.g. a separate 2-team tournament), then finish here and announce the winner with Message on the iPad.\n\n(Next Swiss Round would reopen the tournament.)' %}
+                {% else %}
+                {% set finish_confirm = 'End the tournament after round ' ~ (swiss_next - 1) ~ '?' ~ ((' ' ~ leader_name ~ ' is first.') if leader_name else '') ~ ' The TVs show the final standings and the champion, and the iPads say the tournament is complete. (Next Swiss Round would reopen it.)' %}
+                {% endif %}
+                <form method="POST" action="{{ url_for('admin.finish_tournament', tournament_id=tournament.id) }}"
+                    style="display: inline;" class="ms-2">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-success" {% if swiss_open %}disabled title="Finish every match of this round first"{% endif %}
+                        onclick="return confirm({{ finish_confirm|tojson|forceescape }})">
+                        <i class="bi bi-flag-fill me-1"></i>Finish tournament
+                    </button>
+                </form>
+                {% endif %}
+                {% endif %}
+                {% if tournament.format in ('round_robin', 'swiss') and tournament.status == 'completed' and standings and standings[0].matches_played %}
+                {% set shared = standings|rejectattr('withdrawn')|selectattr('rank', 'equalto', standings[0].rank)|list %}
+                {% if shared|length > 1 %}
+                <small class="text-warning ms-2" id="shared-first-note">Tied for 1st: {{ shared|map(attribute='team')|map(attribute='name')|join(', ') }}.
+                    To decide it, play the tiebreak as a friendly (a separate 2-team tournament) and announce the
+                    winner with Message on the iPad.</small>
+                {% endif %}
                 {% endif %}
             </div>
             <div class="card-body">
@@ -60,11 +145,12 @@
                         <tbody>
                             {% for entry in standings %}
                             <tr
-                                class="{% if entry.rank <= 4 and tournament.format == 'round_robin_playoffs' %}table-success{% endif %}">
-                                <td><strong>{{ entry.rank }}</strong></td>
+                                class="{% if entry.position <= 4 and not entry.withdrawn and tournament.format == 'round_robin_playoffs' %}table-success{% endif %}">
+                                <td><strong>{{ entry.rank }}{% if entry.tied %}<span class="badge bg-warning text-dark ms-1" title="Tied: same wins, +/- and points for">=</span>{% endif %}</strong></td>
                                 <td>
-                                    {{ entry.team.name }}
-                                    {% if entry.rank <= 4 and tournament.format=='round_robin_playoffs' %} <span
+                                    {{ entry.team.name if entry.team else '?' }}
+                                    {% if entry.withdrawn %}<span class="badge bg-secondary ms-1">Withdrawn</span>
+                                    {% elif entry.position <= 4 and tournament.format=='round_robin_playoffs' %} <span
                                         class="badge bg-success ms-1">Playoff</span>
                                         {% endif %}
                                 </td>
@@ -81,6 +167,8 @@
                         </tbody>
                     </table>
                 </div>
+                <p class="small text-muted mb-0"><i class="bi bi-info-circle me-1"></i>Ranked by wins, then point
+                    difference (+/-), then points scored (PF).</p>
             </div>
         </div>
     </div>
@@ -98,46 +186,78 @@
                     Tournament Bracket
                     {% endif %}
                 </h5>
-                <div>
-                    <a href="{{ url_for('display.display_tournament', tournament_id=tournament.id) }}"
-                        class="btn btn-sm btn-outline-light" target="_blank">
+                <div class="d-flex flex-wrap gap-1 justify-content-end">
+                    <a href="{{ url_for('display.display_live', tournament_id=tournament.id) }}"
+                        class="btn btn-sm btn-outline-light" target="_blank"
+                        title="Open this on each TV, full screen. It follows the iPad (scoreboard, countdown, winner, messages).">
                         <i class="bi bi-tv me-1"></i>TV Display
                     </a>
-                    <a href="{{ url_for('input.input_tournament', tournament_id=tournament.id) }}"
-                        class="btn btn-sm btn-ru" target="_blank">
+                    <a href="{{ url_for('input.input_ipad', tournament_id=tournament.id) }}"
+                        class="btn btn-sm btn-ru" target="_blank"
+                        title="Scoring and TV control for the referee's iPad">
                         <i class="bi bi-tablet me-1"></i>iPad Input
+                    </a>
+                    <a href="{{ url_for('input.input_tournament', tournament_id=tournament.id) }}"
+                        class="btn btn-sm btn-outline-secondary" target="_blank" title="Plain list of matches">
+                        <i class="bi bi-list-ul me-1"></i>Match List
                     </a>
                 </div>
             </div>
             <div class="card-body">
+                {% if matches %}
+                <p class="small text-muted mb-2">
+                    <i class="bi bi-info-circle me-1"></i>On each TV open
+                    <span class="font-monospace text-break">{{ url_for('display.display_live', tournament_id=tournament.id, _external=True) }}</span>
+                    full screen (or pair it: open /display on the TV and type its code on the iPad under
+                    "TVs showing this tournament"). Score on the iPad with <em>iPad Input</em>.
+                </p>
+                {% else %}
+                <div class="text-center py-5">
+                    <i class="bi bi-diagram-3 display-4 text-muted"></i>
+                    <p class="mt-3 mb-1">Bracket not generated yet:
+                        {{ confirmed_count }} confirmed of {{ registered_count }} registered teams
+                        (needs {{ teams_needed }} confirmed to start).</p>
+                    {% if tournament.status in ('registration', 'ready') %}
+                    <p class="text-muted">Add or confirm teams, then press Start Tournament on the Registrations page.
+                    </p>
+                    <a class="btn btn-success"
+                        href="{{ url_for('admin.admin_tournament_registrations', tournament_id=tournament.id) }}">
+                        <i class="bi bi-person-plus me-1"></i>Go to Registrations to start the tournament
+                    </a>
+                    {% endif %}
+                </div>
+                {% endif %}
                 {% set rounds = matches|map(attribute='round_number')|list|unique|list %}
-                <div class="bracket-container" style="overflow-x: auto;">
+                {% if rounds|length > 3 %}
+                <p class="small text-muted mb-1"><i class="bi bi-arrow-right me-1"></i>{{ rounds|length }} rounds:
+                    scroll sideways for later rounds and the final.</p>
+                {% endif %}
+                <div class="bracket-container" style="overflow-x: auto; padding-bottom: 0.5rem;">
                     <div class="d-flex gap-4">
                         {% for round_num in rounds|sort %}
                         <div class="round-column" style="min-width: 250px;">
                             <h6 class="text-center text-warning mb-3">
-                                {% if round_num >= 200 %}
-                                Grand Finals
-                                {% elif round_num >= 101 %}
-                                Finals
-                                {% elif round_num == 100 %}
-                                Semifinals
-                                {% elif tournament.format in ['round_robin', 'round_robin_playoffs'] and round_num < 100
-                                    %} Round {{ round_num }} {% elif tournament.format=='swiss' %} Swiss Round {{
-                                    round_num }} {% elif loop.last %} Finals {% elif loop.index==loop.length - 1 %}
-                                    Semi-Finals {% else %} Round {{ round_num }} {% endif %} </h6>
+                                {{ round_title(tournament, round_num, rounds) }}
+                            </h6>
                                     {% for match in matches if match.round_number == round_num %}
+                                    {# A bye: completed without being played (one team, or none) #}
+                                    {% set card_bye = match.is_completed and not (match.team1_id and match.team2_id) %}
+                                    {% set card_forfeit = match.is_completed and not card_bye and match.id in forfeited %}
                                     <div
                                         class="match-card card mb-3 {% if match.is_current %}border-warning{% endif %}">
                                         <div class="card-body p-2">
                                             <div class="d-flex justify-content-between align-items-center mb-1">
                                                 <small class="text-muted">
-                                                    {% if match.group_name %}{{ match.group_name }}{% else %}Match {{
-                                                    match.match_number }}{% endif %}
+                                                    {% if match.group_name and not match.group_name.startswith(('Round ', 'Swiss Round ', 'Group Round '))
+                                                    %}{{ match.group_name }}{% else %}Match {{ match.match_number }}{% endif %}
                                                 </small>
                                                 <div>
                                                     {% if match.is_current %}
                                                     <span class="badge bg-warning text-dark me-1">LIVE</span>
+                                                    {% elif card_bye %}
+                                                    <span class="badge bg-secondary me-1" title="Not played: {{ 'the team goes through without a match' if match.team1_id or match.team2_id else 'no teams' }}">{{ 'Bye' if match.team1_id or match.team2_id else 'Not played' }}</span>
+                                                    {% elif card_forfeit %}
+                                                    <span class="badge bg-secondary me-1" title="A team withdrew: the result is a forfeit, not a played match">{{ 'Forfeit' if match.winner_id else 'Not played' }}</span>
                                                     {% elif match.is_completed %}
                                                     <span class="badge bg-success me-1">Done</span>
                                                     {% endif %}
@@ -148,43 +268,62 @@
                                                         title="Edit Match">
                                                         <i class="bi bi-pencil-square" style="font-size: 0.8rem;"></i>
                                                     </button>
+                                                    <a href="{{ url_for('admin.audit_log', match_id=match.id) }}"
+                                                        class="btn btn-sm btn-outline-secondary py-0 px-1"
+                                                        title="History" aria-label="History">
+                                                        <i class="bi bi-clock-history" style="font-size: 0.8rem;"></i><span
+                                                            class="visually-hidden">History</span>
+                                                    </a>
                                                 </div>
                                             </div>
 
+                                            {% for slot in (1, 2) %}
+                                            {% set slot_team = match.team1 if slot == 1 else match.team2 %}
+                                            {% set slot_name = slot_team.name if slot_team else ('BYE' if card_bye else 'TBD') %}
+                                            {% if slot == 2 %}<hr class="my-1">{% endif %}
                                             <div
-                                                class="team-row d-flex justify-content-between align-items-center py-1 {% if match.winner_id == match.team1_id %}text-success{% endif %}">
-                                                <span>{{ match.team1.name if match.team1 else 'TBD' }}</span>
-                                                <strong>{{ match.team1_score }}</strong>
+                                                class="team-row d-flex justify-content-between align-items-center py-1 {% if slot_team and match.winner_id == slot_team.id %}text-success{% elif not slot_team %}text-muted{% endif %}">
+                                                <span class="text-truncate me-2" style="min-width: 0;" title="{{ slot_name }}">{{ slot_name }}{% if slot_team and slot_team.id in withdrawn %} <span class="badge bg-secondary">Withdrawn</span>{% endif %}</span>
+                                                <strong class="flex-shrink-0">{% if not card_bye %}{{ match.team1_score if slot == 1 else match.team2_score }}{% endif %}</strong>
                                             </div>
-                                            <hr class="my-1">
-                                            <div
-                                                class="team-row d-flex justify-content-between align-items-center py-1 {% if match.winner_id == match.team2_id %}text-success{% endif %}">
-                                                <span>{{ match.team2.name if match.team2 else 'TBD' }}</span>
-                                                <strong>{{ match.team2_score }}</strong>
-                                            </div>
+                                            {% endfor %}
                                         </div>
                                     </div>
 
                                     <!-- Edit Match Modal -->
+                                    {% set m_t1 = match.team1.name if match.team1 else 'TBD' %}
+                                    {% set m_t2 = match.team2.name if match.team2 else 'TBD' %}
+                                    {% set m_label = round_title(tournament, match.round_number, rounds) ~ ', match ' ~ match.match_number %}
                                     <div class="modal fade" id="editMatchModal{{ match.id }}" tabindex="-1"
                                         aria-hidden="true">
                                         <div class="modal-dialog">
                                             <div class="modal-content bg-dark border-secondary">
                                                 <div class="modal-header border-secondary">
-                                                    <h5 class="modal-title">Edit Match {{ match.match_number }}</h5>
+                                                    <h5 class="modal-title">Edit {{ m_label }}</h5>
                                                     <button type="button" class="btn-close btn-close-white"
                                                         data-bs-dismiss="modal" aria-label="Close"></button>
                                                 </div>
                                                 <form action="{{ url_for('admin.edit_match', match_id=match.id) }}"
                                                     method="POST">
                                                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                                    <!-- Enter in a field only saves (the first submit button is the default) -->
+                                                    <button type="submit" name="action" value="save" tabindex="-1"
+                                                        aria-hidden="true"
+                                                        style="position:absolute;left:-10000px;width:1px;height:1px;overflow:hidden;"></button>
                                                     <div class="modal-body">
+                                                        {% if match.is_completed %}
+                                                        <div class="alert alert-secondary py-2 small">
+                                                            Finished{% if match.winner %}: <strong>{{ match.winner.name }}</strong> won{% endif %}.
+                                                            You can fix a mistyped score here. To change the teams, press Reset first;
+                                                            to change the winner, pick it below and press Complete.
+                                                        </div>
+                                                        {% endif %}
                                                         <div class="mb-3">
                                                             <label class="form-label text-muted">Team 1</label>
                                                             <div class="input-group">
                                                                 <select
                                                                     class="form-select bg-dark text-light border-secondary"
-                                                                    name="team1_id">
+                                                                    name="team1_id" {% if match.is_completed %}disabled{% endif %}>
                                                                     <option value="">-- TBD --</option>
                                                                     {% for team in all_teams %}
                                                                     <option value="{{ team.id }}" {% if
@@ -192,7 +331,7 @@
                                                                         team.name }}</option>
                                                                     {% endfor %}
                                                                 </select>
-                                                                <input type="number"
+                                                                <input type="number" min="0"
                                                                     class="form-control bg-dark text-light border-secondary"
                                                                     name="team1_score" value="{{ match.team1_score }}"
                                                                     style="max-width: 80px;">
@@ -203,7 +342,7 @@
                                                             <div class="input-group">
                                                                 <select
                                                                     class="form-select bg-dark text-light border-secondary"
-                                                                    name="team2_id">
+                                                                    name="team2_id" {% if match.is_completed %}disabled{% endif %}>
                                                                     <option value="">-- TBD --</option>
                                                                     {% for team in all_teams %}
                                                                     <option value="{{ team.id }}" {% if
@@ -211,7 +350,7 @@
                                                                         team.name }}</option>
                                                                     {% endfor %}
                                                                 </select>
-                                                                <input type="number"
+                                                                <input type="number" min="0"
                                                                     class="form-control bg-dark text-light border-secondary"
                                                                     name="team2_score" value="{{ match.team2_score }}"
                                                                     style="max-width: 80px;">
@@ -221,46 +360,72 @@
                                                         <hr class="border-secondary">
 
                                                         <div class="mb-3">
-                                                            <label class="form-label text-muted">Override Status</label>
-                                                            <div class="d-grid gap-2">
-                                                                <button type="submit" name="action" value="set_current"
-                                                                    class="btn btn-outline-warning btn-sm">
-                                                                    <i class="bi bi-play-circle me-1"></i>Force Active
-                                                                    (Set Current)
+                                                            <label class="form-label text-muted">Result</label>
+                                                            <div class="input-group">
+                                                                <select
+                                                                    class="form-select bg-dark text-light border-secondary form-select-sm"
+                                                                    name="winner_id">
+                                                                    <option value="">Select winner...</option>
+                                                                    {% if match.team1_id %}<option
+                                                                        value="{{ match.team1_id }}">Winner: {{
+                                                                        m_t1 }}</option>{% endif %}
+                                                                    {% if match.team2_id %}<option
+                                                                        value="{{ match.team2_id }}">Winner: {{
+                                                                        m_t2 }}</option>{% endif %}
+                                                                </select>
+                                                                <button type="submit" name="action"
+                                                                    value="mark_complete"
+                                                                    class="btn btn-success btn-sm">
+                                                                    <i class="bi bi-check-circle me-1"></i>Complete with this winner
                                                                 </button>
+                                                            </div>
+                                                        </div>
+
+                                                        <div class="mb-1">
+                                                            <label class="form-label text-muted">Live match</label>
+                                                            <div class="d-grid gap-2">
+                                                                {% if match.is_current %}
+                                                                <small class="text-warning">This is the live match.</small>
+                                                                {% elif match.is_completed %}
+                                                                <small class="text-muted">Finished: use Reset to replay it.</small>
+                                                                {% elif not (match.team1_id and match.team2_id) %}
+                                                                <small class="text-muted">Needs two teams before it can be the live match.</small>
+                                                                {% else %}
+                                                                <button type="submit" name="action" value="set_current"
+                                                                    class="btn btn-outline-warning btn-sm"
+                                                                    onclick="return confirm({{ ('Make ' ~ m_t1 ~ ' vs ' ~ m_t2 ~ ' the live match? The TVs and iPad switch to it now and a running match clock stops.')|tojson|forceescape }})">
+                                                                    <i class="bi bi-play-circle me-1"></i>Force Active (make this the live match)
+                                                                </button>
+                                                                {% endif %}
                                                                 <button type="submit" name="action" value="reset"
-                                                                    class="btn btn-outline-secondary btn-sm">
+                                                                    class="btn btn-outline-danger btn-sm mt-2"
+                                                                    onclick="return confirm({{ ('Reset ' ~ m_t1 ~ ' ' ~ (match.team1_score or 0) ~ '-' ~ (match.team2_score or 0) ~ ' ' ~ m_t2 ~ ' to 0-0 and mark it unfinished?' ~ (' Its result is pulled back out of the bracket.' if match.is_completed else '') ~ (' The match clock stops.' if match.is_current else ''))|tojson|forceescape }})">
                                                                     <i
                                                                         class="bi bi-arrow-counterclockwise me-1"></i>Reset
                                                                     (Scores 0-0, Unfinished)
                                                                 </button>
-
-                                                                <div class="input-group mt-2">
-                                                                    <select
-                                                                        class="form-select bg-dark text-light border-secondary form-select-sm"
-                                                                        name="winner_id">
-                                                                        <option value="">Select Winner...</option>
-                                                                        {% if match.team1_id %}<option
-                                                                            value="{{ match.team1_id }}">Winner: {{
-                                                                            match.team1.name }}</option>{% endif %}
-                                                                        {% if match.team2_id %}<option
-                                                                            value="{{ match.team2_id }}">Winner: {{
-                                                                            match.team2.name }}</option>{% endif %}
-                                                                    </select>
-                                                                    <button type="submit" name="action"
-                                                                        value="mark_complete"
-                                                                        class="btn btn-success btn-sm">
-                                                                        <i class="bi bi-check-circle me-1"></i>Complete
-                                                                    </button>
-                                                                </div>
                                                             </div>
                                                         </div>
+                                                        {% if not match.is_completed and (match.team1_id or match.team2_id) %}
+                                                        <details class="mt-3">
+                                                            <summary class="text-muted small">A team can't continue?</summary>
+                                                            <div class="d-grid gap-2 mt-2">
+                                                                {% for t in (match.team1, match.team2) if t %}
+                                                                <button type="submit" class="btn btn-outline-secondary btn-sm"
+                                                                    formaction="{{ url_for('admin.withdraw_team', tournament_id=tournament.id, team_id=t.id) }}"
+                                                                    onclick="return confirm({{ ('Withdraw ' ~ t.name ~ ' from the tournament? Every match it still has to play is forfeited to the opponent, and it is not paired again. Results already played stay.')|tojson|forceescape }})">
+                                                                    <i class="bi bi-person-x me-1"></i>Withdraw {{ t.name }}
+                                                                </button>
+                                                                {% endfor %}
+                                                            </div>
+                                                        </details>
+                                                        {% endif %}
                                                     </div>
                                                     <div class="modal-footer border-secondary">
                                                         <button type="button" class="btn btn-secondary"
                                                             data-bs-dismiss="modal">Cancel</button>
-                                                        <button type="submit" class="btn btn-primary">Save
-                                                            Changes</button>
+                                                        <button type="submit" name="action" value="save" class="btn btn-primary">
+                                                            {% if match.is_completed %}Save scores{% else %}Save teams &amp; scores{% endif %}</button>
                                                     </div>
                                                 </form>
                                             </div>

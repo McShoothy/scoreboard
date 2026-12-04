@@ -5,12 +5,14 @@
 {% block content %}
 <div class="text-center py-5">
     <div class="mb-4">
-        <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" height="150">
+        <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" height="150"
+            class="fit-img">
     </div>
-    <h1 class="display-3 mb-4">
-        
-    </h1>
-    <h2 class="display-5 mb-5">2v2 Tournament Scoreboard</h2>
+    <h2 class="display-5 mb-3">2v2 Tournament Scoreboard</h2>
+    <p class="text-muted mb-5 mx-auto" style="max-width: 40rem;">
+        Teams sign up with the tournament code. Organisers run the tournament from the Admin Panel, score each
+        match on the iPad, and the TVs show the live scoreboard.
+    </p>
     
     <div class="row justify-content-center g-4">
         <div class="col-md-3">
@@ -47,12 +49,12 @@
             </a>
         </div>
         <div class="col-md-3">
-            <a href="/display" class="text-decoration-none">
+            <a href="{{ url_for('display.display_watch') }}" class="text-decoration-none">
                 <div class="card h-100 text-center p-4">
                     <div class="card-body">
                         <i class="bi bi-tv display-1 text-warning mb-3"></i>
                         <h3>TV Display</h3>
-                        <p class="text-muted">View live scoreboard</p>
+                        <p class="text-muted">Watch live, or set up an event TV</p>
                     </div>
                 </div>
             </a>

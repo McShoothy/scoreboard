@@ -4,6 +4,9 @@
 
 {% block navbar %}{% endblock %}
 
+{# A screen for the audience: the admin's messages wait for the admin pages #}
+{% block flashes %}{% endblock %}
+
 {% block extra_css %}
 <style>
     body {
@@ -46,10 +49,12 @@
         text-align: center;
     }
     .team-name {
-        font-size: 3.5rem;
+        font-size: clamp(1.5rem, 5vw, 3.5rem);
         font-weight: bold;
         margin-bottom: 1rem;
         text-transform: uppercase;
+        overflow-wrap: anywhere;
+        min-width: 0;
     }
     .team-players {
         font-size: 1.5rem;
@@ -96,9 +101,11 @@
 
 {% block content %}
 <div class="scoreboard-container">
+    {% if current_match %}
     <div class="live-badge">
         <i class="bi bi-broadcast me-2"></i>LIVE
     </div>
+    {% endif %}
     
     <div class="tournament-title">
         <img src="{{ url_for('static', filename='img/RU18_white.png') }}" alt="RobotUprising" height="80" class="mb-3">
@@ -111,7 +118,7 @@
             <!-- Team 1 -->
             <div class="col-5 team-section team-1">
                 <div class="team-name">{{ current_match.team1.name }}</div>
-                <div class="team-players">{{ current_match.team1.player1 }} & {{ current_match.team1.player2 }}</div>
+                <div class="team-players">{{ [current_match.team1.player1, current_match.team1.player2]|select|join(" & ") }}</div>
                 <div class="score-display" id="team1-score">{{ current_match.team1_score }}</div>
             </div>
             
@@ -123,15 +130,25 @@
             <!-- Team 2 -->
             <div class="col-5 team-section team-2">
                 <div class="team-name">{{ current_match.team2.name }}</div>
-                <div class="team-players">{{ current_match.team2.player1 }} & {{ current_match.team2.player2 }}</div>
+                <div class="team-players">{{ [current_match.team2.player1, current_match.team2.player2]|select|join(" & ") }}</div>
                 <div class="score-display" id="team2-score">{{ current_match.team2_score }}</div>
             </div>
         </div>
     </div>
+    {% elif outcome and outcome.finished %}
+    <div class="waiting-screen">
+        <i class="bi bi-trophy-fill mb-4"></i>
+        <h2 class="display-4">Tournament complete</h2>
+        {% if outcome.champion %}
+        <p class="lead">Champion: <strong>{{ outcome.champion.name }}</strong></p>
+        {% elif outcome.tied %}
+        <p class="lead">Tied for 1st: {{ outcome.tied|map(attribute='name')|join(', ') }}</p>
+        {% endif %}
+    </div>
     {% else %}
     <div class="waiting-screen">
         <i class="bi bi-hourglass-split mb-4"></i>
-        <h2 class="display-4">Waiting for Next Match</h2>
+        <h2 class="display-4">{{ (outcome.display_message if outcome and outcome.display_message) or 'Waiting for Next Match' }}</h2>
         <p class="lead text-muted">The next match will appear here automatically</p>
     </div>
     {% endif %}
@@ -156,9 +173,24 @@
         socket.emit('join_tournament', { tournament_id: tournamentId });
         console.log('Connected to tournament room');
     });
+
+    // Only react to this tournament's events; coalesce bursts into one reload
+    const isMine = d => !d || d.tournament_id == null || Number(d.tournament_id) === tournamentId;
+    let reloadTimer = null;
+    function scheduleReload(delay) {
+        if (reloadTimer) return;
+        reloadTimer = setTimeout(() => location.reload(), delay || 300);
+    }
+
     
     socket.on('score_update', function(data) {
-        if (matchId && data.match_id === matchId) {
+        if (!isMine(data)) return;
+        if (data.match_id !== matchId) {
+            // The current match changed since this page loaded
+            if (data.tournament_id != null) scheduleReload();
+            return;
+        }
+        {
             document.getElementById('team1-score').textContent = data.team1_score;
             document.getElementById('team2-score').textContent = data.team2_score;
             
@@ -174,11 +206,11 @@
     
     socket.on('match_complete', function(data) {
         // Reload to show next match
-        setTimeout(() => location.reload(), 2000);
+        if (isMine(data)) scheduleReload(2000);
     });
     
     socket.on('current_match_changed', function(data) {
-        location.reload();
+        if (isMine(data)) scheduleReload();
     });
     
     // Auto-refresh every 60 seconds as backup

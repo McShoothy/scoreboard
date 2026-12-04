@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+
+{% block title %}Watch live - RobotUprising{% endblock %}
+
+{% block content %}
+<div class="text-center mb-4">
+    <h1><i class="bi bi-tv me-2"></i>Watch live</h1>
+    <p class="text-muted">Pick a tournament to follow its scoreboard.</p>
+</div>
+
+<div class="row justify-content-center g-3 mb-5">
+    {% for t in tournaments %}
+    <div class="col-md-6 col-lg-4">
+        <a href="{{ url_for('display.display_live', tournament_id=t.id, view=1) }}" class="text-decoration-none">
+            <div class="card h-100 p-3">
+                <div class="card-body">
+                    <h4 class="mb-2 text-break">{{ t.name }}</h4>
+                    {% if t.status == 'in_progress' %}
+                    <span class="badge bg-success">Live now</span>
+                    {% elif t.status == 'completed' %}
+                    <span class="badge bg-secondary">Finished</span>
+                    {% else %}
+                    <span class="badge bg-info text-dark">Starts soon</span>
+                    {% endif %}
+                </div>
+            </div>
+        </a>
+    </div>
+    {% else %}
+    <div class="col-12 text-center text-muted">No tournaments yet.</div>
+    {% endfor %}
+</div>
+
+<div class="card mx-auto" style="max-width: 40rem;">
+    <div class="card-body">
+        <h5><i class="bi bi-display me-2"></i>Setting up an event TV?</h5>
+        <p class="text-muted mb-3">Pages opened from the list above are for watching only: they are not
+            counted as event TVs and an iPad can't control them. On a TV, open the pairing screen instead
+            and enter its code on the iPad (or use the <em>TV Display</em> button in Admin).</p>
+        <a href="{{ url_for('display.display_index') }}" class="btn btn-ru">
+            <i class="bi bi-qr-code me-1"></i>Set up this screen as an event TV
+        </a>
+    </div>
+</div>
+{% endblock %}

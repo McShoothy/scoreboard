@@ -32,6 +32,28 @@
         border-color: var(--ru-primary);
         background: rgba(255, 107, 0, 0.1);
     }
+    .tv-session-item {
+        flex-wrap: wrap;
+        gap: 0.5rem;
+    }
+    .tv-session-item.tv-offline {
+        opacity: 0.6;
+    }
+    .tv-assign-select {
+        max-width: 220px;
+    }
+    /* A dark card (Bootstrap's light alert left this page's light text unreadable) */
+    .pair-banner {
+        background: #2a2416;
+        border: 2px solid #ffc107;
+        color: #fff3cd;
+    }
+    .pair-banner h5 {
+        color: #ffd43b;
+    }
+    .pair-banner .tv-code {
+        color: inherit;
+    }
     .tv-code {
         font-family: monospace;
         font-size: 1.2rem;
@@ -92,6 +114,33 @@
     <p class="text-muted">Select a tournament to enter scores</p>
 </div>
 
+{% if pair_tv %}
+<!-- A TV was just paired: say what to do next -->
+<div class="alert alert-warning pair-banner mb-4" id="pair-banner">
+    <h5 class="mb-2"><i class="bi bi-tv me-2"></i>TV <span class="tv-code">{{ pair_tv.code }}</span> is paired.
+        {% if pair_tv.tournament %}It shows {{ pair_tv.tournament.name }}.{% else %}It shows no tournament yet.{% endif %}</h5>
+    {% if pair_tv.tournament %}
+    <p class="mb-2">
+        <a class="btn btn-success" href="{{ url_for('input.input_ipad', tournament_id=pair_tv.tournament.id) }}">
+            <i class="bi bi-tablet me-1"></i>Keep {{ pair_tv.tournament.name }}: open its iPad controls
+        </a>
+    </p>
+    {% endif %}
+    {% if tournaments %}
+    <p class="mb-2">{% if pair_tv.tournament %}Or move it to another tournament:{% else %}Choose what it shows:{% endif %}</p>
+    <div class="d-flex flex-wrap gap-2">
+        {% for t in tournaments %}
+        <button type="button" class="btn btn-ru" onclick="assignTVTo('{{ pair_tv.code }}', {{ t.id }}, true)">
+            <i class="bi bi-trophy me-1"></i>{{ t.name }}
+        </button>
+        {% endfor %}
+    </div>
+    {% else %}
+    <p class="mb-0">Create a tournament in the admin panel first, then come back here.</p>
+    {% endif %}
+</div>
+{% endif %}
+
 <!-- TV Pairing Section -->
 <div class="row mb-4">
     <div class="col-12">
@@ -124,11 +173,6 @@
                 </div>
                 <div class="col-md-6">
                     <div class="d-flex gap-2 justify-content-md-end mt-2 mt-md-0 flex-wrap">
-                        {% if tv_sessions and tv_sessions|length > 0 %}
-                        <button type="button" class="btn btn-success" onclick="pairAllTVs()">
-                            <i class="bi bi-collection me-1"></i>All Screens ({{ tv_sessions|length }})
-                        </button>
-                        {% endif %}
                         <button type="button" class="qr-scanner-btn" onclick="openQRScanner()">
                             <i class="bi bi-qr-code-scan me-1"></i>Scan QR
                         </button>
@@ -142,29 +186,44 @@
                 </div>
             </div>
             
-            {% if tv_sessions %}
+            {% if tv_rows %}
             <div class="mt-3">
-                <small class="text-muted">Active TVs:</small>
+                <small class="text-muted">TVs ({{ online_tv_count }} on right now). Pick what each TV shows:</small>
                 <div class="mt-2">
-                    {% for tv in tv_sessions %}
-                    <div class="tv-session-item {% if tv.code in tv_codes %}active{% endif %}">
+                    {% for tv in tv_rows %}
+                    <div class="tv-session-item {% if tv.code in tv_codes %}active{% endif %} {% if not tv.online %}tv-offline{% endif %}"
+                        id="tv-row-{{ tv.code }}">
                         <div>
                             <span class="tv-code">{{ tv.code }}</span>
+                            {% if tv.online and tv.phone %}
+                            <span class="badge bg-secondary ms-2" title="This TV page is open on a phone. Open the TV page on the real screen.">Phone (not a TV)</span>
+                            {% elif tv.online %}
+                            <span class="badge bg-success ms-2"><i class="bi bi-circle-fill me-1"></i>Online</span>
+                            {% else %}
+                            <span class="badge bg-secondary ms-2">Offline{% if tv.minutes_ago is not none %} · seen {{ tv.minutes_ago }} min ago{% endif %}</span>
+                            {% endif %}
                             {% if tv.tournament_name %}
-                                <span class="badge bg-info ms-2">{{ tv.tournament_name }}</span>
+                                <span class="badge bg-info ms-2">Shows {{ tv.tournament_name }}</span>
+                            {% else %}
+                                <span class="badge bg-warning text-dark ms-2">Shows no tournament yet</span>
                             {% endif %}
                         </div>
-                        {% if tv.code in tv_codes %}
-                        <span class="badge bg-success"><i class="bi bi-check-circle me-1"></i>Connected</span>
-                        {% else %}
-                        <button class="btn btn-sm btn-outline-primary" onclick="pairToTV('{{ tv.code }}')">
-                            <i class="bi bi-link"></i> Connect
-                        </button>
+                        {% if tournaments %}
+                        <select class="form-select form-select-sm tv-assign-select" aria-label="Tournament for TV {{ tv.code }}"
+                            onchange="assignTVTo('{{ tv.code }}', this.value, false); this.selectedIndex = 0;">
+                            <option value="">Show tournament…</option>
+                            {% for t in tournaments %}
+                            <option value="{{ t.id }}">{{ t.name }}</option>
+                            {% endfor %}
+                        </select>
                         {% endif %}
                     </div>
                     {% endfor %}
                 </div>
             </div>
+            {% endif %}
+            {% if hidden_tvs %}
+            <div class="mt-2"><small class="text-muted">{{ hidden_tvs }} old TV code{{ 's' if hidden_tvs != 1 }} not seen for 15+ minutes hidden.</small></div>
             {% endif %}
         </div>
     </div>
@@ -178,7 +237,13 @@
                 <div class="card-body">
                     <i class="bi bi-trophy display-3 text-warning mb-3"></i>
                     <h3>{{ tournament.name }}</h3>
-                    <span class="badge bg-success mb-3">Active</span>
+                    {% set status_badges = {'registration': ('bg-secondary', 'Registration open'),
+                                            'ready': ('bg-info text-dark', 'Ready to start'),
+                                            'in_progress': ('bg-success', 'In progress'),
+                                            'completed': ('bg-dark border', 'Finished'),
+                                            'cancelled': ('bg-danger', 'Cancelled')} %}
+                    {% set badge = status_badges.get(tournament.status, ('bg-secondary', tournament.status or '')) %}
+                    <span class="badge {{ badge[0] }} mb-3">{{ badge[1] }}</span>
                     <div class="d-grid gap-2">
                         <a href="{{ url_for('input.input_ipad', tournament_id=tournament.id) }}" class="btn btn-ru btn-lg">
                             <i class="bi bi-tablet me-2"></i>iPad Control
@@ -240,7 +305,7 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+<script src="{{ asset_url('vendor/jsqr/jsQR.min.js') }}"></script>
 <script>
     let videoStream = null;
     let scannerInterval = null;
@@ -351,8 +416,8 @@
         // Extract the TV code from the URL or use as-is
         let tvCode = decodedText;
         
-        // Check if it's a URL (contains /auth/pair/)
-        const pairMatch = decodedText.match(/\/auth\/pair\/([A-Za-z0-9]{6})/i);
+        // Check if it's a pairing URL (.../pair/CODE)
+        const pairMatch = decodedText.match(/\/pair\/([A-Za-z0-9]{6})/i);
         if (pairMatch) {
             tvCode = pairMatch[1].toUpperCase();
         } else if (decodedText.length === 6 && /^[A-Za-z0-9]+$/.test(decodedText)) {
@@ -367,59 +432,73 @@
         pairToTV(tvCode);
     }
 
+    // fetch that never throws: {ok, status, data}
+    function postJSON(url, body) {
+        return fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body || {})
+        })
+        .then(r => r.json().catch(() => ({})).then(data => ({ ok: r.ok, status: r.status, data: data || {} })))
+        .catch(() => ({ ok: false, status: 0, data: { error: 'No connection to the server' } }));
+    }
+
+    function failed(res, what) {
+        if (res.status === 401 || res.data.code === 'auth') {
+            return what + ' failed: you are logged out. Reload the page and log in again.';
+        }
+        if (res.status === 0) return what + ' failed: no connection to the server. Check Wi-Fi.';
+        return what + ' failed: ' + (res.data.error || 'server error (' + res.status + ')');
+    }
+
     function pairTV() {
-        const code = document.getElementById('pair-code').value.toUpperCase();
-        if (code.length !== 6) {
-            alert('Please enter a 6-character code');
+        const code = document.getElementById('pair-code').value.trim().toUpperCase();
+        if (!/^[A-Z0-9]{6}$/.test(code)) {
+            alert('Enter the 6-character code shown on the TV.');
             return;
         }
-        
-        fetch('/api/tv/pair', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code: code })
-        })
-        .then(r => r.json())
-        .then(data => {
-            if (data.success) {
-                location.reload();
-            } else {
-                alert('Invalid TV code');
-            }
-        });
+        pairToTV(code);
     }
-    
+
+    // Pair with a TV, then ask which tournament it shows (banner at the top)
     function pairToTV(code) {
-        fetch('/api/tv/pair', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code: code })
-        })
-        .then(r => r.json())
-        .then(data => {
-            if (data.success) {
-                location.reload();
+        postJSON('/api/tv/pair', { code: code }).then(res => {
+            if (res.ok && res.data.success) {
+                window.location.href = '/input/?pair=' + encodeURIComponent(code);
+            } else if (res.status === 404) {
+                alert('No TV with code ' + code + '. Check the code on the TV screen.');
             } else {
-                alert('Failed to connect to TV');
+                alert(failed(res, 'Pairing'));
             }
         });
     }
-    
-    function pairAllTVs() {
-        fetch('/api/tv/pair-all', { method: 'POST' })
-        .then(r => r.json())
-        .then(data => {
-            if (data.success) {
-                location.reload();
-            } else {
-                alert('No active TVs found');
+
+    // Put a TV on a tournament. If it shows another tournament, ask first.
+    function assignTVTo(code, tournamentId, openIpad) {
+        tournamentId = parseInt(tournamentId, 10);
+        if (!tournamentId) return;
+        const send = force => postJSON('/api/tv/' + code + '/control', Object.assign(
+            { tournament_id: tournamentId, redirect_to_live: true }, force ? { force: true } : {}));
+        send(false).then(res => {
+            if (res.status === 409 && res.data.code === 'tv_in_use') {
+                if (!confirm(res.data.error || ('TV ' + code + ' is showing another tournament. Move it to this tournament?'))) {
+                    return null;
+                }
+                return send(true);
             }
+            return res;
+        }).then(res => {
+            if (!res) return;
+            if (!res.ok) {
+                alert(failed(res, 'TV ' + code));
+                return;
+            }
+            window.location.href = openIpad ? '/input/tournament/' + tournamentId + '/ipad' : '/input/';
         });
     }
-    
+
     function unpairTV() {
-        fetch('/api/tv/unpair', { method: 'POST' })
-            .then(() => location.reload());
+        postJSON('/api/tv/unpair').then(() => location.reload());
     }
 </script>
 {% endblock %}
