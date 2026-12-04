@@ -154,6 +154,7 @@ def _run_postgresql(connection, conf_args):
       dynos) upgrade one after the other; the second then finds nothing to
       do. A transaction-level lock is released by COMMIT/ROLLBACK, so it can
       never be left held (not even behind a transaction-pooling PgBouncer).
+    * statement_timeout 0: the app's per-request cap doesn't apply here.
     * lock_timeout: an ALTER waiting behind another session's open
       transaction would hold the locks it already has (stalling the running
       app) for as long as that transaction stays open. Fail instead; the
@@ -161,6 +162,11 @@ def _run_postgresql(connection, conf_args):
     """
     context.configure(connection=connection, target_metadata=get_metadata(), **conf_args)
     with context.begin_transaction():
+        # The app's 10 s statement_timeout (config.POSTGRES_SESSION_SQL) is for
+        # live requests: it must not kill a release that waits for another
+        # release's advisory lock, nor a slow data migration. lock_timeout
+        # below still stops an ALTER that would stall the running app.
+        connection.exec_driver_sql("SET LOCAL statement_timeout = 0")
         connection.execute(text('SELECT pg_advisory_xact_lock(:k)'), {'k': MIGRATION_LOCK_KEY})
         connection.exec_driver_sql("SET LOCAL lock_timeout = '%s'" % LOCK_TIMEOUT)
         context.run_migrations()

@@ -64,10 +64,9 @@ POSTGRES_CONNECT_ARGS = {
 # not a libpq "options" startup parameter, which PgBouncer refuses): a slow
 # query, or one waiting behind a lock (an open `heroku pg:psql` transaction,
 # a migration), is cancelled by the server. They apply to the startup and
-# release-phase migrations too: migrations/env.py sets a longer lock_timeout,
-# but statement_timeout still caps each migration statement at 10 s (plenty
-# for this app's small tables; a failed upgrade is rolled back, so it can simply
-# be run again).
+# release-phase migrations too, but migrations/env.py lifts statement_timeout
+# for the upgrade transaction (a second release may wait for the first one's
+# advisory lock) and sets a longer lock_timeout.
 POSTGRES_SESSION_SQL = "SET statement_timeout = '10s'; SET lock_timeout = '3s'"
 POSTGRES_ENGINE_OPTIONS = {
     # waiting for a free pooled connection
