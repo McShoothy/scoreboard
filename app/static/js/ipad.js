@@ -47,6 +47,7 @@
 
     function onBannerTap() {
         if (loggedOut) {
+            leavingOnPurpose = true;
             window.location.href = PAGE.loginUrl || '/login';
         }
     }
@@ -135,7 +136,10 @@
         });
     }
 
+    // Set when this page reloads or leaves on purpose (no "leave page?" prompt)
+    let leavingOnPurpose = false;
     function reloadPage() {
+        leavingOnPurpose = true;
         location.reload();
     }
 
@@ -291,7 +295,8 @@
             if (!fresh.length) {
                 const online = res.data.filter(tv => tv.online !== false && !isPhone(tv.code)).length;
                 const phones = res.data.filter(tv => tv.online !== false && isPhone(tv.code)).length;
-                showToast(online ? 'All TVs that are on are already in the list.'
+                showToast(online ? 'All TVs that are on are already in the list. If one shows its pairing code, ' +
+                                   'type that code and tap Add.'
                                  : phones ? 'Only a phone has the TV page open – no TV. Open the TV display page on the screen.'
                                           : 'No TV is on right now. Open the TV display page on the screen first.', 'info');
                 return;
@@ -313,14 +318,15 @@
             showToast('Enter the 6-character code shown on the TV.');
             return;
         }
-        if (connectedTVs.includes(code)) {
-            showToast('TV ' + code + ' is already in the list.', 'info');
-            return;
-        }
+        // Already listed: the TV may be back on its pairing screen (back
+        // button, kiosk reload). Send it to this tournament again; that is
+        // harmless when it already shows it.
+        const again = connectedTVs.includes(code);
         assignTV(code).then(ok => {
             if (ok) {
                 input.value = '';
-                showToast('TV ' + code + ' now shows this tournament.', 'success');
+                showToast(again ? 'TV ' + code + ' sent to this tournament again.'
+                                : 'TV ' + code + ' now shows this tournament.', 'success');
             }
         });
     }
@@ -506,6 +512,17 @@
         document.getElementById('update-banner').classList.remove('d-none');
     }
 
+    // The update banner: a reload now would drop taps the server has not
+    // taken yet, so wait for them (the page then reloads by itself)
+    function reloadFromBanner() {
+        if (pendingTaps.size > 0) {
+            showToast('Wait: a score tap is still being sent. The page reloads by itself once it is saved.', 'info');
+            reloadWhenTapsSaved();
+            return;
+        }
+        reloadPage();
+    }
+
     socket.on('disconnect', function () {
         setOffline(true);
     });
@@ -531,6 +548,14 @@
     window.addEventListener('pageshow', function (event) {
         if (event && event.persisted) reloadPage();
     });
+    // Taps waiting for the server live only in this page: ask before a
+    // manual reload or leaving drops them (browsers that support it)
+    window.addEventListener('beforeunload', function (event) {
+        if (leavingOnPurpose || pendingTaps.size === 0) return undefined;
+        event.preventDefault();
+        event.returnValue = '';
+        return '';
+    });
 
     // ==================== Scores (taps are sent as +1/-1) ====================
     // Each tap names its team (not the side, so a Switch Sides on another
@@ -549,6 +574,59 @@
     let stallWarned = false;
     // Another device switched the sides: this page reloads once its taps are in
     let sidesSwitched = false;
+    // C17: count the live updates seen (scores; mode/clock/theme). A snapshot
+    // from /api/display/state whose request left before the latest one is
+    // older than what is on screen, and is not applied over it.
+    let scoreEpoch = 0;
+    let displayEpoch = 0;
+
+    // C18: the server's team 1 / team 2 of this match, when the payload has
+    // them (null when it doesn't say)
+    function serverTeamIds(match) {
+        if (!match || typeof match !== 'object') return null;
+        const id = (team, key) => (team && team.id != null ? Number(team.id)
+                                   : match[key] != null ? Number(match[key]) : null);
+        if ('team1' in match || 'team2' in match) return [id(match.team1, 'team1_id'), id(match.team2, 'team2_id')];
+        if ('team1_id' in match || 'team2_id' in match) return [id(null, 'team1_id'), id(null, 'team2_id')];
+        return null;
+    }
+
+    // True when the server's match lists other teams, or the same teams on
+    // the other sides, than this page shows
+    function teamsDiffer(match) {
+        const ids = serverTeamIds(match);
+        if (!ids) return false;
+        const mine = [team1Id == null ? null : Number(team1Id), team2Id == null ? null : Number(team2Id)];
+        return ids[0] !== mine[0] || ids[1] !== mine[1];
+    }
+
+    // The sides were switched (or the teams changed) while this iPad did not
+    // hear about it, e.g. offline: its names would sit over the wrong
+    // scores. Block new taps and reload once the taps already sent (they
+    // name their team, so they count for the right one) are answered.
+    function teamsChangedElsewhere() {
+        if (sidesSwitched) return;
+        sidesSwitched = true;
+        explainTeamsChanged();
+    }
+
+    function explainTeamsChanged() {
+        // Saved here, or the dialog already says what happened: reloading
+        if (completedHere || resultRecordedElsewhere) return;
+        // Our own Switch Sides or a winner on its way: its answer decides
+        // (it reloads on success); look again once it is in
+        if (switchingHere || confirmBusy) {
+            setTimeout(explainTeamsChanged, 500);
+            return;
+        }
+        const message = 'The teams were switched or changed on another device.';
+        if (isOverlayOpen()) {
+            reloadOrExplain(message);
+            return;
+        }
+        showToast(message + ' Reloading so the names match the scores…', 'info', 8000);
+        reloadWhenTapsSaved();
+    }
 
     function newTapId() {
         try {
@@ -611,6 +689,7 @@
             showToast('No match is being played. Pick a match under "Select Match".');
             return;
         }
+        if (blockedAfterResult()) return;
         if (loggedOut) {
             showConnBanner();
             return;
@@ -678,12 +757,15 @@
         inflight = pendingTaps.size;
         if (tap.matchId !== currentMatchId) return;
         if (res && res.ok) {
+            // The answer names the match's teams: sides switched elsewhere?
+            if (teamsDiffer(res)) teamsChangedElsewhere();
             // Acks may overtake each other: never step back to an older one.
             // After a Switch Sides elsewhere the server's team 1 is our team 2:
             // don't show its numbers under our names (the page reloads).
             if (!sidesSwitched && seq > lastAppliedSeq && typeof res.team1_score === 'number' &&
                 typeof res.team2_score === 'number') {
                 lastAppliedSeq = seq;
+                scoreEpoch++;
                 serverScores = [res.team1_score, res.team2_score];
             } else {
                 scoresDirty = true;
@@ -753,6 +835,7 @@
             is_overtime: !!data.is_overtime || winnerId === null || sawOvertime,
             source: 'tv',
         };
+        scoreEpoch++;
         if (inflight === 0) setServerScores(s1, s2);
         showWinnerConfirmation(pendingWinner);
     });
@@ -778,31 +861,65 @@
             reloadWhenTapsSaved();
             return;
         }
+        // Newer than any state snapshot already on its way (C17)
+        scoreEpoch++;
+        if (teamsDiffer(data)) {
+            teamsChangedElsewhere();
+            return;
+        }
         if (inflight > 0) {
             // A tap of ours is on its way; its answer carries the newer score
             scoresDirty = true;
             return;
         }
+        if (sidesSwitched) return;
         setServerScores(data.team1_score, data.team2_score);
     });
 
     // Listen for match completion
     socket.on('match_complete', function (data) {
         if (!data || data.match_id !== currentMatchId) return;
+        scoreEpoch++;
+        displayEpoch++;
         clearClock();
         // Our own result (saved, or its answer still on the way: that answer
         // decides what this iPad shows, see confirmWinner)
         if (completedHere || confirmBusy) return;
-        const winner = data.winner && data.winner.name ? data.winner.name : 'A team';
-        const text = 'Result recorded by another device: ' + winner + ' won ' +
-            data.team1_score + '–' + data.team2_score + '.';
+        const result = resultFromEvent(data);
+        const text = 'Result recorded by another device: ' + describeResult(result) + '.';
         if (isOverlayOpen()) {
-            // Don't pull the dialog away from under the operator: show what happened
-            showRecordedElsewhere(text + ' Use Undo Last Result if that is wrong.');
+            // Don't pull the dialog away from under the operator: show what
+            // happened. A forfeit is not a result Undo can take back.
+            showRecordedElsewhere(text + ' ' + (result.forfeit
+                ? 'To change it, reinstate ' + result.loser.name + ' in Admin (Teams & check-in) first, ' +
+                  'then correct the result in the admin match editor.'
+                : 'Use Undo Last Result if that is wrong.'));
             return;
         }
         matchGone(text);
     });
+
+    // A match_complete event as {winner, loser, winner_score, loser_score,
+    // forfeit} for describeResult: the winner's score first
+    function resultFromEvent(data) {
+        const winner = data.winner || null;
+        const rawId = data.winner_id != null ? data.winner_id : (winner && winner.id != null ? winner.id : null);
+        const winnerId = rawId == null ? null : Number(rawId);
+        const s1 = Number(data.team1_score) || 0;
+        const s2 = Number(data.team2_score) || 0;
+        const team2Won = winnerId !== null
+            ? team2Id != null && winnerId === Number(team2Id)
+            : !!(winner && winner.name && winner.name === team2Name && winner.name !== team1Name);
+        const winnerName = data.winner && data.winner.name ? data.winner.name
+            : (team2Won ? team2Name : team1Name);
+        return {
+            winner: { name: winnerName || 'A team' },
+            loser: { name: (team2Won ? team1Name : team2Name) || 'the other team' },
+            winner_score: team2Won ? s2 : s1,
+            loser_score: team2Won ? s1 : s2,
+            forfeit: !!data.forfeit,
+        };
+    }
 
     // Someone else (admin panel, API) changed this tournament's current match
     socket.on('current_match_changed', function (data) {
@@ -839,7 +956,13 @@
     // admin page, a monitor finishing its 3-2-1)
     socket.on('display_update', function (data) {
         if (!data || Number(data.tournament_id) !== tournamentId) return;
+        displayEpoch++;
         applyDisplayState(data);
+        // C18: it carries the current match with its teams
+        const current = data.current_match;
+        if (currentMatchId && current && current.id === currentMatchId && teamsDiffer(current)) {
+            teamsChangedElsewhere();
+        }
     });
 
     // An admin deleted this tournament: nothing here can be saved any more
@@ -874,6 +997,7 @@
     socket.on('start_countdown', function (data) {
         if (!data || Number(data.tournament_id) !== tournamentId) return;
         // Show the clock at once; the server's exact start follows
+        displayEpoch++;
         clock.startedAt = Date.now() + COUNTDOWN_LEAD_MS;
         sawOvertime = false;
         clock.duration = Number(data.timer_duration) || PAGE.timerDuration || 150;
@@ -910,16 +1034,26 @@
 
     // opts.resync: also take the current match and its score from the server
     // (after a reconnect or a refused tap)
+    // C17: what this snapshot shows is as old as its request. A live update
+    // that arrived meanwhile is newer: its scores / mode stay on screen.
+    // C18: the server's team order decides which name a score goes under.
     function loadDisplayState(opts) {
+        const scoreAt = scoreEpoch;
+        const displayAt = displayEpoch;
         return apiFetch('/api/display/state?tournament_id=' + tournamentId).then(res => {
             if (!res.ok) return;
             const data = res.data;
-            applyDisplayState(data);
+            if (displayAt === displayEpoch) applyDisplayState(data);
+            const current = data.current_match;
+            if (currentMatchId && current && current.id === currentMatchId && teamsDiffer(current)) {
+                // Never put the server's team 1 score under our team 2
+                teamsChangedElsewhere();
+                return;
+            }
             if (opts && opts.resync && currentMatchId) {
-                const current = data.current_match;
                 if (!current || current.id !== currentMatchId) {
                     matchGone('The current match changed while this iPad was away.');
-                } else if (inflight === 0) {
+                } else if (inflight === 0 && scoreAt === scoreEpoch && !sidesSwitched) {
                     setServerScores(current.team1_score, current.team2_score);
                 }
             }
@@ -1090,8 +1224,9 @@
 
         // Nothing to start or win without a current match
         const noMatch = deleted || finished || !currentMatchId;
+        // (also while the page reloads after "Result saved" here)
         ['start-match-btn', 'win-btn-1-wrap', 'win-btn-2-wrap', 'switch-sides-btn'].forEach(id => {
-            document.getElementById(id).disabled = noMatch;
+            document.getElementById(id).disabled = noMatch || completedHere;
         });
         document.getElementById('score-section').classList[noMatch ? 'add' : 'remove']('d-none');
         updateSmartSuggestion();
@@ -1106,6 +1241,7 @@
             showToast('No match is being played. Pick a match under "Select Match" first.');
             return;
         }
+        if (blockedAfterResult()) return;
         if (tournamentFinished()) {
             showToast('The tournament is complete. There is no match to start.');
             return;
@@ -1174,7 +1310,10 @@
         emitWithAck('update_score', { match_id: matchId, team1_score: 0, team2_score: 0 }, (err, res) => {
             resetBusy = false;
             if (!err && res && res.ok) {
-                if (matchId === currentMatchId) setServerScores(0, 0);
+                if (matchId === currentMatchId) {
+                    scoreEpoch++;
+                    setServerScores(0, 0);
+                }
                 closeStartScoreDialog();
                 sendStart();
                 return;
@@ -1230,6 +1369,7 @@
     let switchingHere = false;
     function switchSides() {
         if (!currentMatchId) return;
+        if (blockedAfterResult()) return;
         if (pendingTaps.size > 0) {
             showToast('Wait a moment: a score tap is still being saved.', 'info');
             return;
@@ -1252,6 +1392,7 @@
             showToast('No match is being played.');
             return;
         }
+        if (blockedAfterResult()) return;
         if (inflight > 0) {
             showToast(unconfirmedCount() ? 'Wait: a score tap has no answer from the server yet. ' +
                       'Pick the winner once the score has updated.'
@@ -1280,6 +1421,21 @@
 
     function isOverlayOpen() {
         return document.getElementById('confirm-overlay').classList.contains('active');
+    }
+
+    // The result was saved here and the page reloads in a moment: Start,
+    // Wins, Switch Sides and the score buttons would act on the finished match
+    function blockedAfterResult() {
+        if (!completedHere) return false;
+        showToast('Result saved – loading the next match…', 'info', 3000);
+        return true;
+    }
+
+    function disableMatchControls() {
+        ['start-match-btn', 'win-btn-1-wrap', 'win-btn-2-wrap', 'switch-sides-btn'].forEach(id => {
+            document.getElementById(id).disabled = true;
+        });
+        document.querySelectorAll('.score-btn').forEach(b => { b.disabled = true; });
     }
 
     function setConfirmError(message) {
@@ -1413,6 +1569,7 @@
                 hideConfirmation();
                 pendingWinner = null;
                 clearClock();
+                disableMatchControls();
                 showToast('Result saved: ' + sent.winner_name + ' won. Loading the next match…', 'success');
                 setTimeout(reloadPage, 2000);
                 return;
@@ -1433,13 +1590,19 @@
                         showRecordedElsewhere('Winner NOT saved: this match was already decided on another device: ' +
                             describeResult(m) + '. Use Undo Last Result if that is wrong.');
                     } else {
-                        setConfirmError(failureText(res, 'Winner') + '. Reload to see the current match.');
+                        setConfirmError(failureText(res, 'Winner').replace(/\.+$/, '') +
+                                        '. Reload to see the current match.');
                         document.getElementById('confirm-reload-btn').classList.remove('d-none');
                     }
                 });
                 return;
             }
-            setConfirmError(failureText(res, 'Winner') + '. Try again.');
+            if (res.data && res.data.code === 'db_unavailable') {
+                setConfirmError("Winner NOT saved: the server can't reach its database. " +
+                                'Wait a few seconds, then tap Confirm again.');
+                return;
+            }
+            setConfirmError(failureText(res, 'Winner').replace(/\.+$/, '') + '. Try again.');
         });
     }
 
@@ -1600,6 +1763,7 @@
                 updateSmartSuggestion();
                 return;
             }
+            displayEpoch++;
             currentMode = (res.data && res.data.mode) || mode;
             document.getElementById('current-mode-badge').textContent = getModeLabel(currentMode);
             updateSmartSuggestion();
@@ -1619,6 +1783,7 @@
             body: { mode: 'message', tournament_id: tournamentId, custom_message: message },
         }).then(res => {
             if (res.ok) {
+                displayEpoch++;
                 currentMode = 'message';
                 document.getElementById('current-mode-badge').textContent = getModeLabel('message');
                 updateSmartSuggestion();
@@ -1692,6 +1857,7 @@
 
     function setTheme(themeId) {
         const before = currentTheme;
+        displayEpoch++;
         showTheme(themeId);
         pingTVs();
 
@@ -1713,6 +1879,8 @@
     let undoMatchId = null;
     let undoConfirmed = null;
     let undoBusy = false;
+    // The "being played" warning the undo dialog already showed (C14)
+    let undoWarned = '';
 
     function setUndoDialog(opts) {
         document.getElementById('undo-title').textContent = opts.title;
@@ -1746,6 +1914,7 @@
     function openUndoLast() {
         undoMatchId = null;
         undoConfirmed = null;
+        undoWarned = '';
         fetch('/api/tournament/' + tournamentId + '/last-result')
             .then(r => r.json().then(data => ({ ok: r.ok, status: r.status, data: data })))
             .then(({ ok, status, data }) => {
@@ -1773,9 +1942,18 @@
                 // undone and re-decided (by another iPad) since we showed it
                 undoConfirmed = { winner_id: data.match.winner_id,
                                   completed_at: data.match.completed_at || null };
+                // Another match is being played: say so before the operator taps Undo
+                let message = 'The match reopens with its scores so you can correct it.';
+                if (data.warning) {
+                    undoWarned = data.warning;
+                    const live = data.live_match;
+                    const score = live ? ', score ' + (live.team1_score || 0) + '–' + (live.team2_score || 0) : '';
+                    message = 'Warning: ' + data.warning.replace(/\s*Undo anyway\?.*$/, '').replace(/\.+$/, '') +
+                        score + '. Undo takes it off the screens: it goes back to waiting. The undone match reopens ' +
+                        'with its scores so you can correct it.';
+                }
                 setUndoDialog({ title: 'Undo the last result?', result: describeResult(data.match), round: round,
-                                message: 'The match reopens with its scores so you can correct it.',
-                                canUndo: true });
+                                message: message, refused: !!data.warning, canUndo: true });
             })
             .catch(() => {
                 setUndoDialog({ title: 'Undo not available', message: 'Could not reach the server. Try again.',
@@ -1805,8 +1983,9 @@
                     return;
                 }
                 if (status === 409 && data && data.code === 'next_match_started' && force !== true) {
-                    // C14: the next match is being played. Ask, then undo anyway.
-                    if (confirm(data.error || 'The next match is already being played. Undo anyway? ' +
+                    // C14: the next match is being played. The dialog already
+                    // said so for that match: undo anyway. Otherwise ask first.
+                    if ((undoWarned && data.error === undoWarned) || confirm(data.error || 'The next match is already being played. Undo anyway? ' +
                                 'That match goes back to waiting.')) {
                         confirmUndoLast(true);
                         return;

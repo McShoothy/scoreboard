@@ -67,7 +67,7 @@
     /* Quick Controls */
     .control-grid {
         display: grid;
-        grid-template-columns: repeat(2, 1fr);
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 0.75rem;
     }
 
@@ -99,7 +99,7 @@
     /* Mode Buttons */
     .mode-grid {
         display: grid;
-        grid-template-columns: repeat(2, 1fr);
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 0.75rem;
     }
 
@@ -783,4 +783,98 @@
         padding: 0.6rem 0.8rem;
         margin-bottom: 1rem;
         font-weight: 600;
+    }
+
+    /* Long team names must not widen the page on a phone: grid items may
+       shrink below their content (the mode info then ends in "…") */
+    .mode-btn,
+    .control-btn {
+        min-width: 0;
+    }
+
+    .control-btn span {
+        max-width: 100%;
+        overflow-wrap: anywhere;
+    }
+
+    /* Both teams' +/– buttons at the same height, even when one name wraps
+       to two lines: the score and its buttons sit at the panel's bottom */
+    .team-panel {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+    }
+
+    .team-panel .score-display {
+        margin-top: auto;
+    }
+
+    /* Tap targets of at least 44px */
+    .confirm-panel .btn,
+    .ipad-quick-actions .btn,
+    .tv-pair-input .btn,
+    .timer-section .btn {
+        min-height: 44px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+
+    .tv-pair-input .btn {
+        min-width: 44px;
+    }
+
+    .timer-section .btn {
+        min-width: 64px;
+    }
+
+    .timer-input {
+        min-height: 44px;
+    }
+
+    .tv-chip .remove-tv {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 44px;
+        min-height: 44px;
+        margin: -0.6rem -0.8rem -0.6rem 0;
+        font-size: 1.1rem;
+    }
+
+    /* Phones: smaller names and clock so the three columns fit */
+    @media (max-width: 500px) {
+        .score-section {
+            padding: 1rem 0.75rem;
+        }
+
+        .score-section .team-name {
+            font-size: 1.1rem;
+        }
+
+        .score-display {
+            font-size: 3.5rem;
+        }
+
+        .score-btn {
+            width: 56px;
+            height: 56px;
+            font-size: 1.6rem;
+            margin: 0.25rem;
+        }
+
+        .ipad-clock {
+            white-space: nowrap;
+            font-size: 1.1rem;
+        }
+
+        .ipad-clock.clock-overtime,
+        .ipad-clock.clock-time {
+            white-space: normal;
+            font-size: 0.8rem;
+        }
+
+        .vs-badge {
+            font-size: 1.1rem;
+        }
     }
