@@ -228,7 +228,8 @@ class TestServerMode:
         data = _health(authenticated_client, environ_base=WERKZEUG)
         assert data['server']['realtime_ok'] is True and data['server']['dev_server'] is True
         (warning,) = [w for w in data['warnings'] if 'development server' in w]
-        assert health.GUNICORN_COMMAND in warning and 'README' in warning
+        assert health.GUNICORN_LAPTOP_COMMAND in warning and 'README' in warning
+        assert '-b 0.0.0.0:5001' in warning  # gunicorn alone only listens on 127.0.0.1
         assert not any('fallback' in w for w in data['warnings'])
         assert data['status'] == 'amber'
 
@@ -245,7 +246,8 @@ class TestServerMode:
 class TestLocalAddressNote:
     @pytest.mark.parametrize('host,local', [
         ('localhost', True), ('LOCALHOST', True), ('app.localhost', True), ('127.0.0.1', True),
-        ('127.1.2.3', True), ('[::1]', True), ('::1', True), ('192.168.1.20', False),
+        ('127.1.2.3', True), ('[::1]', True), ('::1', True), ('0.0.0.0', True), ('[::]', True),
+        ('192.168.1.20', False),
         ('my-event.herokuapp.com', False), ('', False), (None, False)])
     def test_is_local_only_host(self, host, local):
         assert health.is_local_only_host(host) is local
@@ -366,6 +368,8 @@ class TestDocs:
         for text in ('-b 0.0.0.0:5001 run:app', 'GeventWebSocketWorker -w 1', 'ipconfig getifaddr en0',
                      'not** `localhost`', 'same Wi-Fi', 'Firewall', '--host 0.0.0.0', 'SECRET_KEY'):
             assert text in venue, text
+        # Health's development-server warning gives the same command as the README
+        assert health.GUNICORN_LAPTOP_COMMAND in venue
         quick_start = self.readme.split('## Quick Start', 1)[1].split('### Running from a laptop', 1)[0]
         assert 'Running on the Flask development server' in quick_start
 

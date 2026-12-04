@@ -40,6 +40,9 @@ WAITING_PHASES = {'between_rounds': 'Next round?', 'between_phases': 'Seed playo
 CHAMPION_MODES = ('waiting', 'winner', 'scoreboard', 'countdown', 'champion')
 
 GUNICORN_COMMAND = 'gunicorn -k geventwebsocket.gunicorn.workers.GeventWebSocketWorker -w 1 run:app'
+# The same on a laptop: without -b gunicorn only listens on 127.0.0.1:8000
+GUNICORN_LAPTOP_COMMAND = ('gunicorn -k geventwebsocket.gunicorn.workers.GeventWebSocketWorker '
+                           '-w 1 -b 0.0.0.0:5001 run:app')
 
 _version_cache = []
 
@@ -197,16 +200,18 @@ def _request_hostname():
 
 def is_local_only_host(hostname):
     """True for an address that only reaches this computer (localhost,
-    127.x, ::1): links and QR codes built from it don't work on phones or TVs."""
+    127.x, ::1, and 0.0.0.0, which gunicorn prints as "Listening at"):
+    links and QR codes built from it don't work on phones or TVs."""
     if not hostname:
         return False
     hostname = hostname.strip('[]').lower()
     if hostname == 'localhost' or hostname.endswith('.localhost'):
         return True
     try:
-        return ipaddress.ip_address(hostname).is_loopback
+        address = ipaddress.ip_address(hostname)
     except ValueError:
         return False
+    return address.is_loopback or address.is_unspecified
 
 
 def lan_address():
@@ -346,7 +351,7 @@ def build_health():
     elif dev_server and not current_app.debug:
         warnings.append('Running on the Flask development server (flask run): fine for a '
                         'rehearsal, but for the event start the server with '
-                        f'{GUNICORN_COMMAND} (see the README)')
+                        f'{GUNICORN_LAPTOP_COMMAND} (see the README)')
 
     live_tvs = presence.live_tvs()
     live_codes = {tv['tv_code'] for tv in live_tvs if tv.get('tv_code')}

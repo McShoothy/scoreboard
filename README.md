@@ -100,9 +100,10 @@ ipconfig getifaddr en0          # e.g. 192.168.1.20
 ```
 
 - Open the admin pages at `http://<that address>:5001` (e.g. `http://192.168.1.20:5001`),
-  **not** `localhost`. The registration link, its QR code and the TV addresses the app shows
-  are built from the address in your browser, so links made from `localhost` / `127.0.0.1`
-  only work on the laptop itself. **Admin → Health** shows a blue note when you used one.
+  **not** `localhost`, nor the `http://0.0.0.0:5001` that gunicorn prints. The registration
+  link, its QR code and the TV addresses the app shows are built from the address in your
+  browser, so links made from `localhost` / `127.0.0.1` / `0.0.0.0` only work on the laptop
+  itself. **Admin → Health** shows a blue note when you used one.
 - Every TV, iPad and phone must be on the same Wi-Fi as the laptop. Venue or guest Wi-Fi
   often blocks devices from reaching each other ("client isolation"). Test with a phone
   before the event, or bring your own router.
