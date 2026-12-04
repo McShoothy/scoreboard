@@ -479,14 +479,14 @@ class TestConfirmWinner:
             ['timers'],
         ])
         assert 'active' in el(out, 'confirm-overlay')['classes']
-        assert el(out, 'confirm-error')['text'].startswith('Result recorded by another device: Delta Force won 3–1.')
+        assert el(out, 'confirm-error')['text'].startswith('Result recorded by another device: Delta Force beat Zeta 3–1.')
         assert not out['reloaded']
         out = run(tmp_path, cfg(), [
             ['event', 'match_complete', {'match_id': 10, 'tournament_id': 1, 'winner': {'name': 'Zeta'},
                                          'team1_score': 0, 'team2_score': 2}],
             ['timers'],
         ])
-        assert 'Zeta won 0–2' in el(out, 'ipad-toast-text')['text'] and out['reloaded']
+        assert 'Zeta beat Delta Force 2–0' in el(out, 'ipad-toast-text')['text'] and out['reloaded']
 
     def test_own_result_broadcast_before_the_answer_is_not_called_another_device(self, tmp_path):
         """The server broadcasts match_complete before the HTTP answer of the
