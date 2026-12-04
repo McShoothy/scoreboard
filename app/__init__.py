@@ -3,6 +3,7 @@ import logging
 import os
 import secrets
 import sys
+import time
 
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
@@ -18,14 +19,24 @@ from engineio.payload import Payload
 Payload.max_decode_packets = 500
 
 
-def _check_socket_session():
+def _check_socket_session(event=None):
     """Re-check a socket's copy of the login session before each event (see
     app.blueprints.auth.session_admin): a deleted user, changed password or
-    logout ends it, so every handler sees the admin as logged out."""
+    logout ends it, so every handler sees the admin as logged out.
+
+    On connect the copy is stamped with the time it was taken, so changing
+    your own password keeps the sockets this browser already had open (and
+    only those). An unreachable database leaves the session as it is: the
+    handler decides (one that needs the login fails, and is retried)."""
     from flask import session
     if 'admin_id' in session:
-        from app.blueprints.auth import session_admin
-        session_admin()
+        from app.blueprints.auth import DB_UNAVAILABLE_ERRORS, session_admin
+        if event == 'connect':
+            session['socket_since'] = time.monotonic()
+        try:
+            session_admin()
+        except DB_UNAVAILABLE_ERRORS:
+            pass  # logged by session_admin
 
 
 class _CheckedSocketIO(SocketIO):
@@ -39,7 +50,7 @@ class _CheckedSocketIO(SocketIO):
         def decorator(handler):
             @functools.wraps(handler)
             def checked(*args):
-                _check_socket_session()
+                _check_socket_session(message)
                 return handler(*args)
             register(checked)
             return handler
@@ -66,6 +77,19 @@ EPHEMERAL_SQLITE_MESSAGE = (
     'ALLOW_EPHEMERAL_SQLITE=1.')
 
 
+def _ephemeral_sqlite_message():
+    """EPHEMERAL_SQLITE_MESSAGE, or, when DATABASE_URL IS set but to SQLite,
+    the same advice without claiming it is missing."""
+    url = os.environ.get('DATABASE_URL', '').strip()
+    if not url:
+        return EPHEMERAL_SQLITE_MESSAGE
+    scheme = url.split(':', 1)[0][:40]  # never the rest: it may hold a password
+    return (f'DATABASE_URL points to SQLite ({scheme}:...), not Postgres: on Heroku the app would '
+            'keep its data on the dyno disk and lose all of it at every restart. Remove it '
+            '(heroku config:unset DATABASE_URL) and add Heroku Postgres (heroku addons:create '
+            'heroku-postgresql), or set ALLOW_EPHEMERAL_SQLITE=1.')
+
+
 def _env_flag(name):
     return os.environ.get(name, '').strip().lower() in ('1', 'true', 'yes', 'on')
 
@@ -82,8 +106,9 @@ def _check_persistent_database(app):
         log.warning('ALLOW_EPHEMERAL_SQLITE is set: running on SQLite on the dyno disk. '
                     'ALL DATA IS LOST at every restart and deploy.')
         return
-    log.critical(EPHEMERAL_SQLITE_MESSAGE)
-    raise RuntimeError(EPHEMERAL_SQLITE_MESSAGE)
+    message = _ephemeral_sqlite_message()
+    log.critical(message)
+    raise RuntimeError(message)
 
 
 def _warn_missing_secret_key(app):
@@ -209,6 +234,104 @@ def _asset_url(filename):
     return url_for('static', filename=filename, v=version)
 
 
+# A page that needs nothing from the database or the templates: shown when a
+# request failed because the database is unreachable, or for a crash on a TV
+# or iPad page. Those pages reload themselves, so a TV that was reloaded
+# during an outage comes back on its own instead of staying on an error page.
+RETRY_SECONDS = 5
+SCREEN_PATHS = ('/display/', '/input/')
+
+_ERROR_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">{refresh}
+<title>{title} - Scoreboard</title>
+<style>
+html, body {{ height: 100%; margin: 0; }}
+body {{ display: flex; align-items: center; justify-content: center; text-align: center;
+  background: #111; color: #eee; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }}
+main {{ max-width: 42rem; padding: 2rem; }}
+h1 {{ font-size: 2.2rem; margin: 0 0 1rem; }}
+p {{ font-size: 1.25rem; line-height: 1.5; color: #bbb; }}
+a {{ color: #8cf; }}
+</style></head>
+<body><main><h1>{title}</h1><p>{text}</p>{extra}</main></body></html>
+"""
+
+
+def _error_page(title, text, retry=False, extra=''):
+    refresh = f'\n<meta http-equiv="refresh" content="{RETRY_SECONDS}">' if retry else ''
+    return _ERROR_PAGE.format(refresh=refresh, title=title, text=text, extra=extra)
+
+
+def _register_server_error_handlers(app, db_errors):
+    """503 when the database is unreachable, and a readable 500 otherwise:
+    JSON {error, code} for fetch calls, a page for a browser. A GET of any
+    page during a database outage, and a crash on a TV or iPad page, get a
+    page that retries every few seconds by itself."""
+    from flask import jsonify, request
+    from werkzeug.exceptions import InternalServerError
+
+    def respond(status, code, error, title, text, retry=False, extra=''):
+        from app.blueprints.auth import wants_json
+        try:
+            db.session.rollback()
+        except Exception:  # noqa: BLE001 - the connection may be gone
+            pass
+        # /ext/v1 is the token API for scripts and overlays: always JSON
+        if wants_json() or request.path.startswith('/ext/'):
+            response = jsonify({'error': error, 'code': code})
+        else:
+            response = app.response_class(_error_page(title, text, retry, extra),
+                                          mimetype='text/html')
+        response.status_code = status
+        response.headers['Cache-Control'] = 'no-store'
+        if retry or status == 503:
+            response.headers['Retry-After'] = str(RETRY_SECONDS)
+        return response
+
+    def database_unavailable(error):
+        log.error('Database unreachable for %s %s: %s', request.method, request.path,
+                  _short_error(error), exc_info=error)
+        if request.method in ('GET', 'HEAD'):
+            return respond(503, 'db_unavailable',
+                           "The server can't reach its database right now. Try again in a moment.",
+                           'Reconnecting to the server…',
+                           "The server can't reach its database right now. This page tries "
+                           f'again every {RETRY_SECONDS} seconds by itself.', retry=True)
+        return respond(503, 'db_unavailable',
+                       "The server can't reach its database right now, so this may not have been "
+                       'saved. Try again in a moment.',
+                       'Not saved: the database is unreachable',
+                       "The server can't reach its database right now, so this may not have been "
+                       'saved. Wait a moment, go back, check and try again.',
+                       extra='<p><a href="javascript:history.back()">Go back</a></p>')
+
+    for exc_class in db_errors:
+        app.register_error_handler(exc_class, database_unavailable)
+
+    def server_error(error):
+        original = getattr(error, 'original_exception', None)
+        if isinstance(original, db_errors):
+            return database_unavailable(original)
+        json_error = ('Server error: this may not have been done. Try again; if it keeps '
+                      'happening, check the server log.')
+        if request.method in ('GET', 'HEAD') and request.path.startswith(SCREEN_PATHS):
+            return respond(500, 'server_error', json_error, 'Reconnecting to the server…',
+                           'The server hit an error. This page tries again every '
+                           f'{RETRY_SECONDS} seconds by itself.', retry=True)
+        if request.method in ('GET', 'HEAD'):
+            return respond(500, 'server_error', json_error, 'Something went wrong',
+                           'The server hit an error (500). Reload the page; if it keeps '
+                           'happening, check the server log.',
+                           extra='<p><a href="">Reload</a></p>')
+        return respond(500, 'server_error', json_error, 'Something went wrong',
+                       'The server hit an error (500), so this may not have been saved. Go '
+                       'back, check and try again; if it keeps happening, check the server log.',
+                       extra='<p><a href="javascript:history.back()">Go back</a></p>')
+
+    app.register_error_handler(InternalServerError, server_error)
+
+
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
@@ -244,7 +367,7 @@ def create_app(config_class=Config):
     # Register blueprints from the new modular structure
     from app.blueprints import register_blueprints
     register_blueprints(app)
-    from app.blueprints.auth import reset_auth_state, session_admin
+    from app.blueprints.auth import DB_UNAVAILABLE_ERRORS, reset_auth_state, session_admin
     reset_auth_state()
 
     @app.before_request
@@ -253,7 +376,10 @@ def create_app(config_class=Config):
         # session here, before any route looks at session['admin_id']
         from flask import request, session
         if request.endpoint != 'static' and 'admin_id' in session:
-            session_admin()
+            try:
+                session_admin()
+            except DB_UNAVAILABLE_ERRORS:
+                pass  # the route decides: Health still answers, the rest gets a 503
 
     _register_cli(app)
 
@@ -273,6 +399,7 @@ def create_app(config_class=Config):
     def not_found_error(error):
         return render_template('404.html'), 404
 
+    _register_server_error_handlers(app, DB_UNAVAILABLE_ERRORS)
 
     from app.brackets import round_title
     app.jinja_env.globals['round_title'] = round_title
@@ -376,8 +503,15 @@ def _ensure_admin():
                     'restart, or run: flask --app run set-admin-password %s',
                     ', '.join(repr(a.username) for a in on_default), on_default[0].username)
     elif initial_password:
-        log.info('ADMIN_PASSWORD is not used: every admin already has a password. To reset one, '
-                 'change it under Admin > Users or run: flask --app run set-admin-password')
+        # A warning, so it reaches the log (heroku logs): an operator who just
+        # set ADMIN_PASSWORD expects it to work
+        log.warning('ADMIN_PASSWORD is set but NOT used: every admin already has their own '
+                    'password, and that password still works. ADMIN_PASSWORD only applies to a new '
+                    'database (or an admin still on the old built-in default). To change a '
+                    'password, use Admin > Users or run: '
+                    'flask --app run set-admin-password %s',
+                    (Admin.query.filter_by(username='admin').first()
+                     or Admin.query.order_by(Admin.id).first()).username)
 
 
 def _register_cli(app):
