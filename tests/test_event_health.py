@@ -227,7 +227,7 @@ class TestHealthApi:
             'id': mid, 'team1': {'id': card['current_match']['team1']['id'], 'name': t1},
             'team2': {'id': card['current_match']['team2']['id'], 'name': t2},
             'team1_score': 3, 'team2_score': 1, 'round_label': 'Round 1'}
-        assert card['display'] == {'mode': 'scoreboard', 'theme': 'neon-blue'}
+        assert card['display'] == {'mode': 'scoreboard', 'shows': 'scoreboard', 'theme': 'neon-blue'}
         assert card['clock'] is None
         assert [m['tv_code'] for m in card['monitors']] == [screen.code]
         assert card['monitors'][0]['connected_since']
@@ -273,7 +273,7 @@ class TestHealthApi:
         _ipad(app, lit)
 
         data = _health(authenticated_client)
-        assert 'Real-time is running in fallback (threading) mode' in data['warnings']
+        assert any(w.startswith('Real-time is running in fallback (threading) mode') for w in data['warnings'])
         assert 'Dark Arena is running but no TV is connected' in data['warnings']
         dark_card, lit_card = _card(data, dark), _card(data, lit)
         assert dark_card['status'] == 'red'
@@ -337,7 +337,7 @@ class TestHealthApi:
     def test_does_not_create_display_state(self, app, authenticated_client):
         with app.app_context():
             tid = _tournament()
-        assert _card(_health(authenticated_client), tid)['display'] == {'mode': 'waiting', 'theme': 'dark-orange'}
+        assert _card(_health(authenticated_client), tid)['display'] == {'mode': 'waiting', 'shows': 'waiting', 'theme': 'dark-orange'}
         with app.app_context():
             assert DisplayState.query.count() == 0
 
@@ -393,7 +393,8 @@ class TestHealthApi:
         assert len(data['tournaments']) == 3
         assert all(len(t['monitors']) == 2 for t in data['tournaments'])
         # 9 for the health data + 1: every request re-checks the login (auth.session_admin)
-        assert len(statements) <= 10, '\n'.join(statements)
+        # + 1: the iPads' logins are checked (health.end_stale_controllers)
+        assert len(statements) <= 11, '\n'.join(statements)
 
         # Three more running tournaments with screens: the same number of queries
         with app.app_context():
@@ -527,7 +528,7 @@ class TestHealthScript:
         assert out['elements']['updated-at']['text'].startswith('updated ')
         assert out['elements']['banner-title']['text'].endswith('need attention')
         assert 'alert-danger' in out['elements']['health-banner']['classes']
-        assert 'Real-time is running in fallback (threading) mode' in texts
+        assert any(t.startswith('Real-time is running in fallback (threading) mode') for t in texts)
         # the tournament card's status and links
         assert 'hc-card status-amber' in [e['className'] for e in out['created']]
         hrefs = [e['href'] for e in out['created'] if e['href']]

@@ -22,6 +22,7 @@ const BANNER_CLASSES = { green: 'alert-success', amber: 'alert-warning', red: 'a
 const MODE_LABELS = {
     waiting: 'Waiting / next match', scoreboard: 'Scoreboard', bracket: 'Bracket',
     winner: 'Winner', message: 'Message', countdown: '3-2-1 countdown',
+    champion: 'Champion',
 };
 
 function $(id) { return document.getElementById(id); }
@@ -104,12 +105,19 @@ function renderBanner(data) {
     const list = $('warnings-list');
     clear(list);
     warnings.forEach(function (w) { list.appendChild(el('li', null, w)); });
+    // Notes don't change the status (e.g. this page was opened at localhost)
+    const notes = data.notes || [];
+    const box = $('health-notes');
+    clear(box);
+    notes.forEach(function (n) { box.appendChild(el('div', 'alert alert-info mb-2', n)); });
 }
 
 function renderServer(server) {
     server = server || {};
-    $('srv-realtime').textContent = (server.realtime_ok ? 'OK' : 'FALLBACK') + ' (' + (server.async_mode || '?') + ')';
-    setStatusClass($('srv-realtime'), server.realtime_ok ? 'green' : 'red', STATUS_CLASSES);
+    $('srv-realtime').textContent = (server.realtime_ok ? 'OK' : 'FALLBACK') + ' (' + (server.async_mode || '?')
+        + (server.dev_server ? ', development server' : '') + ')';
+    setStatusClass($('srv-realtime'), !server.realtime_ok ? 'red' : (server.dev_server ? 'amber' : 'green'),
+        STATUS_CLASSES);
     const backend = server.db_backend ? server.db_backend + ', ' : '';
     if (!server.db_ok) {
         $('srv-db').textContent = 'FAILED';
@@ -161,7 +169,9 @@ function tournamentCard(t) {
     if (m && m.round_label) card.appendChild(el('div', 'hc-round', m.round_label));
 
     const display = t.display || {};
-    card.appendChild(row('Screens show', (MODE_LABELS[display.mode] || display.mode || '?')
+    // 'shows': what the TVs really show (a finished tournament's champion)
+    const shows = display.shows || display.mode;
+    card.appendChild(row('Screens show', (MODE_LABELS[shows] || shows || '?')
         + ' · ' + (display.theme || '')));
     card.appendChild(row('Clock', clockText(t.clock)));
     const monitors = t.monitors || [];

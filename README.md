@@ -82,6 +82,36 @@ ADMIN_PASSWORD='choose-a-password' flask --app run run --port 5001
 Open `http://localhost:5001` and log in as `admin` with the password you chose.
 (Port 5001 because macOS often uses 5000 for AirPlay Receiver.)
 
+This is the development server, which only this computer can reach. It is fine for trying
+things out. **Admin → Health** says "Running on the Flask development server". For the
+event, use the commands below.
+
+### Running from a laptop at the venue
+
+TVs, iPads and the teams' phones have to reach the laptop over the network:
+
+```bash
+# Listen on every network interface (not only 127.0.0.1), with the event server
+ADMIN_PASSWORD='choose-a-password' SECRET_KEY='a-long-random-string' \
+  gunicorn -k geventwebsocket.gunicorn.workers.GeventWebSocketWorker -w 1 -b 0.0.0.0:5001 run:app
+
+# The laptop's address on the Wi-Fi (macOS; on Linux: hostname -I)
+ipconfig getifaddr en0          # e.g. 192.168.1.20
+```
+
+- Open the admin pages at `http://<that address>:5001` (e.g. `http://192.168.1.20:5001`),
+  **not** `localhost`. The registration link, its QR code and the TV addresses the app shows
+  are built from the address in your browser, so links made from `localhost` / `127.0.0.1`
+  only work on the laptop itself. **Admin → Health** shows a blue note when you used one.
+- Every TV, iPad and phone must be on the same Wi-Fi as the laptop. Venue or guest Wi-Fi
+  often blocks devices from reaching each other ("client isolation"). Test with a phone
+  before the event, or bring your own router.
+- macOS asks once whether Python may accept incoming connections: allow it (or check
+  System Settings → Network → Firewall).
+- Set a fixed `SECRET_KEY`, or keep the `.secret_key` file next to `config.py`. Otherwise
+  every restart logs out all admins and iPads.
+- Quick test without gunicorn: `flask --app run run --host 0.0.0.0 --port 5001`.
+
 ### First login
 - On the first start, if there is no admin yet, the user `admin` is created with the
   password from `ADMIN_PASSWORD`.
@@ -93,9 +123,15 @@ Open `http://localhost:5001` and log in as `admin` with the password you chose.
   event server is stopped, and creates the user if it does not exist:
 
   ```bash
-  flask --app run set-admin-password admin            # asks for the password
-  heroku run flask --app run set-admin-password admin # the same on Heroku
+  flask --app run set-admin-password admin                  # asks for the password
+  heroku run "flask --app run set-admin-password admin"     # the same on Heroku
   ```
+
+  On Heroku, keep the quotes. Without them the Heroku CLI reads `--app run` as its own
+  option ("the Heroku app named run") and the command fails. To name your Heroku app, put
+  `-a your-app-name` before the quotes.
+- `ADMIN_PASSWORD` never changes a password someone already chose. To change one, use
+  **Admin → Users** or `set-admin-password`.
 
 Change passwords later under **Admin → Users**.
 
@@ -254,17 +290,25 @@ Open the tournament in **Admin → Tournaments**. Its page has the two buttons y
 3. **Start Match (3-2-1)** starts the countdown and clock on every TV for that tournament.
    If the server refuses (no match selected, logged out) the iPad says why and the TVs
    are not changed.
-4. Tap **+ / −** for points; the TVs update instantly. A dimmed score is still being
-   saved; a red message means the tap was NOT saved.
+4. Tap **+ / −** for points; the TVs update instantly. A dimmed ("sending…") score is
+   still being saved. If the Wi-Fi drops, the iPad sends those taps again once it
+   reconnects, and the server never counts the same tap twice, so don't tap again. A red
+   message means the tap was NOT saved. A point always goes to the team you tapped, even
+   if another iPad pressed **Switch sides** at the same moment.
 5. When the clock runs out the iPad asks you to confirm the winner. With level scores the
    TVs show OVERTIME and the iPad says "Scores are level – overtime: next point wins, or
-   pick the winner"; after the golden point it asks you to confirm that team.
+   pick the winner"; after the golden point it asks you to confirm that team. An iPad
+   that was reloaded while asking gets the question again.
    **Team X Wins** ends the match at any time. The bracket advances and the TVs show
    the winner, then the next match; after the last match, the champion.
 6. A wrong result: press **Undo last result** on the iPad. The match reopens with its
-   scores so you can pick the right winner. It's refused, with the reason, once the
-   bracket has moved on (the next match started, the next Swiss round or the playoffs
-   were already built). Admins can also reset any match from the admin view.
+   scores so you can pick the right winner, and the iPad confirms which match is live
+   again. If the next match is already being played (clock running or points scored), the
+   iPad asks first: confirming sends that match back to waiting. Undo is refused, with
+   the reason, once the next Swiss round or the playoffs were built. It does not take
+   back a withdrawal's forfeits (see step 9). Admins can also correct or reset any match
+   from the admin view. A correction updates the bracket and standings on the TVs
+   without a new winner announcement.
 7. Swiss: when every match of a round is done, press **Next Swiss Round** on the
    tournament page, or **Finish tournament** after the last round (Swiss never ends by
    itself): the TVs then show the champion and the final standings, the iPads say the
@@ -272,14 +316,21 @@ Open the tournament in **Admin → Tournaments**. Its page has the two buttons y
    Playoffs: when the group stage is done, press **Advance Top 4 to Playoffs**. Health
    shows these breaks as "Next round?" and "Seed playoffs". Round robin and the
    elimination formats finish by themselves with their last match.
+   A tie for first in round robin or Swiss: the TVs show "Tied for 1st" with every tied
+   team, and **Finish tournament** says so. Either finish with a shared title, or cancel
+   and play a decider. The confirm tells you how if the format has no place for one.
 8. Keep **Admin → Health** open on a laptop: it shows per tournament which TVs and
-   iPads are connected, the current match, the clock and warnings (e.g. a running
-   tournament with no TV). A finished tournament stays listed there (grey) for 12 hours
-   after its last result. **Admin → Audit log** shows every change and who made it
+   iPads are connected, the current match, what the screens show (e.g. "Champion" when
+   it is over), the clock and warnings (e.g. a running tournament with no TV). An iPad
+   whose login ended (logged out, password changed, user deleted) no longer counts as
+   connected. A finished tournament stays listed there (grey) for 12 hours after its
+   last result. **Admin → Audit log** shows every change and who made it
    (score taps are hidden there unless you tick "Show score taps").
 9. A team name is wrong: **Edit** on the tournament's Registrations / Teams & check-in page
    (also after the start); TVs and iPads show the new name at once. A team must leave:
-   **Withdraw** on the same page.
+   **Withdraw** on the same page. Withdrawn by mistake: **Reinstate** on the same page.
+   Matches already forfeited stay decided; reset them in the match editor if they should
+   still be played.
 
 ### If something goes wrong
 
@@ -287,22 +338,25 @@ Open the tournament in **Admin → Tournaments**. Its page has the two buttons y
 |---------|------------|
 | A TV is stuck on "3 / Get Ready" or shows the wrong screen | Press **Scoreboard** (or the mode you want) on the iPad. Every TV of the tournament follows. **Refresh TV** only reloads the TV page; it does not change what the TVs show. Health warns "TVs are stuck on the 3-2-1 countdown" when this happens (e.g. no TV was on to finish the 3-2-1). |
 | A TV says "This tournament was deleted" | It goes back to its pairing code by itself; type that code on the right tournament's iPad page (**Add**). |
-| A TV is blank, frozen or shows "Waiting for controller" | Press **Refresh TV** on the iPad, or reload the TV's browser. It keeps its code. If it shows the pairing code again, type that code on the iPad and press **Add**. |
+| A TV is blank, frozen or shows "Waiting for controller" (for example after a deploy) | Press **Refresh TV** on the iPad, or reload the TV's browser. It keeps its code. If it shows the pairing code again, type that code on the iPad and press **Add**. |
+| Phones, iPads or TVs can't open the app, or the registration QR code / TV address shows `localhost` or `127.0.0.1` | The server must listen on the network, and you must use the laptop's network address: see [Running from a laptop at the venue](#running-from-a-laptop-at-the-venue). |
+| Health says "Running on the Flask development server" or "Real-time is running in fallback (threading) mode" | Restart the server with the gunicorn command from [Running from a laptop at the venue](#running-from-a-laptop-at-the-venue) (on Heroku the `Procfile` already does this). |
 | A TV shows another tournament | On the right tournament's iPad page type the TV's code, press **Add** and confirm the move. |
 | The server restarted, or the Wi-Fi dropped | TVs and the iPad reconnect by themselves within a few seconds. Then check the score and clock on **Admin → Health**; fix a score with **+ / −**. |
-| The iPad says it is logged out | Log in again, then check the score: taps made while logged out were **not** saved. |
+| The iPad says it is logged out | Log in again, then check the score: taps made while logged out were **not** saved. This also happens when its user was logged out in another tab, its password was changed or the user was deleted. |
 | A wrong result was entered | **Undo last result** on the iPad (see step 6). |
 | Health lists a TV "(phone, not a TV?)" | Someone opened the TV page on a phone. It does not count as a TV; ignore it. Send spectators to **Display** (watch-only pages) instead of the TV address. |
 | A Swiss tournament stays amber on Health after its last round | Press **Finish tournament** on its admin page. |
 | Health shows the database as TEMPORARY | The app runs on SQLite on the Heroku dyno and loses everything at the next restart. Add Heroku Postgres right away (see [Deployment](#deployment)). |
-| Nobody can log in | `flask --app run set-admin-password admin` (on Heroku: `heroku run ...`), see [First login](#first-login). |
+| Nobody can log in | `flask --app run set-admin-password admin` (on Heroku, with the quotes: `heroku run "flask --app run set-admin-password admin"`), see [First login](#first-login). |
 | "Too many failed logins. Wait …" | Logins are locked for a minute (longer if it goes on) after 5 wrong passwords from one network address. At the venue every device usually shares one address, so wait, then type the password carefully. Devices already logged in keep working. |
 
 What the Health colours mean: **red** means something is broken for the audience (a
-running tournament with no TV connected, the database is failing or temporary); **amber**
-means check it (no iPad connected, no current match, a TV dropped off, a Swiss round or
-group stage waiting for the next step); **green** is fine; **grey** is finished or not
-started yet.
+running tournament with no TV connected, the database is failing or temporary, real-time
+in fallback mode); **amber** means check it (no iPad connected, no current match, a TV
+dropped off, a Swiss round or group stage waiting for the next step, the development
+server); **green** is fine; **grey** is finished or not started yet. A **blue** note
+(e.g. the page was opened at `localhost`) does not change the status.
 
 ---
 
@@ -369,12 +423,19 @@ heroku pg:info
 heroku config:get DATABASE_URL
 #    No database yet? Add one (this sets DATABASE_URL). If the old version was
 #    running on SQLite, write down or export anything you need first: the new
-#    database starts empty.
+#    database starts empty. Adding it also restarts the OLD version, which can't
+#    use Postgres: the site is DOWN from here until step 4 is live. So do steps
+#    1 to 5 in one go, outside live play.
 heroku addons:create heroku-postgresql:essential-0
 
 # 2. Secrets, before the new version first starts
-heroku config:set SECRET_KEY=$(python -c "import secrets; print(secrets.token_hex(32))") \
+heroku config:set SECRET_KEY=$(openssl rand -hex 32) \
                   ADMIN_PASSWORD='choose-a-strong-password'
+heroku config:get SECRET_KEY               # must print 64 characters, never an empty line
+#    ADMIN_PASSWORD is only used for a new database (it creates "admin") or for an
+#    admin still on the old built-in default password. An admin who already has a
+#    password keeps it, and the old password still works. To change it, use
+#    Admin -> Users or: heroku run "flask --app run set-admin-password admin"
 
 # 3. Back up the database (only possible once step 1 has a database)
 heroku pg:backups:capture
@@ -385,13 +446,22 @@ git push heroku my-release-branch:main     # or push a branch directly
 
 # 5. Check the release
 heroku releases:output                     # the release step ran "db upgrade"
-heroku run flask --app run db current      # shows the latest revision with "(head)"
+heroku run "flask --app run db current"    # shows the latest revision with "(head)"
 heroku logs --tail                         # no errors; the admin password note, if any
 ```
 
+Keep the quotes in `heroku run "..."`. Without them the Heroku CLI takes `--app run` as its
+own option (a Heroku app named "run") and the command fails. To name your app, add
+`-a your-app-name` before the quotes.
+
 6. Log in and open **Admin → Health**: "Database" must read `OK (postgresql, ...)`, with no
    red warning about the database or `SECRET_KEY`.
-7. Before the event: `heroku ps:restart`, then check your tournaments and teams are still
+7. Reload every TV, iPad and admin page that was open before the deploy, or open them
+   only after it. Pages left open still run the old code: a TV can go blank, or keep an
+   old score under LIVE. From this release on, TVs and iPads reload by themselves when
+   they reconnect to a newer version. An iPad that is in the middle of something asks
+   you to reload instead.
+8. Before the event: `heroku ps:restart`, then check your tournaments and teams are still
    there. This proves the data is not on the dyno's disk.
 
 If step 4 is rejected as "non-fast-forward": the Heroku app was deployed from a different
@@ -400,7 +470,7 @@ initial commit). Check that `git log heroku/main` is the old version you expect,
 once with `git push --force heroku main` (or `my-release-branch:main`). Never force-push
 code you haven't merged and tested: it replaces what is running.
 
-A brand-new app: `heroku create your-app-name`, then steps 1 to 7 (step 1 adds the
+A brand-new app: `heroku create your-app-name`, then steps 1 to 8 (step 1 adds the
 database; step 3 can be skipped as there is nothing to back up yet).
 
 The `release:` line in the `Procfile` runs `flask --app run db upgrade` before the new
@@ -435,12 +505,14 @@ Before that first deploy:
 |----------|-------------|----------|
 | `SECRET_KEY` | Flask secret key. Without it, a key file on disk is used, which Heroku wipes on restart (everyone is logged out); a warning is logged, and on Heroku Health shows it | Yes |
 | `DATABASE_URL` | Database connection string (`postgres://` is accepted). Defaults to SQLite locally; on Heroku the app refuses to start without it | Yes on Heroku |
-| `ADMIN_PASSWORD` | Password for the `admin` account created on first start (without it a random password is printed once in the log), and for an `admin` still on the old built-in default password | Yes (first start) |
+| `ADMIN_PASSWORD` | Password for the `admin` account created on first start (without it a random password is printed once in the log), and for an `admin` still on the old built-in default password. It never changes a password someone chose: use Admin → Users or `set-admin-password` for that | Yes (first start) |
 | `ALLOW_EPHEMERAL_SQLITE` | `1` lets the app start on Heroku without Postgres. All data is lost at every restart: demos only | No |
 | `SOCKETIO_ASYNC_MODE` | Force `gevent` / `eventlet` / `threading`; detected automatically | No |
 | `FLASK_DEBUG` | Enable debug mode | No |
 
 Run with one gunicorn worker (as in the `Procfile`): live updates are broadcast from memory.
+On your own machine use the same command, see
+[Running from a laptop at the venue](#running-from-a-laptop-at-the-venue).
 
 ### Database Schema Changes (migrations)
 

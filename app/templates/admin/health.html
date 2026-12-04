@@ -46,6 +46,8 @@
     .text-bad, .srv-value.status-red { color: #ff6b6b; font-weight: 700; }
     .text-warn { color: #ffc107; font-weight: 700; }
     .srv-value.status-green { color: #5bd17a; font-weight: 700; }
+    .srv-value.status-amber { color: #ffc107; font-weight: 700; }
+    #health-notes .alert, #health-notes .alert div { color: #052c65; overflow-wrap: anywhere; }
     .srv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: .5rem 1rem; }
     .srv-label { color: var(--ru-muted); font-size: .85rem; }
     .srv-value { font-size: 1.05rem; overflow-wrap: anywhere; }
@@ -72,6 +74,7 @@
         <strong id="banner-title">Loading…</strong>
         <ul id="warnings-list"></ul>
     </div>
+    <div id="health-notes"></div>
 
     <h2 class="h4 mt-4 mb-3">Tournaments</h2>
     <div id="tournament-cards" class="hc-grid"></div>

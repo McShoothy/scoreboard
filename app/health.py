@@ -7,11 +7,15 @@ many tournaments, matches or screens there are (no per-tournament queries).
 Live connections come from app.presence (in memory, single worker).
 """
 from datetime import timedelta
+import hashlib
+import ipaddress
 import logging
 import os
+import socket
 import time
+from urllib.parse import urlsplit
 
-from flask import current_app
+from flask import current_app, has_request_context, request
 from sqlalchemy import text
 from sqlalchemy.orm import joinedload
 
@@ -31,6 +35,11 @@ MAX_CODES_LISTED = 5
 
 # A gap in play where the next step is an admin's: phase -> pill label
 WAITING_PHASES = {'between_rounds': 'Next round?', 'between_phases': 'Seed playoffs'}
+# Display modes in which a finished tournament's TVs show its champion
+# (live.js: with no match left to play they look the outcome up and crown it)
+CHAMPION_MODES = ('waiting', 'winner', 'scoreboard', 'countdown', 'champion')
+
+GUNICORN_COMMAND = 'gunicorn -k geventwebsocket.gunicorn.workers.GeventWebSocketWorker -w 1 run:app'
 
 _version_cache = []
 
@@ -74,13 +83,45 @@ def _git_sha():
     return None
 
 
+_CODE_SUFFIXES = ('.py', '.js', '.css', '.html', '.json')
+
+
+def _code_hash():
+    """Digest of the app's code (app/**, run.py, config.py), for a slug
+    without .git (Heroku strips it): it changes whenever the deployed code does."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    digest = hashlib.sha1()
+    try:
+        files = [os.path.join(root, name) for name in ('run.py', 'config.py')]
+        for folder, dirs, names in os.walk(os.path.join(root, 'app')):
+            dirs[:] = sorted(d for d in dirs if d != '__pycache__')
+            files += [os.path.join(folder, n) for n in sorted(names) if n.endswith(_CODE_SUFFIXES)]
+        for path in files:
+            if os.path.isfile(path):
+                digest.update(os.path.relpath(path, root).encode())
+                with open(path, 'rb') as f:
+                    digest.update(f.read())
+    except OSError:
+        return None
+    return digest.hexdigest()[:12]
+
+
 def app_version():
-    """SOURCE_VERSION or HEROKU_RELEASE_VERSION, else the git commit, else None."""
-    env = os.environ.get('SOURCE_VERSION') or os.environ.get('HEROKU_RELEASE_VERSION')
+    """Which code this server runs: SOURCE_VERSION, HEROKU_SLUG_COMMIT or
+    HEROKU_RELEASE_VERSION when set, else the git commit, else
+    'build-<hash of the code>'. Only None if the code can't be read. It is
+    different after every deploy of different code, so a page can tell that
+    the server it reconnected to runs new code (the server_info event)."""
+    env = (os.environ.get('SOURCE_VERSION') or os.environ.get('HEROKU_SLUG_COMMIT')
+           or os.environ.get('HEROKU_RELEASE_VERSION'))
     if env:
         return env
     if not _version_cache:
-        _version_cache.append(_git_sha())
+        version = _git_sha()
+        if not version:
+            code = _code_hash()
+            version = f'build-{code}' if code else None
+        _version_cache.append(version)
     return _version_cache[0]
 
 
@@ -143,6 +184,106 @@ def database_info():
     return backend, bool(os.environ.get('DYNO')) and backend == 'sqlite'
 
 
+def _request_hostname():
+    """(hostname, port) the browser used for this request, or (None, None)."""
+    if not has_request_context():
+        return None, None
+    try:
+        parts = urlsplit('//' + request.host)
+        return parts.hostname, parts.port
+    except ValueError:
+        return None, None
+
+
+def is_local_only_host(hostname):
+    """True for an address that only reaches this computer (localhost,
+    127.x, ::1): links and QR codes built from it don't work on phones or TVs."""
+    if not hostname:
+        return False
+    hostname = hostname.strip('[]').lower()
+    if hostname == 'localhost' or hostname.endswith('.localhost'):
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def lan_address():
+    """This computer's address on the local network (the one other devices
+    use), or None. Connecting a UDP socket sends nothing; it only picks the route."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(('10.255.255.255', 1))
+            address = s.getsockname()[0]
+    except OSError:
+        return None
+    return None if not address or address.startswith(('127.', '0.')) else address
+
+
+def local_address_note():
+    """A note when this page was opened at localhost / 127.0.0.1, else None."""
+    hostname, port = _request_hostname()
+    if not is_local_only_host(hostname):
+        return None
+    lan = lan_address()
+    there = f'http://{lan}:{port}' if lan and port else (f'http://{lan}' if lan
+                                                          else "this laptop's network address")
+    return (f'This page is open at {request.host}, an address that only works on this computer. '
+            'The registration link, its QR code and the TV addresses the app shows are built '
+            f'from the address you use: open the admin pages at {there} instead, so phones, '
+            'iPads and TVs on the same Wi-Fi can reach them (the server must be started with '
+            '--host 0.0.0.0 or -b 0.0.0.0:PORT, see the README)')
+
+
+def _dev_server():
+    """True when this request is served by the Flask/Werkzeug development
+    server (`flask run`, `python run.py`): real-time works there (threading
+    mode with WebSockets), it just isn't meant for a long event."""
+    if not has_request_context():
+        return False
+    return str(request.environ.get('SERVER_SOFTWARE', '')).startswith('Werkzeug')
+
+
+def end_stale_controllers():
+    """Turn controller sockets whose login has ended into viewers and tell
+    their pages (presence.end_live_sockets). Mirrors auth.session_admin(),
+    which refuses such a socket's next event: the user was deleted or
+    deactivated, the session was logged out, or the password changed since
+    the socket connected. A safety net for Health's counts when nothing
+    pushed the logout to the socket. Returns the sids ended. Never raises."""
+    try:
+        from app.blueprints.auth import _is_revoked, password_fingerprint
+        from app.models import Admin
+        entries = [e for e in presence.connections()
+                   if e.get('base_kind') == 'controller' and e.get('admin_id') is not None]
+        if not entries:
+            return []
+        ids = {e['admin_id'] for e in entries if isinstance(e['admin_id'], int)}
+        # Fresh rows, never possibly stale copies from the identity map
+        admins = ({a.id: a for a in Admin.query.populate_existing().filter(Admin.id.in_(ids))}
+                  if ids else {})
+        stale = []
+        for entry in entries:
+            admin_user = admins.get(entry['admin_id'])
+            if (admin_user is None or not admin_user.is_active
+                    or _is_revoked(entry.get('login_id'))
+                    or (entry.get('admin_fp')
+                        and entry['admin_fp'] != password_fingerprint(admin_user))):
+                stale.append(entry['sid'])
+        if not stale:
+            return []
+        logger.info('Ending %d socket(s) whose login has ended', len(stale))
+        return presence.end_live_sockets(sids=stale)
+    except Exception:  # noqa: BLE001 - the counts just stay as they are
+        logger.exception("Could not check the controllers' logins")
+        try:
+            db.session.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return []
+
+
 def _stuck_on_countdown(state, now):
     """The display still says 'countdown' well after the clock started:
     no TV reported the end of the 3-2-1 (none was online, or it reloaded)."""
@@ -160,11 +301,19 @@ def build_health():
     now = utc_now()
     now_ts = time.time()
     warnings = []
+    page_notes = []  # shown on the page; they never change the status
     async_mode = getattr(socketio, 'async_mode', None)
-    realtime_ok = not (async_mode == 'threading' and not current_app.debug)
+    dev_server = _dev_server()
+    realtime_ok = not (async_mode == 'threading' and not current_app.debug and not dev_server)
     db_ok, db_latency_ms = db_check()
     db_backend, db_ephemeral = database_info()
     on_heroku = bool(os.environ.get('DYNO'))
+    if db_ok:
+        # Before counting: an iPad whose login has ended is not a controller
+        end_stale_controllers()
+    local_note = local_address_note()
+    if local_note:
+        page_notes.append(local_note)
 
     server = {
         'async_mode': async_mode,
@@ -176,6 +325,8 @@ def build_health():
         'db_backend': db_backend,
         'db_ephemeral': db_ephemeral,
         'version': app_version(),
+        'dev_server': dev_server,
+        'local_address': bool(local_note),
         'connections': presence.counts(),
     }
     if not db_ok:
@@ -189,7 +340,13 @@ def build_health():
                         'Set it with heroku config:set SECRET_KEY=...')
     if not realtime_ok:
         # Monitors then fall back to slow HTTP long-polling (see _detect_async_mode)
-        warnings.append('Real-time is running in fallback (threading) mode')
+        warnings.append('Real-time is running in fallback (threading) mode: TVs and iPads update '
+                        'slowly or not at all. Restart the server with '
+                        f'{GUNICORN_COMMAND} (as in the Procfile, see the README)')
+    elif dev_server and not current_app.debug:
+        warnings.append('Running on the Flask development server (flask run): fine for a '
+                        'rehearsal, but for the event start the server with '
+                        f'{GUNICORN_COMMAND} (see the README)')
 
     live_tvs = presence.live_tvs()
     live_codes = {tv['tv_code'] for tv in live_tvs if tv.get('tv_code')}
@@ -239,6 +396,7 @@ def build_health():
             # tournament_id -> (unfinished matches, real results,
             #                   unfinished group-stage matches, playoff matches with a team)
             progress = {}
+            last_result = {}  # tournament_id -> unix time its last match was decided
             if ids:
                 unfinished = db.func.sum(db.case((Match.is_completed.is_(False), 1), else_=0))
                 played = db.func.sum(db.case((db.and_(Match.is_completed.is_(True),
@@ -249,11 +407,14 @@ def build_health():
                 seeded = db.func.sum(db.case((db.and_(Match.round_number >= PLAYOFF_ROUND,
                                                       db.or_(Match.team1_id.isnot(None),
                                                              Match.team2_id.isnot(None))), 1), else_=0))
-                for tid, open_count, played_count, open_group_count, seeded_count in (
-                        db.session.query(Match.tournament_id, unfinished, played, open_group, seeded)
+                for tid, open_count, played_count, open_group_count, seeded_count, decided in (
+                        db.session.query(Match.tournament_id, unfinished, played, open_group, seeded,
+                                         db.func.max(Match.completed_at))
                         .filter(Match.tournament_id.in_(ids)).group_by(Match.tournament_id)):
                     progress[tid] = (int(open_count or 0), int(played_count or 0),
                                      int(open_group_count or 0), int(seeded_count or 0))
+                    if decided is not None:
+                        last_result[tid] = as_utc(decided).timestamp()
                 for m in (Match.query.options(joinedload(Match.team1), joinedload(Match.team2))
                           .filter(Match.tournament_id.in_(ids), Match.is_current.is_(True))
                           .order_by(Match.id)):
@@ -341,6 +502,12 @@ def build_health():
                         message = _disconnected_text(t.name, disconnected[t.id])
                         # Another screen of it is up: worth knowing, not an alarm
                         (notes if real_tvs else amber).append(message)
+                # This server's own record of activity is lost at a restart:
+                # the last result in the database still says when it was busy
+                seen = max((ts for ts in (last, last_result.get(t.id)) if ts), default=None)
+                mode = state.mode if state else 'waiting'
+                # A finished tournament's TVs crown its champion by themselves
+                shows = 'champion' if phase == 'finished' and mode in CHAMPION_MODES else mode
                 if phase == 'finished':
                     status = 'done'
                 elif phase == 'not_started':
@@ -361,13 +528,14 @@ def build_health():
                         'round_label': round_title(t, match.round_number, rounds.get(t.id, [])),
                     } if match else None,
                     'display': {
-                        'mode': state.mode if state else 'waiting',
+                        'mode': mode,
+                        'shows': shows,
                         'theme': (state.theme if state else None) or 'dark-orange',
                     },
                     'clock': _clock(state, now),
                     'monitors': [_tv_entry(tv) for tv in tvs],
                     'controllers': n_controllers,
-                    'last_activity_age_s': int(max(0, now_ts - last)) if last else None,
+                    'last_activity_age_s': int(max(0, now_ts - seen)) if seen else None,
                     'warnings': red + amber,
                     'notes': notes,
                     'phase': phase,
@@ -434,4 +602,5 @@ def build_health():
         'other_tvs': sorted(other, key=lambda e: e.get('tv_code') or ''),
         'recent_audit': recent_audit,
         'warnings': warnings,
+        'notes': page_notes,
     }
