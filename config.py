@@ -50,6 +50,10 @@ class Config:
     SECRET_KEY_FROM_ENV = bool(os.environ.get('SECRET_KEY'))
     SQLALCHEMY_DATABASE_URI = get_database_url()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    # Test each pooled connection before use: after a Postgres restart or
+    # failover (Heroku maintenance) the pool holds dead connections, and the
+    # first score tap or page on each of them would fail instead of reconnecting
+    SQLALCHEMY_ENGINE_OPTIONS = {'pool_pre_ping': True}
     # Run the Alembic migrations (migrations/) to the latest revision at
     # startup. Only the test suite turns this off (it builds its throwaway
     # databases with create_all() instead, see app._prepare_schema).

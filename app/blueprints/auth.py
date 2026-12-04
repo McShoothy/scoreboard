@@ -11,6 +11,8 @@ import secrets
 import threading
 import time
 
+from sqlalchemy.exc import InterfaceError, OperationalError, TimeoutError as PoolTimeoutError
+
 from app import db, socketio
 from app.models import Admin, TVSession
 
@@ -22,7 +24,16 @@ AUTH_ERROR = 'You are logged out. Reload the page and log in again.'
 
 # Everything a login puts in the session; logout and a revoked session drop all of it
 ADMIN_SESSION_KEYS = ('admin_id', 'admin_username', 'admin_fp', 'login_id',
-                      'tv_code', 'tv_codes', 'control_all_tvs')
+                      'tv_code', 'tv_codes', 'control_all_tvs', 'socket_since')
+
+# The database can't be reached (down, restarting, locked, pool exhausted).
+# Such a session is NOT logged out: whether it is valid is simply unknown.
+DB_UNAVAILABLE_ERRORS = (OperationalError, InterfaceError, PoolTimeoutError)
+
+# Admin-only endpoints that still answer, from the signed session cookie
+# alone, while the database is unreachable: the Health page must be able to
+# say "Database FAILING" instead of losing its connection.
+WORKS_WITHOUT_DATABASE = frozenset({'api.event_health'})
 
 
 # ==================== Session validity ====================
@@ -38,10 +49,15 @@ ADMIN_SESSION_KEYS = ('admin_id', 'admin_username', 'admin_fp', 'login_id',
 #   of that browser (Flask-SocketIO gives each socket its own copy of the
 #   session, taken when it connected). Kept in memory: after a restart those
 #   sockets reconnect with the browser's current, logged-out cookie anyway.
+# - changing your OWN password keeps this browser logged in: its cookie gets
+#   the new fingerprint, and the sockets this browser had open at that moment
+#   (their session copies still hold the old one) are re-bound to it through
+#   their login id. A socket opened later, or any other device, is not.
 
 _revoked_lock = threading.Lock()
 _revoked_logins = {}  # login_id -> True, oldest first (bounded)
 _REVOKED_MAX = 5000
+_rebound_logins = {}  # login_id -> (new fingerprint, monotonic time of the change)
 
 
 def password_fingerprint(admin_user):
@@ -59,8 +75,32 @@ def begin_admin_session(admin_user):
 
 
 def refresh_admin_session(admin_user):
-    """Keep this session logged in after its own user's password changed."""
-    session['admin_fp'] = password_fingerprint(admin_user)
+    """Keep this session logged in after its own user's password changed,
+    including the sockets this browser has open right now (an iPad tab next
+    to the Users tab): see _rebound_fingerprint."""
+    fingerprint = password_fingerprint(admin_user)
+    session['admin_fp'] = fingerprint
+    login_id = session.get('login_id')
+    if login_id:
+        with _revoked_lock:
+            _rebound_logins.pop(login_id, None)
+            _rebound_logins[login_id] = (fingerprint, time.monotonic())
+            while len(_rebound_logins) > _REVOKED_MAX:
+                _rebound_logins.pop(next(iter(_rebound_logins)))
+
+
+def _rebound_fingerprint(login_id, socket_since):
+    """The fingerprint this login re-bound itself to by changing its own
+    password, if this is one of its sockets that was already open then (its
+    session copy holds `socket_since`, see app._check_socket_session).
+    A plain HTTP cookie with the old fingerprint is a copy: never re-bound."""
+    if not login_id or not isinstance(socket_since, (int, float)):
+        return None
+    with _revoked_lock:
+        entry = _rebound_logins.get(login_id)
+    if entry and socket_since <= entry[1]:
+        return entry[0]
+    return None
 
 
 def end_admin_session():
@@ -86,6 +126,7 @@ def reset_auth_state():
     """A new app instance starts with no revoked logins and no lockouts."""
     with _revoked_lock:
         _revoked_logins.clear()
+        _rebound_logins.clear()
     login_limiter.reset()
 
 
@@ -94,7 +135,11 @@ def session_admin():
 
     A stale session (user deleted or deactivated, password changed, logged
     out) is cleared on the spot, so any later `'admin_id' in session` check
-    in the same request or socket sees it as logged out too."""
+    in the same request or socket sees it as logged out too.
+
+    When the database can't be reached this raises one of
+    DB_UNAVAILABLE_ERRORS (once per request; later calls re-raise it at once)
+    and leaves the session alone: the device is not logged out by an outage."""
     admin_id = session.get('admin_id')
     if admin_id is None:
         return None
@@ -102,9 +147,23 @@ def session_admin():
     checked = getattr(request, '_session_admin', None)
     if checked is not None and checked[0] == (admin_id, session.get('admin_fp')):
         return checked[1]
+    failed = getattr(request, '_session_admin_db_error', None)
+    if failed is not None:
+        raise failed
     # Always one fresh query (never a possibly stale copy from the identity map)
-    admin_user = (Admin.query.populate_existing().filter_by(id=admin_id).first()
-                  if isinstance(admin_id, int) and not isinstance(admin_id, bool) else None)
+    try:
+        admin_user = (Admin.query.populate_existing().filter_by(id=admin_id).first()
+                      if isinstance(admin_id, int) and not isinstance(admin_id, bool) else None)
+    except DB_UNAVAILABLE_ERRORS as exc:
+        try:
+            db.session.rollback()
+        except Exception:  # noqa: BLE001 - the connection is gone anyway
+            pass
+        from app import _short_error
+        logger.warning('Could not check the login of admin #%s: the database is unreachable (%s)',
+                       admin_id, _short_error(exc))
+        request._session_admin_db_error = exc
+        raise
     reason = None
     if admin_user is None:
         reason = 'user no longer exists'
@@ -118,7 +177,12 @@ def session_admin():
             # Logged in before sessions carried a fingerprint: bind it now
             session['admin_fp'] = fingerprint
         elif session['admin_fp'] != fingerprint:
-            reason = 'password changed'
+            if _rebound_fingerprint(session.get('login_id'),
+                                    session.get('socket_since')) == fingerprint:
+                # This browser changed its own password while this socket was open
+                session['admin_fp'] = fingerprint
+            else:
+                reason = 'password changed'
     if reason:
         logger.info('Session of admin #%s ended: %s', admin_id, reason)
         for key in ADMIN_SESSION_KEYS:
@@ -168,11 +232,30 @@ def get_current_admin():
     return session_admin()
 
 
+def _signed_session_is_admin():
+    """Without the database: does the signed session cookie say it is a
+    logged-in admin that was not logged out here? (A deleted user or a changed
+    password can't be checked until the database is back.)"""
+    admin_id = session.get('admin_id')
+    return (isinstance(admin_id, int) and not isinstance(admin_id, bool)
+            and bool(session.get('admin_fp')) and not _is_revoked(session.get('login_id')))
+
+
 def api_login_required(f):
-    """Decorator for API endpoints that return JSON error instead of redirect."""
+    """Decorator for API endpoints that return JSON error instead of redirect.
+
+    An endpoint in WORKS_WITHOUT_DATABASE still runs for a signed-in session
+    while the database is unreachable; any other one fails (503, see the
+    error handlers in app/__init__.py)."""
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if session_admin() is None:
+        try:
+            admin_user = session_admin()
+        except DB_UNAVAILABLE_ERRORS:
+            if request.endpoint in WORKS_WITHOUT_DATABASE and _signed_session_is_admin():
+                return f(*args, **kwargs)
+            raise
+        if admin_user is None:
             return auth_error_response()
         return f(*args, **kwargs)
     return decorated_function
