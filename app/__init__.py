@@ -525,7 +525,7 @@ def _register_cli(app):
 
         Works without the event server running, e.g. after a lost password:
         flask --app run set-admin-password admin
-        (Heroku: heroku run flask --app run set-admin-password admin)
+        (Heroku, keep the quotes: heroku run "flask --app run set-admin-password admin")
         Every browser and iPad logged in as that user is logged out.
         """
         from app.models import Admin

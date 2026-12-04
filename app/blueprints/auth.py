@@ -113,6 +113,9 @@ def end_admin_session():
                 _revoked_logins.pop(next(iter(_revoked_logins)))
     for key in ADMIN_SESSION_KEYS:
         session.pop(key, None)
+    if login_id:
+        from app import presence
+        presence.end_live_sockets(login_id=login_id)
 
 
 def _is_revoked(login_id):

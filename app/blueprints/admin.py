@@ -23,7 +23,7 @@ from app.realtime import (
     emit_score_update, emit_match_complete, emit_current_match_changed, emit_bracket_update,
     emit_display_update,
 )
-from app import audit
+from app import audit, presence
 
 logger = logging.getLogger(__name__)
 
@@ -1085,6 +1085,8 @@ def delete_user(user_id):
                           'tournaments_unowned': [t.id for t in owned]})
     db.session.delete(admin_user)
     db.session.commit()
+    # Open iPads of that user show "Logged out" now, not at their next tap
+    presence.end_live_sockets(admin_id=user_id)
     note = f' and their {len(tokens)} API token{"s" if len(tokens) != 1 else ""}' if tokens else ''
     flash(f'Admin {username}{note} deleted. Anyone logged in as {username} is logged out.', 'success')
     return redirect(url_for('admin.manage_users'))
@@ -1103,6 +1105,10 @@ def change_user_password(user_id):
     audit.record('user.password', f'Password changed for admin user "{admin_user.username}"',
                  details={'user_id': admin_user.id, 'username': admin_user.username})
     db.session.commit()
+    # Every open socket of that user, this browser's too: a socket keeps its
+    # own copy of the old session, so it would only fail at its next tap. The
+    # iPad's "Logged out" bar reloads the page, which picks up the new cookie.
+    presence.end_live_sockets(admin_id=user_id)
     if admin_user.id == session.get('admin_id'):
         from app.blueprints.auth import refresh_admin_session
         refresh_admin_session(admin_user)  # this browser stays logged in

@@ -205,7 +205,8 @@ class TestFinishedTournament:
         card = _card(_health(authenticated_client), tid)
         assert card['phase'] == 'finished'
         assert card['display']['shows'] == shows
-        assert card['display']['mode'] == (mode or 'waiting')
+        # finishing puts the screens on the champion (mode 'winner') by itself
+        assert card['display']['mode'] == (mode or 'winner')
 
     def test_a_running_tournament_shows_its_mode(self, app, authenticated_client):
         with app.app_context():

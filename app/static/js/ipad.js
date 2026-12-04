@@ -1396,7 +1396,8 @@
         }, CONFIRM_SLOW_MS);
         apiFetch('/api/match/' + sent.match_id + '/complete', {
             method: 'POST',
-            body: { winner_id: sent.winner_id },
+            // A stale iPad must not decide a match that is no longer live
+            body: { winner_id: sent.winner_id, require_current: true },
         }).then(res => {
             if (token !== confirmToken) return;
             confirmBusy = false;
