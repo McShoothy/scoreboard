@@ -249,10 +249,15 @@ def _score_refused(refused):
 def _complete(match, winner_id):
     """Record the result like every other path (advance, byes, next current
     match; the live match's clock keeps running when this is some other
-    match) and tell the screens. A withdrawn team can't win. When this
+    match) and tell the screens. A withdrawn team can't win, and a group
+    match left out at playoff seeding can't get a result. When this
     finishes the tournament the screens switch to the champion.
     Returns (next_current, None) or (None, error response)."""
     from app.blueprints.api import _withdrawn_winner_error
+    from app.brackets import left_out_reason
+    left_out = left_out_reason(match)
+    if left_out:
+        return None, (jsonify({'error': left_out, 'code': 'left_out'}), 400)
     withdrawn_error = _withdrawn_winner_error(match, winner_id)
     if withdrawn_error:
         return None, (jsonify({'error': withdrawn_error, 'code': 'withdrawn'}), 400)

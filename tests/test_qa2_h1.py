@@ -625,6 +625,26 @@ class TestPlayoffSeeding:
         with app.app_context():
             assert current(tid).id == semi_id
 
+    def test_left_out_group_match_gets_no_result(self, app, authenticated_client, api_token):
+        # The match page (no require_current) and the external API can't
+        # record a result that would change the group standings afterwards
+        with app.app_context():
+            tid, _ = make('round_robin_playoffs', 4)
+            for _ in range(4):
+                play_current(tid)
+        authenticated_client.post(f'/admin/tournaments/{tid}/advance-to-playoffs',
+                                  data={'force': '1', 'confirm_tie': '1'})
+        with app.app_context():
+            left = Match.query.filter_by(tournament_id=tid, match_type='group', is_completed=False).first()
+            left_id, winner = left.id, left.team1_id
+        r = authenticated_client.post(f'/api/match/{left_id}/complete', json={'winner_id': winner})
+        assert r.status_code == 400 and r.get_json()['code'] == 'left_out'
+        r = app.test_client().post(f'/ext/v1/match/{left_id}/complete', json={'winner_id': winner},
+                                   headers={'Authorization': f'Bearer {api_token}'})
+        assert r.status_code == 400 and r.get_json()['code'] == 'left_out'
+        with app.app_context():
+            assert not db.session.get(Match, left_id).is_completed
+
     def test_cut_tie_text_names_every_place(self, app):
         class T:
             def __init__(self, name):

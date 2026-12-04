@@ -93,7 +93,8 @@ def complete_match(match_id):
     {code: 'not_current'} and nothing is saved, so a stale iPad can't finish
     a match another device has moved away from. The match list and other
     callers leave it out and may record a result for any unfinished match.
-    A withdrawn team can't be the winner (400)."""
+    A withdrawn team can't be the winner, and a group match left out at
+    playoff seeding can't get a result (400; the admin editor still can)."""
     match = db.get_or_404(Match, match_id)
     data = json_body()
     require_current = data.get('require_current') is True
@@ -112,6 +113,9 @@ def complete_match(match_id):
                                      '(another device picked another match). Reload.'}), 409)
     if require_current and not match.is_current:
         return not_current
+    left_out = left_out_reason(match)
+    if left_out:
+        return jsonify({'error': left_out, 'code': 'left_out'}), 400
     withdrawn_error = _withdrawn_winner_error(match, winner_id)
     if withdrawn_error:
         return jsonify({'error': withdrawn_error, 'code': 'withdrawn'}), 400
@@ -172,7 +176,7 @@ def set_current_match(match_id):
 
     # Fetched (or created and committed) before anything changes
     state = DisplayState.for_tournament(match.tournament_id)
-    previous =Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).first()
+    previous = Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).first()
     Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).update({'is_current': False})
     match.is_current = True
     switched = previous is None or previous.id != match.id
