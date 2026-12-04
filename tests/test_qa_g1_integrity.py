@@ -279,8 +279,9 @@ class TestWinnerPending:
         sock = ipad(app, authenticated_client)
         assert sock.emit('start_countdown', {'tournament_id': tid, 'timer_duration': 1},
                          callback=True)['ok']
+        # The next match's clock runs: the undo must be forced (C14)
         r = authenticated_client.post(f'/api/tournament/{tid}/undo-last',
-                                      json={'match_id': first_id, 'winner_id': winner})
+                                      json={'match_id': first_id, 'winner_id': winner, 'force': True})
         assert r.status_code == 200
         with app.app_context():
             # Even if the old clock had run out, there is none any more
@@ -623,7 +624,7 @@ class TestStandingsAndPlayoffs:
             pytest.skip('this random schedule produced no tie at the cut')
         r = authenticated_client.post(f'/admin/tournaments/{tid}/advance-to-playoffs',
                                       follow_redirects=True)
-        assert '4th place is tied' in r.get_data(as_text=True)
+        assert 'place are tied' in r.get_data(as_text=True)
         r = authenticated_client.post(f'/admin/tournaments/{tid}/advance-to-playoffs',
                                       data={'confirm_tie': '1'})
         with app.app_context():

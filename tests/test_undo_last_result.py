@@ -366,7 +366,11 @@ class TestLastResultApi:
         tv = socketio.test_client(app)
         other_ipad = socketio.test_client(app, flask_test_client=authenticated_client)
         tv.get_received()
+        # The next match's clock runs: refused unless forced (C14)
         r = authenticated_client.post(f'/api/tournament/{tid}/undo-last', json={'match_id': mid})
+        assert r.status_code == 409 and r.get_json()['code'] == 'next_match_started'
+        r = authenticated_client.post(f'/api/tournament/{tid}/undo-last',
+                                      json={'match_id': mid, 'force': True})
         assert r.status_code == 200, r.get_json()
         with app.app_context():
             m = db.session.get(Match, mid)

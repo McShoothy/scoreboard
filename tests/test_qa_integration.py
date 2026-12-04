@@ -302,7 +302,7 @@ class TestFinishSwiss:
         with app.app_context():
             t = db.session.get(Tournament, tid)
             assert (t.status, t.current_phase) == ('completed', 'completed')
-            assert DisplayState.for_tournament(tid).mode == 'waiting'
+            assert DisplayState.for_tournament(tid).mode == 'winner'  # the champion screen (C12)
             assert AuditLog.query.filter_by(action='tournament.finish', tournament_id=tid).count() == 1
         events = screen.get_received()
         names = [e['name'] for e in events]

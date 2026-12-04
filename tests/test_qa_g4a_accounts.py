@@ -174,7 +174,8 @@ class TestAuthFailuresAreVisible:
         sio = socketio.test_client(app, flask_test_client=client)
         ack = sio.emit('refresh_display', {}, callback=True)
         assert ack == {'ok': False, 'code': 'auth', 'error': auth_module.AUTH_ERROR}
-        received = sio.get_received()
+        # (server_info, the code version, is sent to every page on connect)
+        received = [m for m in sio.get_received() if m['name'] != 'server_info']
         assert [m['name'] for m in received] == ['auth_required']
         assert received[0]['args'][0]['error'] == auth_module.AUTH_ERROR
         sio.disconnect()
