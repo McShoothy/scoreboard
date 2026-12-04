@@ -410,10 +410,11 @@ def advance_to_playoffs(tournament_id):
               'Finish them first (or confirm seeding without them on the tournament page).', 'error')
         return back
 
+    from app.brackets import cut_tie_text
     tied = playoff_cut_tie(calculate_standings(tournament_id))
     tied_names = [e['team'].name if e['team'] else '?' for e in tied]
     if tied and request.form.get('confirm_tie') != '1':
-        flash(f'4th place is tied: {", ".join(tied_names)} have the same wins, +/- and points. '
+        flash(f'{cut_tie_text(tied)} (same wins, +/- and points). '
               'Play a tiebreaker or correct a group result first, or confirm seeding in the '
               'order shown on the tournament page.', 'error')
         return back
@@ -467,11 +468,17 @@ def swiss_next_round(tournament_id):
         return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
 
     was_finished = tournament.status == 'completed' or tournament.current_phase == 'completed'
+    state = DisplayState.for_tournament(tournament_id)  # (created and committed) before any change
+    display_before = audit.display_snapshot(state)
     ok, message = create_next_swiss_round(tournament_id, commit=False)
     if ok and was_finished:
-        # It had been finished: another round means it goes on
+        # It had been finished: another round means it goes on, and the
+        # screens leave the champion screen for the next match
         tournament.status = 'in_progress'
         tournament.current_phase = 'group'
+        if state.mode == 'winner':
+            state.mode = 'waiting'
+            state.winner_team_id = None
         message += ' (the tournament is running again)'
     flash(message, 'success' if ok else 'error')
     if ok:
@@ -479,11 +486,16 @@ def swiss_next_round(tournament_id):
             .filter(Match.tournament_id == tournament_id).scalar()
         audit.record('swiss.next_round', message, tournament_id=tournament_id,
                      details={'round': new_round})
+        display_changed = audit.display_snapshot(state) != display_before
+        if display_changed:
+            audit.record_display_change(state, display_before)
         db.session.commit()  # the new round and its audit entry together
         emit_bracket_update(tournament_id)
         current = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
         if current:
             emit_current_match_changed(current)
+        if display_changed:
+            emit_display_update(state)
     return redirect(url_for('admin.view_tournament', tournament_id=tournament_id))
 
 
@@ -514,32 +526,41 @@ def finish_tournament(tournament_id):
               'Finish this round first, then finish the tournament.', 'error')
         return back
 
+    from app.brackets import show_champion_screen
     state = DisplayState.for_tournament(tournament_id)
     display_before = audit.display_snapshot(state)
     tournament.status = 'completed'
     tournament.current_phase = 'completed'
     Match.query.filter_by(tournament_id=tournament_id, is_current=True).update({'is_current': False})
-    # The screens go to the end screen (champion and final standings)
-    state.mode = 'waiting'
-    state.clear_timer()
-    state.match_id = None
+    # The screens go to the champion screen (champion, or a shared first
+    # place, and the final standings)
+    show_champion_screen(tournament_id)
     rounds = max(m.round_number for m in matches)
     from app.tournament_state import outcome
     db.session.flush()
     result = outcome(tournament)
     champion = result.get('champion')
+    shared = [t['name'] for t in (result.get('tied') or []) if t]
     audit.record('tournament.finish',
                  f'Tournament "{tournament.name}" finished after round {rounds}'
-                 + (f': champion {champion["name"]}' if champion else ''),
+                 + (f': champion {champion["name"]}' if champion else '')
+                 + (f': shared first place ({", ".join(shared)})' if shared and not champion else ''),
                  tournament_id=tournament_id,
-                 details={'rounds': rounds, 'champion_id': champion['id'] if champion else None})
+                 details={'rounds': rounds, 'champion_id': champion['id'] if champion else None,
+                          'tied_for_first': shared})
     audit.record_display_change(state, display_before)
     db.session.commit()
     emit_bracket_update(tournament_id)
     emit_display_update(state)
-    flash(f'"{tournament.name}" is finished. '
-          + (f'Champion: {champion["name"]}. ' if champion else (result.get('message') or '') + ' ')
-          + 'The TVs show the final standings.', 'success')
+    if champion:
+        detail = f'Champion: {champion["name"]}. The TVs show the champion and the final standings.'
+    elif shared:
+        detail = (f'Shared first place: {", ".join(shared)}. The TVs show the final standings '
+                  '("Tied for 1st"). To decide it, play the tiebreak as a friendly and announce the '
+                  'winner with Message on the iPad.')
+    else:
+        detail = (result.get('message') or '') + ' The TVs show the final standings.'
+    flash(f'"{tournament.name}" is finished. {detail}', 'success')
     return back
 
 
@@ -623,6 +644,7 @@ def edit_match(match_id):
     label = match_label(match)
     # Fetched (or created and committed) before anything changes
     state = DisplayState.for_tournament(match.tournament_id)
+    display_before = audit.display_snapshot(state)
     current_before = _current_snapshot(match.tournament_id)
 
     def refuse(message):
@@ -697,6 +719,10 @@ def edit_match(match_id):
     elif action == 'set_current':
         if match.is_completed or not (match.team1_id and match.team2_id):
             return refuse('the live match needs two teams and must not be finished.')
+        from app.brackets import left_out_reason
+        left_out = left_out_reason(match)
+        if left_out:
+            return refuse(left_out)
         Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).update({'is_current': False})
         match.is_current = True
 
@@ -713,22 +739,29 @@ def edit_match(match_id):
         state.match_id = current_after[0] if current_after else None
         clock_stopped = True
     _audit_match_edit(match, action, before)
+    # The tournament finished (champion screen) or was reopened by this edit
+    display_changed = audit.display_snapshot(state) != display_before
+    if display_changed:
+        audit.record_display_change(state, display_before)
     db.session.commit()
 
     # Tell the monitors and iPads (the edit may also have changed who plays
-    # the live match, e.g. a corrected earlier result)
-    if action == 'mark_complete' and (is_live or current_before is None):
+    # the live match, e.g. a corrected earlier result). Only a NEW result of
+    # the live match (or, with nothing live, of an unfinished match) is
+    # announced as a match winner.
+    if action == 'mark_complete' and not was_completed and (is_live or current_before is None):
         emit_match_complete(match, next_current, source='admin')
     else:
-        # A correction of another match: the monitors must not stop the live
-        # match's clock or show a winner screen over it (they act on any
-        # match_complete), so only the bracket and scores are refreshed
-        emit_score_update(match, source='admin')
+        # A correction of a finished result, or a result of another match:
+        # the monitors must not stop the live match's clock or show a winner
+        # screen (they act on any match_complete), so only the bracket and
+        # scores are refreshed (C15: correction=true, never announced)
+        emit_score_update(match, source='admin', **({'correction': True} if was_completed else {}))
         emit_bracket_update(match.tournament_id)
     current = Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).first()
     if current:
         emit_current_match_changed(current)
-    if clock_stopped:
+    if clock_stopped or display_changed:
         emit_display_update(state)
 
     label = match_label(match)
@@ -778,22 +811,25 @@ def withdraw_team(tournament_id, team_id):
         return back
 
     state = DisplayState.for_tournament(tournament_id)
+    display_before = audit.display_snapshot(state)
     current_before = _current_snapshot(tournament_id)
     audit.record('team.withdraw', f'Team "{team.name}" withdrawn: its remaining matches are forfeited',
                  tournament_id=tournament_id, details={'team_id': team.id, 'name': team.name})
     db.session.flush()
     forfeited = forfeit_withdrawn(tournament_id)
     next_current = set_next_current_match(tournament_id)
-    mark_finished_if_done(tournament_id)
+    finished = mark_finished_if_done(tournament_id)  # then the screens show the champion
     db.session.flush()
     current_after = _current_snapshot(tournament_id)
     live_forfeited = current_before is not None and any(m.id == current_before[0] for m in forfeited)
-    display_changed = False
-    if live_forfeited:
+    display_changed = finished
+    if live_forfeited and not finished:
         # Like a normal result: the screens go back to "next match"
         state.mode = 'waiting'
         state.match_id = current_after[0] if current_after else None
         display_changed = True
+    if display_changed:
+        audit.record_display_change(state, display_before)
     db.session.commit()
 
     # Only the live match's forfeit is announced as a result (monitors stop

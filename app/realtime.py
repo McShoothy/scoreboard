@@ -12,7 +12,38 @@ update for a match in its tournament that it is not currently showing.
 Each helper also stamps the tournament's last activity in app.presence (shown
 on the admin health page).
 """
+import hashlib
+import os
+
 from app import presence, socketio
+
+_server_version = []
+
+
+def server_version():
+    """What code this server runs, sent to every page on connect
+    ('server_info'): a page that saw another version before its reconnect
+    reloads itself. A hash of the app's code, templates and static files:
+    it changes exactly when the deployed code changes, also where there is
+    no .git (Heroku), and not when only a config var changes (so the screens
+    don't reload for a config release)."""
+    if not _server_version:
+        root = os.path.dirname(os.path.abspath(__file__))
+        digest = hashlib.sha1()
+        for folder, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if d != '__pycache__')
+            for name in sorted(files):
+                if not name.endswith(('.py', '.js', '.css', '.html')):
+                    continue
+                path = os.path.join(folder, name)
+                digest.update(os.path.relpath(path, root).encode())
+                try:
+                    with open(path, 'rb') as f:
+                        digest.update(f.read())
+                except OSError:
+                    pass
+        _server_version.append(digest.hexdigest()[:12])
+    return _server_version[0]
 
 
 def _team(team):

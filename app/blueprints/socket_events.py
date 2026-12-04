@@ -10,7 +10,7 @@ from flask_socketio import emit, join_room, leave_room
 from app import db, presence, socketio
 from app.models import DisplayState, Match, Tournament, TVSession, as_utc, utc_now
 from app.blueprints.auth import socket_login_required
-from app.realtime import emit_display_update, emit_score_update
+from app.realtime import emit_display_update, emit_score_update, server_version
 from app import audit, scoring
 from app.utils import parse_id
 
@@ -19,12 +19,16 @@ logger = logging.getLogger(__name__)
 # The monitor shows 3-2-1-GO (about 4.3 s) before the match clock starts
 COUNTDOWN_LEAD_SECONDS = 4
 
+server_version()  # hashed at startup: the code this process really runs
+
 
 @socketio.on('connect')
 def handle_connect(auth=None):
     """Handle client connection: record it in the live connection registry
     (admin -> controller, anyone else -> viewer; a viewer becomes a tv only
-    when its page joins its TV room, see handle_join_tv)."""
+    when its page joins its TV room, see handle_join_tv), and tell the page
+    which code version the server runs ('server_info', to it only): a page
+    that saw another version before its reconnect reloads itself."""
     logger.debug('Client connected')
     try:
         if 'admin_id' in session:
@@ -34,6 +38,7 @@ def handle_connect(auth=None):
             presence.connected(request.sid, 'viewer')
     except Exception:  # noqa: BLE001 - presence must never refuse a connection
         logger.exception('Could not record socket connection')
+    emit('server_info', {'version': server_version()})
 
 
 @socketio.on('disconnect')
@@ -85,6 +90,11 @@ def handle_join_tournament(data):
     presence.joined_tournament(request.sid, parse_id(tournament_id),
                                page=page if isinstance(page, str) else None)
     emit('joined', {'room': room})
+    if page == 'ipad':
+        # A reloaded iPad gets the open "confirm the winner" prompt again
+        prompt = _open_winner_prompt(parse_id(tournament_id))
+        if prompt:
+            emit('winner_pending', prompt)
 
 
 def _tv_session():
@@ -153,14 +163,16 @@ def handle_start_countdown(data):
 @socketio.on('update_score')
 @socket_login_required
 def handle_score_update(data):
-    """Score change from the iPad: {match_id, team1_delta?, team2_delta?}
-    (or the legacy absolute {match_id, team1_score?, team2_score?}).
-    Returns an ack: {ok: true, match_id, team1_score, team2_score} or
+    """Score change from the iPad: {match_id, team_id, delta, tap_id?} or
+    {match_id, team1_delta?, team2_delta?, tap_id?} (or the legacy absolute
+    {match_id, team1_score?, team2_score?}).
+    Returns an ack: {ok: true, match_id, team1_score, team2_score} (plus
+    duplicate: true when that tap_id was already applied) or
     {ok: false, code, error} (see app/scoring.py)."""
     data = data if isinstance(data, dict) else {}
-    match, changed, refused = scoring.change_score(data.get('match_id'), data)
-    if refused:
-        return refused
+    match, changed, answer = scoring.change_score(data.get('match_id'), data)
+    if answer:
+        return answer
     if changed:
         emit_score_update(match)
     return scoring.ack(match)
@@ -213,13 +225,18 @@ def handle_winner_pending(data):
     if (t1, t2) in entry['sent']:
         return
     entry['sent'].add((t1, t2))
-    level = t1 == t2
-    if level:
+    if t1 == t2:
         entry['level'] = True
-        winner = None
-    else:
-        winner = match.team1 if t1 > t2 else match.team2
-    socketio.emit('winner_pending', {
+    socketio.emit('winner_pending', _prompt_payload(match, entry),
+                  room=f'tournament_{match.tournament_id}')
+
+
+def _prompt_payload(match, entry):
+    """The winner prompt for `match` from its scores in the database."""
+    t1, t2 = match.team1_score or 0, match.team2_score or 0
+    level = t1 == t2
+    winner = None if level else (match.team1 if t1 > t2 else match.team2)
+    return {
         'match_id': match.id,
         'tournament_id': match.tournament_id,
         'team1_score': t1,
@@ -227,7 +244,26 @@ def handle_winner_pending(data):
         'winner_id': winner.id if winner else None,
         'winner_name': winner.name if winner else None,
         'is_overtime': level or entry['level'],
-    }, room=f'tournament_{match.tournament_id}')
+    }
+
+
+def _open_winner_prompt(tournament_id):
+    """The winner prompt still open for the tournament's current match (one
+    was sent for the clock that is running now, and the match is still the
+    current, unfinished match), with today's scores; else None."""
+    if tournament_id is None:
+        return None
+    match = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
+    if not match or match.is_completed or not (match.team1_id and match.team2_id):
+        return None
+    entry = _winner_prompts.get(match.id)
+    if not entry or not entry['sent']:
+        return None
+    state = DisplayState.query.filter_by(tournament_id=tournament_id).first()
+    if not _clock_ran_out(state) or state.match_id not in (None, match.id) \
+            or as_utc(state.timer_started_at).isoformat() != entry['clock']:
+        return None
+    return _prompt_payload(match, entry)
 
 
 @socketio.on('controller_ping')

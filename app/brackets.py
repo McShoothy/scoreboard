@@ -208,7 +208,26 @@ class MatchAlreadyCompleted(Exception):
     """Another request finished this match first."""
 
 
-def complete_match_with_winner(match, winner_id, stop_clock=True):
+class MatchNotCurrent(Exception):
+    """The match is no longer the tournament's current match (another device
+    picked another match meanwhile)."""
+
+
+def left_out_reason(match):
+    """Why `match` can't be played any more although it is unfinished (a
+    group match left out when the playoffs were seeded), or None."""
+    if match is None or match.is_completed or match.match_type != 'group':
+        return None
+    from app.models import Tournament
+    tournament = db.session.get(Tournament, match.tournament_id)
+    if tournament and tournament.format == 'round_robin_playoffs' \
+            and tournament.current_phase in ('playoffs', 'completed'):
+        return ('This group match was left out when the playoffs were seeded, '
+                'so it is not played any more.')
+    return None
+
+
+def complete_match_with_winner(match, winner_id, stop_clock=True, require_current=False):
     """Finish a match: record the winner, route winner/loser onward, resolve
     resulting byes and pick the next current match. Does not commit.
 
@@ -224,19 +243,28 @@ def complete_match_with_winner(match, winner_id, stop_clock=True):
     be one of the match's teams (checked in the database, not on the copy
     loaded earlier), so a result can't be recorded for a team that a
     simultaneous undo just pulled out of this match.
+
+    require_current=True (the iPad's winner confirm) also requires the match
+    to still be the tournament's current match, else MatchNotCurrent.
     """
     db.session.flush()  # pending changes (e.g. an admin reopening the match) count
+    conditions = [Match.id == match.id, Match.is_completed == False,  # noqa: E712
+                  # The winner must still be in the match: an undo of the
+                  # previous result may have just pulled them back out
+                  db.or_(Match.team1_id == winner_id, Match.team2_id == winner_id)]
+    if require_current:
+        conditions.append(Match.is_current == True)  # noqa: E712
     claimed = db.session.execute(
-        db.update(Match)
-        .where(Match.id == match.id, Match.is_completed == False,  # noqa: E712
-               # The winner must still be in the match: an undo of the
-               # previous result may have just pulled them back out
-               db.or_(Match.team1_id == winner_id, Match.team2_id == winner_id))
+        db.update(Match).where(*conditions)
         .values(is_completed=True)
         .execution_options(synchronize_session=False)
     ).rowcount
     if claimed != 1:
         db.session.rollback()
+        if require_current:
+            fresh = db.session.get(Match, match.id)
+            if fresh is not None and not fresh.is_completed and not fresh.is_current:
+                raise MatchNotCurrent(match.id)
         raise MatchAlreadyCompleted(match.id)
     match.winner_id = winner_id
     match.is_completed = True
@@ -278,14 +306,48 @@ def tournament_is_finished(tournament_id):
 
 def mark_finished_if_done(tournament_id):
     """Set status/phase 'completed' when the last deciding match is done
-    (_reopen_tournament() undoes it when a result is undone)."""
+    (_reopen_tournament() undoes it when a result is undone), and put the
+    tournament's screens on the champion screen."""
     from app.models import Tournament
     tournament = db.session.get(Tournament, tournament_id)
     if tournament and tournament.status != 'completed' and tournament_is_finished(tournament_id):
         tournament.status = 'completed'
         tournament.current_phase = 'completed'
+        show_champion_screen(tournament_id)
         return True
     return False
+
+
+def _display_state(tournament_id):
+    """The tournament's DisplayState, created (not committed) if missing."""
+    from app.models import DisplayState
+    state = DisplayState.query.filter_by(tournament_id=tournament_id).first()
+    if state is None:
+        state = DisplayState(mode='waiting', tournament_id=tournament_id)
+        db.session.add(state)
+    return state
+
+
+def show_champion_screen(tournament_id):
+    """The tournament is over: its screens show the champion ('winner' mode
+    without a team: the TVs look the champion, or a tie for first, up from
+    the outcome). No clock, no live match. Does not commit or broadcast:
+    the caller sends display_update after its commit."""
+    state = _display_state(tournament_id)
+    state.mode = 'winner'
+    state.winner_team_id = None
+    state.match_id = None
+    state.clear_timer()
+    return state
+
+
+def _hide_champion_screen(tournament_id):
+    """An undo reopened the tournament: leave the champion screen."""
+    from app.models import DisplayState
+    state = DisplayState.query.filter_by(tournament_id=tournament_id).first()
+    if state is not None and state.mode == 'winner':
+        state.mode = 'scoreboard'
+        state.winner_team_id = None
 
 
 # ==================== Withdrawn teams ====================
@@ -500,6 +562,16 @@ def _undo_plan(match, allow_paired_swiss=False):
         # played. Reopening it would leave a one-team match that nothing
         # ever completes again, stalling the bracket.
         return 'This was a bye; there is no result to reset', plan
+    withdrawn = withdrawn_team_ids(match.tournament_id)
+    gone = [t for t in (match.team1_id, match.team2_id) if t in withdrawn]
+    if gone:
+        # Reopened, this match would go live again with a team that is out
+        # (and be forfeited again at the next result)
+        name = _team_label(gone[0])
+        forfeit = match.loser_id in withdrawn and _was_forfeited(match)
+        return ((f'This was a forfeit ({name} withdrew). ' if forfeit else f'{name} has withdrawn. ')
+                + f'To change it, reinstate {name} in Admin (Teams & check-in) first, then correct '
+                  'this result in the admin match editor.'), plan
     from app.models import Tournament
     tournament = db.session.get(Tournament, match.tournament_id)
     fmt = tournament.format if tournament else None
@@ -528,9 +600,12 @@ def _undo_plan(match, allow_paired_swiss=False):
 
 
 def _reopen_tournament(match):
-    """Undoing a result means the tournament isn't over (if it was marked so)."""
+    """Undoing a result means the tournament isn't over (if it was marked so):
+    its screens leave the champion screen too."""
     from app.models import Tournament
     tournament = db.session.get(Tournament, match.tournament_id)
+    if tournament and 'completed' in (tournament.status, tournament.current_phase):
+        _hide_champion_screen(tournament.id)
     if tournament and tournament.status == 'completed':
         tournament.status = 'in_progress'
     if tournament and tournament.current_phase == 'completed':
@@ -647,16 +722,33 @@ def undo_match_result(match, keep_scores=False, claim=False, allow_paired_swiss=
     return True, None
 
 
+def _was_forfeited(match):
+    """The match's current result is a forfeit (recorded by
+    forfeit_withdrawn, not undone or edited since)."""
+    from app.models import AuditLog
+    last = (AuditLog.query.filter(AuditLog.match_id == match.id,
+                                  AuditLog.action.in_(('match.forfeit', 'match.complete',
+                                                       'match.undo', 'match.reset')))
+            .order_by(AuditLog.id.desc()).first())
+    return last is not None and last.action == 'match.forfeit'
+
+
 def find_last_result(tournament_id):
     """The most recently completed real match of a tournament (two teams and
-    a winner; byes don't count), or None."""
-    return Match.query.filter(
+    a winner; byes don't count), or None. Matches of a withdrawn team are
+    skipped: their forfeits are not the operator's last result, and
+    reopening one would make the withdrawn team's match live again."""
+    query = Match.query.filter(
         Match.tournament_id == tournament_id,
         Match.is_completed == True,  # noqa: E712
         Match.winner_id.isnot(None),
         Match.team1_id.isnot(None),
         Match.team2_id.isnot(None),
-    ).order_by(
+    )
+    withdrawn = withdrawn_team_ids(tournament_id)
+    if withdrawn:
+        query = query.filter(Match.team1_id.notin_(withdrawn), Match.team2_id.notin_(withdrawn))
+    return query.order_by(
         Match.completed_at.is_(None),   # NULLs (older results) last
         Match.completed_at.desc(),
         Match.id.desc(),
@@ -891,6 +983,26 @@ def playoff_cut_tie(standings, spots=4):
     if standing_key(eligible[spots]) != key:
         return []
     return [e for e in eligible if standing_key(e) == key]
+
+
+def _ordinal(n):
+    suffix = 'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')
+    return f'{n}{suffix}'
+
+
+def cut_tie_text(tied, spots=4):
+    """'3rd–5th place are tied (A, B, C): the order shown decides seeds 3 and
+    4 and who goes out' for playoff_cut_tie()'s teams ('' when no tie)."""
+    if not tied:
+        return ''
+    positions = [e['position'] for e in tied]
+    first, last = min(positions), max(positions)
+    names = ', '.join(e['team'].name if e.get('team') else '?' for e in tied)
+    seeds = (f'seed {spots}' if first == spots
+             else f'seeds {first} and {spots}' if spots - first == 1
+             else f'seeds {first}–{spots}')
+    return (f'{_ordinal(first)}–{_ordinal(last)} place are tied ({names}): the order shown '
+            f'decides {seeds} and who goes out')
 
 
 def seed_playoffs(tournament_id):

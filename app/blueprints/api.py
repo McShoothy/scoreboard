@@ -9,8 +9,9 @@ from app import db, socketio
 from app.models import Match, Tournament, Team, DisplayState, TVSession, as_utc, utc_now
 from app.utils import sanitize_text, sanitize_message, generate_theme_css, THEMES, json_body, parse_id
 from app.registration import register_team
-from app.brackets import (complete_match_with_winner, MatchAlreadyCompleted, find_last_result,
-                          undo_blocker, undo_match_result, ResultAlreadyUndone, BracketChanged)
+from app.brackets import (complete_match_with_winner, MatchAlreadyCompleted, MatchNotCurrent,
+                          find_last_result, undo_blocker, undo_match_result, ResultAlreadyUndone,
+                          BracketChanged, left_out_reason)
 from app.realtime import (emit_score_update, emit_match_complete, emit_current_match_changed,
                           emit_display_update, emit_bracket_update, display_payload, match_summary)
 from app import audit, presence, scoring
@@ -34,14 +35,18 @@ def get_match(match_id):
 @api.route('/match/<int:match_id>/score', methods=['POST'])
 @api_login_required
 def update_score(match_id):
-    """Change the current match's score: {"team1_delta": 1} (deltas, applied
-    atomically) or the legacy {"team1_score": 5}. A finished match (409
-    'completed'), a match that is not current (409 'not_current'), a missing
-    match (404) or bad input (400 'invalid') is refused as
-    {ok: false, code, error}; the admin match editor corrects results."""
-    match, changed, refused = scoring.change_score(match_id, json_body())
-    if refused:
-        return jsonify(refused), scoring.HTTP_STATUS.get(refused['code'], 400)
+    """Change the current match's score: {"team1_delta": 1} or
+    {"team_id": 7, "delta": 1} (deltas, applied atomically; optional
+    "tap_id" makes a resend count once) or the legacy {"team1_score": 5}.
+    A finished match (409 'completed'), a match that is not current (409
+    'not_current'), a missing match (404) or bad input (400 'invalid') is
+    refused as {ok: false, code, error}; the admin match editor corrects
+    results."""
+    match, changed, answer = scoring.change_score(match_id, json_body())
+    if answer:
+        if answer.get('ok'):
+            return jsonify(answer)  # a tap already applied (same tap_id)
+        return jsonify(answer), scoring.HTTP_STATUS.get(answer['code'], 400)
     if changed:
         emit_score_update(match)
     return jsonify({**match.to_dict(), **scoring.ack(match)})
@@ -81,20 +86,36 @@ def swap_teams(match_id):
 @api.route('/match/<int:match_id>/complete', methods=['POST'])
 @api_login_required
 def complete_match(match_id):
-    """Complete a match with a winner."""
+    """Complete a match with a winner: {"winner_id": N}.
+
+    With "require_current": true (the iPad's winner confirm) the match must
+    still be the tournament's current match: otherwise 409
+    {code: 'not_current'} and nothing is saved, so a stale iPad can't finish
+    a match another device has moved away from. The match list and other
+    callers leave it out and may record a result for any unfinished match.
+    A withdrawn team can't be the winner (400)."""
     match = db.get_or_404(Match, match_id)
     data = json_body()
-    
+    require_current = data.get('require_current') is True
+
     if match.is_completed:
         return jsonify({'error': 'Match is already completed'}), 400
-    
+
     try:
         winner_id = int(data.get('winner_id'))
     except (TypeError, ValueError):
         return jsonify({'error': 'winner_id is required'}), 400
     if winner_id not in (match.team1_id, match.team2_id):
         return jsonify({'error': 'winner_id must be one of the teams in this match'}), 400
-    
+    not_current = (jsonify({'ok': False, 'code': 'not_current',
+                            'error': 'Winner NOT saved: this match is no longer the current match '
+                                     '(another device picked another match). Reload.'}), 409)
+    if require_current and not match.is_current:
+        return not_current
+    withdrawn_error = _withdrawn_winner_error(match, winner_id)
+    if withdrawn_error:
+        return jsonify({'error': withdrawn_error, 'code': 'withdrawn'}), 400
+
     # Fetch (or create) the display first: for_tournament() commits a new
     # row, which must not split the result from its audit entries
     state = DisplayState.for_tournament(match.tournament_id)
@@ -104,19 +125,36 @@ def complete_match(match_id):
     is_live = match.is_current or not Match.query.filter_by(
         tournament_id=match.tournament_id, is_current=True).first()
     try:
-        next_current = complete_match_with_winner(match, winner_id, stop_clock=is_live)
+        next_current = complete_match_with_winner(match, winner_id, stop_clock=is_live,
+                                                  require_current=require_current)
+    except MatchNotCurrent:
+        return not_current
     except MatchAlreadyCompleted:
         return jsonify({'error': 'Match is already completed'}), 409
     audit.record_match_completed(match)
-    if is_live:
+    finished = match.tournament.status == 'completed'  # the screens now show the champion
+    if is_live and not finished:
         # Monitors go back to the "next match" screen (same commit as the result)
         state.mode = 'waiting'
+    if audit.display_snapshot(state) != display_before:
         audit.record_display_change(state, display_before)
     db.session.commit()
-    
+
     emit_match_complete(match, next_current)
-    
+    if finished:
+        emit_display_update(state)
+
     return jsonify(match.to_dict())
+
+
+def _withdrawn_winner_error(match, winner_id):
+    """Why `winner_id` can't win `match` because that team withdrew, or None."""
+    from app.brackets import withdrawn_team_ids
+    if winner_id in withdrawn_team_ids(match.tournament_id):
+        name = audit.team_name(db.session.get(Team, winner_id), 'That team')
+        return (f'{name} has withdrawn from this tournament, so it can\'t win a match. '
+                f'Reinstate it in Admin (Teams & check-in) first if that was a mistake.')
+    return None
 
 
 @api.route('/match/<int:match_id>/set-current', methods=['POST'])
@@ -128,10 +166,13 @@ def set_current_match(match_id):
         return jsonify({'error': 'Match is already completed'}), 400
     if not (match.team1_id and match.team2_id):
         return jsonify({'error': 'Match does not have two teams yet'}), 400
-    
+    left_out = left_out_reason(match)
+    if left_out:
+        return jsonify({'error': left_out, 'code': 'left_out'}), 400
+
     # Fetched (or created and committed) before anything changes
     state = DisplayState.for_tournament(match.tournament_id)
-    previous = Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).first()
+    previous =Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).first()
     Match.query.filter_by(tournament_id=match.tournament_id, is_current=True).update({'is_current': False})
     match.is_current = True
     switched = previous is None or previous.id != match.id
@@ -182,17 +223,61 @@ def _completed_at(match):
     return as_utc(match.completed_at).isoformat() if match.completed_at else None
 
 
+def _match_being_played(tournament_id, undone, state):
+    """The tournament's current match when it is NOT `undone` and is being
+    played (its clock was started, or it has points), else None."""
+    from app.brackets import _untouched_since_undo
+    live = Match.query.filter_by(tournament_id=tournament_id, is_current=True).first()
+    if live is None or live.id == undone.id or live.is_completed:
+        return None
+    clock_running = bool(state and state.timer_started_at and state.match_id in (None, live.id))
+    if clock_running:
+        return live
+    # Points count, except the score of a result just undone (kept for
+    # correcting, nobody is playing it)
+    if (live.team1_score or live.team2_score) and not _untouched_since_undo(live):
+        return live
+    return None
+
+
+def _being_played_text(live):
+    return (f'{audit.team_name(live.team1)} vs {audit.team_name(live.team2)} is already being '
+            f'played (clock running or points scored). Undo anyway? That match goes back to waiting.')
+
+
+def _clock_left(state):
+    """Seconds left on the match clock (None if it isn't running)."""
+    if not (state and state.timer_started_at and state.timer_duration):
+        return None
+    ends = as_utc(state.timer_started_at) + timedelta(seconds=state.timer_duration)
+    return max(0, int((ends - utc_now()).total_seconds()))
+
+
 @api.route('/tournament/<int:tournament_id>/last-result', methods=['GET'])
 @api_login_required
 def get_last_result(tournament_id):
-    """The tournament's most recent real result and whether it can be undone."""
+    """The tournament's most recent real result and whether it can be undone.
+    'warning' (with 'live_match') says when undoing it would take another
+    match that is being played off the screens (undo-last then answers 409
+    next_match_started unless forced)."""
     db.get_or_404(Tournament, tournament_id)
     match = find_last_result(tournament_id)
     if not match:
         return jsonify({'match': None, 'can_undo': False, 'reason': 'Nothing to undo'})
     reason = undo_blocker(match)
-    return jsonify({'match': _last_result_summary(match), 'can_undo': reason is None,
-                    'reason': reason})
+    result = {'match': _last_result_summary(match), 'can_undo': reason is None, 'reason': reason}
+    if reason is None:
+        state = DisplayState.query.filter_by(tournament_id=tournament_id).first()
+        live = _match_being_played(tournament_id, match, state)
+        if live is not None:
+            result['warning'] = _being_played_text(live)
+            result['live_match'] = {'id': live.id,
+                                    'team1': live.team1.to_dict() if live.team1 else None,
+                                    'team2': live.team2.to_dict() if live.team2 else None,
+                                    'team1_score': live.team1_score or 0,
+                                    'team2_score': live.team2_score or 0,
+                                    'clock_left': _clock_left(state)}
+    return jsonify(result)
 
 
 @api.route('/tournament/<int:tournament_id>/undo-last', methods=['POST'])
@@ -202,7 +287,14 @@ def undo_last_result(tournament_id):
 
     N must still be the tournament's last result, so the operator never undoes
     something they didn't see. The match reopens with its scores as the only
-    current match, its clock cleared, and the tournament's screens show it."""
+    current match, its clock cleared, and the tournament's screens show it.
+
+    If another match is being played (it is current and its clock was
+    started or it has points), the answer is 409 {code: 'next_match_started'}
+    unless the body has "force": true; that match then goes back to waiting
+    (its clock is stopped; what it had is kept in the audit entry).
+    Forfeits of withdrawn teams are never the last result (see
+    find_last_result): a withdrawal is undone with Reinstate."""
     tournament = db.get_or_404(Tournament, tournament_id)
     data = json_body()
     match_id = parse_id(data.get('match_id'))
@@ -223,6 +315,18 @@ def undo_last_result(tournament_id):
     if 'completed_at' in data and (data.get('completed_at') or None) != _completed_at(last):
         return changed
     match = last
+    live = _match_being_played(tournament_id, match, state)
+    if live is not None and data.get('force') is not True:
+        reason = undo_blocker(match)  # a hard refusal says more than "undo anyway?"
+        if reason:
+            return jsonify({'error': reason, 'reason': reason}), 400
+        return jsonify({'error': _being_played_text(live), 'code': 'next_match_started',
+                        'live_match_id': live.id}), 409
+    stopped = None
+    if live is not None:
+        stopped = {'match_id': live.id, 'teams': audit.match_teams(live),
+                   'team1_score': live.team1_score or 0, 'team2_score': live.team2_score or 0,
+                   'clock_left': _clock_left(state)}
     before = audit.match_state(match)
     winner_id = match.winner_id
     winner_name = audit.team_name(match.winner, None)
@@ -257,11 +361,16 @@ def undo_last_result(tournament_id):
     scores = (match.team1_score, match.team2_score)
     if winner_id != match.team1_id:
         scores = scores[::-1]
+    details = {'before': before, 'after': audit.match_state(match)}
+    if stopped:
+        details['stopped_live_match'] = stopped
     audit.record('match.undo',
                  f'Undid result: {winner_name or "?"} beat {loser_name or "?"} '
-                 f'{audit.score_text(*scores)} ({round_label}); match reopened',
+                 f'{audit.score_text(*scores)} ({round_label}); match reopened'
+                 + (f'; {stopped["teams"]} ({audit.score_text(stopped["team1_score"], stopped["team2_score"])}'
+                    f') was being played and went back to waiting' if stopped else ''),
                  tournament_id=tournament_id, match_id=match.id, source='ipad',
-                 details={'before': before, 'after': audit.match_state(match)})
+                 details=details)
     db.session.commit()
 
     emit_current_match_changed(match)
@@ -269,7 +378,15 @@ def undo_last_result(tournament_id):
     emit_score_update(match, undo=True)
     emit_display_update(state)
     logger.info('Undo last result: tournament=%s match=%s', tournament.id, match.id)
-    return jsonify({'success': True, 'match': match.to_dict()})
+    team1, team2 = audit.team_name(match.team1), audit.team_name(match.team2)
+    t1, t2 = match.team1_score or 0, match.team2_score or 0
+    message = (f'Result undone – {team1} vs {team2} is live again with scores {t1}–{t2}. '
+               'Pick the right winner when it is decided.')
+    if stopped:
+        message += f' {stopped["teams"]} went back to waiting.'
+    return jsonify({'success': True, 'match': match.to_dict(), 'message': message,
+                    'team1_score': t1, 'team2_score': t2,
+                    'stopped_match_id': stopped['match_id'] if stopped else None})
 
 
 @api.route('/tournament/<int:tournament_id>/bracket')

@@ -55,11 +55,21 @@
                 {% set open_group = matches|selectattr('match_type', 'equalto', 'group')|rejectattr('is_completed')|selectattr('team1_id')|selectattr('team2_id')|list|length %}
                 {% set seeds = standings|rejectattr('withdrawn')|list %}
                 {% set cut_tied = [] %}
+                {% set ns = namespace(first=99, last=0) %}
                 {% if seeds|length > 4 and seeds[3].wins == seeds[4].wins and seeds[3].point_diff == seeds[4].point_diff and seeds[3].points_for == seeds[4].points_for %}
-                {% for e in seeds if e.wins == seeds[3].wins and e.point_diff == seeds[3].point_diff and e.points_for == seeds[3].points_for %}{% set _ = cut_tied.append(e.team.name if e.team else '?') %}{% endfor %}
+                {# place = position among the teams still in (withdrawn teams are listed last) #}
+                {% for e in seeds %}{% if e.wins == seeds[3].wins and e.point_diff == seeds[3].point_diff and e.points_for == seeds[3].points_for %}{% set _ = cut_tied.append(e.team.name if e.team else '?') %}{% set ns.first = [ns.first, loop.index]|min %}{% set ns.last = [ns.last, loop.index]|max %}{% endif %}{% endfor %}
+                {% endif %}
+                {% set cut_text = '' %}
+                {% if cut_tied %}
+                {% set sfx = {1: 'st', 2: 'nd', 3: 'rd'} %}
+                {% set first_ord = ns.first ~ ('th' if 10 <= ns.first % 100 <= 20 else sfx.get(ns.first % 10, 'th')) %}
+                {% set last_ord = ns.last ~ ('th' if 10 <= ns.last % 100 <= 20 else sfx.get(ns.last % 10, 'th')) %}
+                {% set cut_seeds = 'seed 4' if ns.first == 4 else ('seeds 3 and 4' if ns.first == 3 else 'seeds ' ~ ns.first ~ '–4') %}
+                {% set cut_text = first_ord ~ '–' ~ last_ord ~ ' place are TIED (' ~ cut_tied|join(', ') ~ '): the order shown decides ' ~ cut_seeds ~ ' and who goes out' %}
                 {% endif %}
                 {% if seeds|length >= 4 %}
-                {% set playoff_confirm = 'Seed the semifinals: 1) ' ~ (seeds[0].team.name if seeds[0].team else '?') ~ ' vs 4) ' ~ (seeds[3].team.name if seeds[3].team else '?') ~ ', 2) ' ~ (seeds[1].team.name if seeds[1].team else '?') ~ ' vs 3) ' ~ (seeds[2].team.name if seeds[2].team else '?') ~ '.' ~ ((' ' ~ open_group ~ ' group match(es) are NOT finished: they will be left out and never played.') if open_group else '') ~ ((' 4th place is TIED between ' ~ cut_tied|join(', ') ~ ': the order shown decides who goes through.') if cut_tied else '') ~ ' This cannot be undone. Continue?' %}
+                {% set playoff_confirm = 'Seed the semifinals: 1) ' ~ (seeds[0].team.name if seeds[0].team else '?') ~ ' vs 4) ' ~ (seeds[3].team.name if seeds[3].team else '?') ~ ', 2) ' ~ (seeds[1].team.name if seeds[1].team else '?') ~ ' vs 3) ' ~ (seeds[2].team.name if seeds[2].team else '?') ~ '.' ~ ((' ' ~ open_group ~ ' group match(es) are NOT finished: they will be left out and never played.') if open_group else '') ~ ((' ' ~ cut_text ~ '.') if cut_tied else '') ~ ' This cannot be undone. Continue?' %}
                 {% else %}
                 {% set playoff_confirm = 'Seed the semifinals from the current standings? This cannot be undone.' %}
                 {% endif %}
@@ -73,7 +83,7 @@
                         <i class="bi bi-arrow-right-circle me-1"></i>Advance Top 4 to Playoffs
                     </button>
                     {% if open_group %}<small class="text-warning ms-2">{{ open_group }} group match{{ 'es' if open_group != 1 else '' }} still to play</small>{% endif %}
-                    {% if cut_tied %}<small class="text-danger ms-2">4th place tied: {{ cut_tied|join(', ') }}</small>{% endif %}
+                    {% if cut_tied %}<small class="text-danger ms-2">{{ cut_text }}</small>{% endif %}
                 </form>
                 {% endif %}
                 {% if tournament.format == 'swiss' %}
@@ -92,15 +102,29 @@
                 <span class="badge bg-success fs-6 ms-2"><i class="bi bi-flag-fill me-1"></i>Finished</span>
                 {% elif matches %}
                 {% set leader = standings[0] if standings else none %}
-                {% set leader_name = leader.team.name if leader and leader.team else '' %}
+                {% set leader_name = leader.team.name if leader and leader.team and leader.matches_played else '' %}
+                {% set first_tied = standings|rejectattr('withdrawn')|selectattr('rank', 'equalto', leader.rank)|list if leader_name else [] %}
+                {% if first_tied|length > 1 %}
+                {% set finish_confirm = 'End the tournament after round ' ~ (swiss_next - 1) ~ '? ' ~ first_tied|map(attribute='team')|map(attribute='name')|join(', ') ~ ' are TIED for first.\n\nOK = finish with a SHARED first place (the TVs show "Tied for 1st", no single champion).\nCancel = decide it first: Swiss can\'t add a decider match, so play the tiebreak as a friendly (e.g. a separate 2-team tournament), then finish here and announce the winner with Message on the iPad.\n\n(Next Swiss Round would reopen the tournament.)' %}
+                {% else %}
+                {% set finish_confirm = 'End the tournament after round ' ~ (swiss_next - 1) ~ '?' ~ ((' ' ~ leader_name ~ ' is first.') if leader_name else '') ~ ' The TVs show the final standings and the champion, and the iPads say the tournament is complete. (Next Swiss Round would reopen it.)' %}
+                {% endif %}
                 <form method="POST" action="{{ url_for('admin.finish_tournament', tournament_id=tournament.id) }}"
                     style="display: inline;" class="ms-2">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-success" {% if swiss_open %}disabled title="Finish every match of this round first"{% endif %}
-                        onclick="return confirm({{ ('End the tournament after round ' ~ (swiss_next - 1) ~ '?' ~ ((' ' ~ leader_name ~ ' is first' ~ (' (TIED for first: decide the winner first)' if standings|length > 1 and standings[1].rank == leader.rank else '') ~ '.') if leader_name else '') ~ ' The TVs show the final standings and the champion, and the iPads say the tournament is complete. (Next Swiss Round would reopen it.)')|tojson|forceescape }})">
+                        onclick="return confirm({{ finish_confirm|tojson|forceescape }})">
                         <i class="bi bi-flag-fill me-1"></i>Finish tournament
                     </button>
                 </form>
+                {% endif %}
+                {% endif %}
+                {% if tournament.format in ('round_robin', 'swiss') and tournament.status == 'completed' and standings and standings[0].matches_played %}
+                {% set shared = standings|rejectattr('withdrawn')|selectattr('rank', 'equalto', standings[0].rank)|list %}
+                {% if shared|length > 1 %}
+                <small class="text-warning ms-2" id="shared-first-note">Tied for 1st: {{ shared|map(attribute='team')|map(attribute='name')|join(', ') }}.
+                    To decide it, play the tiebreak as a friendly (a separate 2-team tournament) and announce the
+                    winner with Message on the iPad.</small>
                 {% endif %}
                 {% endif %}
             </div>
@@ -122,7 +146,7 @@
                             {% for entry in standings %}
                             <tr
                                 class="{% if entry.position <= 4 and not entry.withdrawn and tournament.format == 'round_robin_playoffs' %}table-success{% endif %}">
-                                <td><strong>{{ entry.rank }}{% if entry.tied %}<span title="Tied: same wins, +/- and points for">=</span>{% endif %}</strong></td>
+                                <td><strong>{{ entry.rank }}{% if entry.tied %}<span class="badge bg-warning text-dark ms-1" title="Tied: same wins, +/- and points for">=</span>{% endif %}</strong></td>
                                 <td>
                                     {{ entry.team.name if entry.team else '?' }}
                                     {% if entry.withdrawn %}<span class="badge bg-secondary ms-1">Withdrawn</span>

@@ -173,7 +173,10 @@ def update_match_score(match_id):
     if err:
         return err
     match, changed, refused = scoring.change_score(match_id, json_body())
-    if refused:
+    if refused and refused.get('ok'):
+        # The same tap_id was already applied: nothing changed
+        match = db.session.get(Match, match_id)
+    elif refused:
         return _score_refused(refused)
     if changed:
         emit_score_update(match, source='external_api')
@@ -193,23 +196,33 @@ def add_point(match_id):
     Add a point to a team's score (atomic: points from several sources at
     the same moment all count). Only the current, unfinished match.
     
-    Body: {"team": 1} or {"team": 2}
+    Body: {"team": 1} or {"team": 2} (a side), or {"team_id": 7} (a team:
+    the point goes to that team even if the sides were just switched).
+    Optional "tap_id": a resend with the same tap_id is counted once.
     """
     match, err = _get_match_in_scope(match_id)
     if err:
         return err
-    
+
     data = json_body()
     team = data.get('team')
-    
-    if isinstance(team, bool) or team not in [1, 2]:
+
+    if 'team_id' in data:
+        change = {'team_id': data.get('team_id'), 'delta': 1}
+    elif isinstance(team, bool) or team not in [1, 2]:
         return jsonify({'error': 'Invalid team, must be 1 or 2'}), 400
-    
+    else:
+        change = {f'team{team}_delta': 1}
+    if 'tap_id' in data:
+        change['tap_id'] = data.get('tap_id')
+
     if not match.is_completed and not (match.team1_id and match.team2_id):
         return jsonify({'error': 'Match does not have two teams yet'}), 400
-    
-    match, changed, refused = scoring.change_score(match_id, {f'team{team}_delta': 1})
-    if refused:
+
+    match, changed, refused = scoring.change_score(match_id, change)
+    if refused and refused.get('ok'):
+        match = db.session.get(Match, match_id)  # same tap_id: already counted
+    elif refused:
         return _score_refused(refused)
     if changed:
         emit_score_update(match, source='external_api')
@@ -231,6 +244,35 @@ _SCORE_STATUS = {'not_found': 404, 'completed': 400, 'not_current': 409, 'invali
 def _score_refused(refused):
     return jsonify({'error': refused['error'], 'code': refused['code']}), \
         _SCORE_STATUS.get(refused['code'], 400)
+
+
+def _complete(match, winner_id):
+    """Record the result like every other path (advance, byes, next current
+    match; the live match's clock keeps running when this is some other
+    match) and tell the screens. A withdrawn team can't win. When this
+    finishes the tournament the screens switch to the champion.
+    Returns (next_current, None) or (None, error response)."""
+    from app.blueprints.api import _withdrawn_winner_error
+    withdrawn_error = _withdrawn_winner_error(match, winner_id)
+    if withdrawn_error:
+        return None, (jsonify({'error': withdrawn_error, 'code': 'withdrawn'}), 400)
+    state = DisplayState.for_tournament(match.tournament_id)  # (created and committed) first
+    display_before = audit.display_snapshot(state)
+    is_live = match.is_current or not Match.query.filter_by(
+        tournament_id=match.tournament_id, is_current=True).first()
+    try:
+        next_current = complete_match_with_winner(match, winner_id, stop_clock=is_live)
+    except MatchAlreadyCompleted:
+        return None, (jsonify({'error': 'Match is already completed'}), 409)
+    audit.record_match_completed(match)
+    display_changed = audit.display_snapshot(state) != display_before
+    if display_changed:
+        audit.record_display_change(state, display_before)
+    db.session.commit()
+    emit_match_complete(match, next_current, source='external_api')
+    if display_changed:
+        emit_display_update(state)
+    return next_current, None
 
 
 @external_api.route('/match/<int:match_id>/set-winner', methods=['POST'])
@@ -271,18 +313,11 @@ def set_winner_auto(match_id):
     
     # Complete the match, advance the winner, pick the next current match
     # (the live match's clock keeps running when this is some other match)
-    is_live = match.is_current or not Match.query.filter_by(
-        tournament_id=match.tournament_id, is_current=True).first()
-    try:
-        next_current = complete_match_with_winner(match, winner_id, stop_clock=is_live)
-    except MatchAlreadyCompleted:
-        return jsonify({'error': 'Match is already completed'}), 409
-    audit.record_match_completed(match)
-    db.session.commit()
+    next_current, error = _complete(match, winner_id)
+    if error:
+        return error
     
-    # Emit real-time update
     winner_team = db.session.get(Team, winner_id)
-    emit_match_complete(match, next_current, source='external_api')
     
     logger.info(f"External API set-winner: match={match_id}, winner={winner_id}")
     
@@ -324,18 +359,11 @@ def complete_match(match_id):
     
     # Complete the match, advance the winner, pick the next current match
     # (the live match's clock keeps running when this is some other match)
-    is_live = match.is_current or not Match.query.filter_by(
-        tournament_id=match.tournament_id, is_current=True).first()
-    try:
-        next_current = complete_match_with_winner(match, winner_id, stop_clock=is_live)
-    except MatchAlreadyCompleted:
-        return jsonify({'error': 'Match is already completed'}), 409
-    audit.record_match_completed(match)
-    db.session.commit()
+    next_current, error = _complete(match, winner_id)
+    if error:
+        return error
     
-    # Emit real-time update
     winner_team = db.session.get(Team, winner_id)
-    emit_match_complete(match, next_current, source='external_api')
     
     logger.info(f"External API complete: match={match_id}, winner={winner_id}")
     
