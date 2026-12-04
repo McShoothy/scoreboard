@@ -23,6 +23,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     // 3-2-1 countdown in progress on this screen
     let countdownRunning = false;
     let countdownInterval = null;
+    let countdownGen = 0;       // bumped by every start and cancel of a 3-2-1
     let countdownHealTimer = null;
     let clockRetryTimer = null;
 
@@ -33,6 +34,10 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     let lastSignature = null;
     let stateSeq = 0;
     let outcomeSeq = 0;
+    // C17: live score pushes for the match on screen. A state load sent
+    // before the latest push must not paint its older scores over it.
+    let scoreEpoch = 0;
+    let lastLiveScore = null;   // {match_id, team1_score, team2_score}
     let tournamentGoneShown = false;
 
     // Controller presence: the badge hides while a controller was seen recently
@@ -346,19 +351,38 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     // changed (periodic resync).
     function loadDisplayState(opts) {
         const seq = ++stateSeq;
+        const epoch = scoreEpoch;
         return fetch('/api/display/state?tournament_id=' + tournamentId)
             .then(r => r.json().catch(() => ({})).then(data => ({ ok: r.ok, status: r.status, data })))
             .then(({ ok, status, data }) => {
-                if (seq !== stateSeq) return;   // a newer load is on its way
+                // A newer load is on its way, or a live event (mode, result,
+                // 3-2-1) came after this load was sent: it is out of date
+                if (seq !== stateSeq) return;
                 if (status === 404) {
                     tournamentGone();
                     return;
                 }
                 // A server error (e.g. during a restart): keep what is shown
                 if (!ok || !data || !data.mode) return;
+                keepLiveScores(data, epoch);
                 updateDisplay(data, opts);
             })
             .catch(err => console.log('Display state failed:', err));
+    }
+
+    // Any live event that changes the screen by itself makes the state
+    // loads still on their way out of date (they would undo it)
+    function dropLoadsInFlight() {
+        stateSeq++;
+    }
+
+    // C17: a score pushed for this match after the load was sent is newer
+    // than the load's: keep it (the load's mode, names and clock still apply)
+    function keepLiveScores(state, epoch) {
+        const m = state && state.current_match;
+        if (epoch === scoreEpoch || !m || !lastLiveScore || m.id !== lastLiveScore.match_id) return;
+        m.team1_score = lastLiveScore.team1_score;
+        m.team2_score = lastLiveScore.team2_score;
     }
 
     // The tournament was deleted: say so, then go back to the pairing screen
@@ -369,9 +393,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         tournamentGoneShown = true;
         stopTimer();
         cancelWinnerScreenTimeout();
-        if (countdownInterval) clearInterval(countdownInterval);
-        countdownInterval = null;
-        countdownRunning = false;
+        cancelCountdown();
         showView('view-message');
         hideLiveExtras();
         setText('message-text', 'This tournament was deleted');
@@ -437,7 +459,10 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     }
 
     function rememberClock(state) {
-        if (!state.timer_started_at) return;
+        if (!state.timer_started_at) {
+            clock.startedAt = null;  // no clock: never reuse an old one
+            return;
+        }
         clock.startedAt = state.timer_started_at;
         clock.duration = state.timer_duration || timerDuration;
         if (state.server_time) clock.offsetMs = Date.parse(state.server_time) - Date.now();
@@ -458,6 +483,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         const signature = stateSignature(state);
         if (opts.quiet && signature === lastSignature) return;
         lastSignature = signature;
+        const shownMatchId = currentMatchId;
         // The match this tournament is about now, whatever the mode shows
         if (state.current_match) currentMatchId = state.current_match.id;
 
@@ -466,14 +492,22 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             applyThemeCSS(state.theme_css);
         }
 
-        // A running 3-2-1 finishes by itself (and then shows the scoreboard)
-        if (countdownRunning && (state.mode === 'countdown' || state.mode === 'scoreboard')) {
+        // A running 3-2-1 finishes by itself (and then shows the scoreboard),
+        // as long as the server still has a clock for the same match. An undo
+        // or a match switch during it clears the clock: the 3-2-1 is off, or
+        // this screen would run a clock the server has stopped.
+        if (countdownRunning && (state.mode === 'countdown' || state.mode === 'scoreboard')
+                && state.timer_started_at
+                && !(state.current_match && shownMatchId !== null && state.current_match.id !== shownMatchId)) {
             if (state.current_match) updateMatch(state.current_match);
             rememberClock(state);
-            if (state.timer_started_at) activeClockStart = state.timer_started_at;
+            activeClockStart = state.timer_started_at;
             return;
         }
         cancelWinnerScreenTimeout();
+        // Anything else (a result, a message, an undo...) ends a running
+        // 3-2-1 (a 'countdown' state with its clock plays the rest of it)
+        cancelCountdown();
 
         // C3: no match clock on the server (not started yet, undo, match
         // switch, result): this screen shows the idle clock, whatever the
@@ -482,6 +516,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         if (!state.timer_started_at) {
             stopTimer();
             activeClockStart = null;
+            clock.startedAt = null;
             const idle = state.tournament && state.tournament.timer_duration;
             if (idle) timerDuration = idle;
             resetTimerDisplay();
@@ -557,6 +592,12 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
                 checkTimeEnd();  // just now: winner prompt / overtime as usual
             } else if (scoresLevel()) {
                 startOvertime();
+            } else {
+                // Decided after time-up (e.g. the golden point was scored
+                // just before this screen reloaded): make sure the iPad is
+                // asked to confirm. The server sends each prompt only once
+                // per score, so this never repeats one already sent.
+                checkAndCompleteMatch(false);
             }
         }
     }
@@ -820,9 +861,11 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         console.log('Display update received:', data);
         noteController();
         if (data.mode === 'countdown') {
+            dropLoadsInFlight();
             updateDisplay(data, { modeChange: true });
         } else if (data.mode && ['scoreboard', 'winner', 'waiting'].indexOf(data.mode) === -1) {
             // For simple modes (message, bracket), use direct data
+            dropLoadsInFlight();
             updateDisplay(data);
         } else {
             // Modes that need the full state (or legacy payloads): fetch it
@@ -851,8 +894,16 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             if (data.swap) {
                 score1.textContent = data.team1_score;
                 score2.textContent = data.team2_score;
+                // Loads sent before the swap have the old sides: drop them
+                // (current_match_changed follows and loads the new sides)
+                lastLiveScore = null;
+                scoreEpoch++;
+                dropLoadsInFlight();
                 return;
             }
+            lastLiveScore = { match_id: data.match_id, team1_score: data.team1_score,
+                team2_score: data.team2_score };
+            scoreEpoch++;
             if (data.team1_score > oldScore1) {
                 score1.classList.add('score-changed');
                 setTimeout(() => score1.classList.remove('score-changed'), 300);
@@ -907,6 +958,10 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
             return;
         }
 
+        // The result is newer than any state load on its way, and a 3-2-1
+        // still running (a forfeit right at the start) is over
+        dropLoadsInFlight();
+        cancelCountdown();
         // The match clock stops with the match, and its 'TIME!' or
         // 'OVERTIME' must not come back with the next match or an undo
         stopTimer();
@@ -940,6 +995,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     // Show match winner announcement with next teams
     function showMatchWinner(winner, nextMatch) {
         cancelWinnerScreenTimeout();
+        cancelCountdown();
         // From now on this screen is about the next match (its result may
         // come before this announcement is over); none left: any result counts
         currentMatchId = nextMatch && nextMatch.match_id != null ? nextMatch.match_id : null;
@@ -978,6 +1034,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
 
     // Show waiting screen with next match info
     function showWaitingWithNextMatch(nextMatch) {
+        cancelCountdown();
         // The match this screen is about now (its result is the next one shown)
         if (nextMatch.match_id != null) currentMatchId = nextMatch.match_id;
         [[nextMatch.team1, 'next-team1'], [nextMatch.team2, 'next-team2']].forEach(([team, key]) => {
@@ -1007,10 +1064,16 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         // A new clock: forget the old one until the state below arrives
         clock.startedAt = null;
         clock.duration = timerDuration;
+        // State loads sent before the start show the match as it was
+        dropLoadsInFlight();
         startCountdown();
+        const gen = countdownGen;
+        const epoch = scoreEpoch;
         fetch('/api/display/state?tournament_id=' + tournamentId)
             .then(r => r.json())
             .then(state => {
+                if (gen !== countdownGen) return;  // this 3-2-1 was called off
+                keepLiveScores(state, epoch);
                 if (state.current_match) updateMatch(state.current_match);
                 if (state.timer_started_at) {
                     rememberClock(state);
@@ -1410,8 +1473,9 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
     function startCountdown(lead) {
         cancelWinnerScreenTimeout();
         stopTimer();
-        if (countdownInterval) clearInterval(countdownInterval);
+        cancelCountdown();
         countdownRunning = true;
+        const gen = ++countdownGen;
 
         // Hide all views and show countdown
         showView('view-countdown');
@@ -1428,13 +1492,30 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
                 // Transition to scoreboard
                 clearInterval(countdownInterval);
                 countdownInterval = null;
-                transitionToScoreboard();
+                transitionToScoreboard(gen);
             }
         }, 1000);
     }
 
-    // Smooth transition from countdown to scoreboard
-    function transitionToScoreboard() {
+    // Stop a running 3-2-1 (a result, an undo or another mode came first):
+    // its end must not switch to the scoreboard or start a clock
+    function cancelCountdown() {
+        if (!countdownRunning && !countdownInterval) return;
+        if (countdownInterval) clearInterval(countdownInterval);
+        countdownInterval = null;
+        countdownRunning = false;
+        countdownGen++;
+        // Its match clock never started on this screen: the scoreboard,
+        // when it comes back, starts it from the server's clock
+        activeClockStart = null;
+        const overlay = el('transition-overlay');
+        if (overlay && overlay.classList) overlay.classList.remove('active');
+    }
+
+    // Smooth transition from countdown to scoreboard. `gen`: the 3-2-1 that
+    // ended; nothing happens if it was called off meanwhile.
+    function transitionToScoreboard(gen) {
+        if (gen !== countdownGen) return;
         const overlay = el('transition-overlay');
         const matchDisplay = el('match-display');
 
@@ -1442,6 +1523,7 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
         overlay.classList.add('active');
 
         setTimeout(() => {
+            if (gen !== countdownGen) return;  // called off during the flash
             countdownRunning = false;
             // Switch to scoreboard
             showView('view-scoreboard');
@@ -1455,7 +1537,11 @@ const PAGE = JSON.parse(document.getElementById('page-config').textContent);
 
             // Start the match timer (from the server's clock when known)
             if (clock.duration) timerDuration = clock.duration;
-            startTimer(clockRemaining());
+            const remaining = clockRemaining();
+            startTimer(remaining);
+            // The server's clock never reached this screen: ask for it (a
+            // clock the server has stopped meanwhile stops here too)
+            if (remaining === null) loadDisplayState();
 
             // Clean up
             setTimeout(() => {
