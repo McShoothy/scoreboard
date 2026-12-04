@@ -16,8 +16,14 @@
         width: 100vw;
         height: 100vh;
         overflow: hidden;
-        background: #0a0a12;
+        background: var(--ru-darker, #0a0a12);
         font-family: 'Segoe UI', system-ui, sans-serif;
+    }
+
+    /* Above 1080p (a 4K TV at 100% scaling) everything grows with the
+       screen: 1080 / 67.5 = 16px, so 1080p and below are unchanged */
+    @media (min-height: 1081px) {
+        html { font-size: calc(100vh / 67.5); }
     }
     
     main.container {
@@ -33,7 +39,8 @@
         height: 100vh;
         display: flex;
         flex-direction: column;
-        background: linear-gradient(135deg, #0a0a12 0%, #14141f 50%, #0a0a12 100%);
+        /* the theme's background (body) shows through */
+        background: linear-gradient(135deg, rgba(0,0,0,0.25) 0%, transparent 50%, rgba(0,0,0,0.25) 100%);
         position: relative;
     }
     
@@ -51,9 +58,9 @@
     /* Header */
     .bracket-header {
         flex-shrink: 0;
-        height: 60px;
-        background: linear-gradient(90deg, #1a1a2e, #252538, #1a1a2e);
-        border-bottom: 3px solid #ff6b00;
+        height: 3.75rem;
+        background: var(--ru-dark, #1c1c2a);
+        border-bottom: 3px solid var(--ru-primary, #ff6b00);
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -67,7 +74,14 @@
         gap: 0.75rem;
         font-size: 1.5rem;
         font-weight: 700;
-        color: white;
+        color: var(--ru-light, white);
+    }
+
+    .focus-note {
+        font-size: 0.95rem;
+        font-weight: 500;
+        color: var(--ru-muted, rgba(255,255,255,0.6));
+        margin-left: 0.5rem;
     }
     
     .tournament-title i {
@@ -87,12 +101,12 @@
     .stat-value {
         font-size: 1.5rem;
         font-weight: bold;
-        color: #ff6b00;
+        color: var(--ru-primary, #ff6b00);
     }
     
     .stat-label {
         font-size: 0.75rem;
-        color: rgba(255,255,255,0.6);
+        color: var(--ru-muted, rgba(255,255,255,0.6));
         text-transform: uppercase;
         letter-spacing: 1px;
     }
@@ -121,8 +135,8 @@
     .round {
         display: flex;
         flex-direction: column;
-        min-width: 200px;
-        max-width: 280px;
+        min-width: 12.5rem;
+        max-width: 17.5rem;
     }
     
     .round-title {
@@ -130,13 +144,14 @@
         text-align: center;
         padding: 0.5rem 1rem;
         margin-bottom: 0.5rem;
-        background: linear-gradient(135deg, #ff6b00, #ff8533);
+        background: var(--ru-primary, #ff6b00);
         border-radius: 8px;
         font-weight: 600;
         font-size: 0.9rem;
         text-transform: uppercase;
         letter-spacing: 1px;
-        color: white;
+        /* readable on the theme's primary colour (dark on the hacker green) */
+        color: var(--on-primary, white);
     }
     
     .round-title.finals {
@@ -155,15 +170,15 @@
     
     /* Connector lines between rounds */
     .connector {
-        width: 40px;
+        width: 2.5rem;
         flex-shrink: 0;
         position: relative;
     }
     
     /* Match card */
     .match {
-        background: #1c1c2a;
-        border: 2px solid #3a3a50;
+        background: var(--ru-dark, #1c1c2a);
+        border: 2px solid var(--ru-border, #3a3a50);
         border-radius: 8px;
         overflow: hidden;
         margin: 0.25rem 0;
@@ -171,8 +186,8 @@
     }
     
     .match.current {
-        border-color: #ff6b00;
-        box-shadow: 0 0 20px rgba(255, 107, 0, 0.4);
+        border-color: var(--ru-primary, #ff6b00);
+        box-shadow: 0 0 20px var(--ru-primary, rgba(255, 107, 0, 0.4));
     }
     
     .match.completed {
@@ -185,7 +200,7 @@
     }
 
     .team-name.bye-label {
-        color: rgba(255,255,255,0.45);
+        color: var(--ru-muted, rgba(255,255,255,0.45));
         font-style: italic;
         letter-spacing: 1px;
     }
@@ -193,10 +208,10 @@
     /* Standings (round robin, Swiss, group stage) */
     .standings-panel {
         align-self: center;
-        min-width: 340px;
-        margin-right: 40px;
-        background: #1c1c2a;
-        border: 2px solid #3a3a50;
+        min-width: 21.25rem;
+        margin-right: 2.5rem;
+        background: var(--ru-dark, #1c1c2a);
+        border: 2px solid var(--ru-border, #3a3a50);
         border-radius: 8px;
         overflow: hidden;
     }
@@ -204,12 +219,13 @@
     .standings-panel table {
         width: 100%;
         border-collapse: collapse;
-        color: white;
+        color: var(--ru-light, white);
         font-size: 1rem;
     }
 
     .standings-panel th {
-        background: linear-gradient(135deg, #ff6b00, #ff8533);
+        color: var(--on-primary, white);
+        background: var(--ru-primary, #ff6b00);
         font-size: 0.8rem;
         text-transform: uppercase;
         letter-spacing: 1px;
@@ -225,7 +241,7 @@
 
     .standings-panel .team-cell {
         text-align: left;
-        max-width: 220px;
+        max-width: 13.75rem;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -236,6 +252,28 @@
         font-weight: 600;
     }
 
+    /* A shared first place: every tied team the same, nobody in gold */
+    .standings-panel tr.tied-first td {
+        font-weight: 700;
+    }
+
+    .standings-panel tr.tied-first td.rank-cell {
+        box-shadow: inset 3px 0 0 var(--ru-primary, #ff6b00);
+    }
+
+    .standings-panel tr.withdrawn td {
+        opacity: 0.55;
+    }
+
+    .tag {
+        font-size: 0.7em;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 1px;
+        color: var(--ru-muted, rgba(255,255,255,0.6));
+        margin-left: 0.4em;
+    }
+
     .standings-panel tr.playoff-spot td.rank-cell {
         box-shadow: inset 3px 0 0 #51cf66;
     }
@@ -243,19 +281,19 @@
     /* Before the start: say what will appear here */
     .bracket-empty {
         text-align: center;
-        color: rgba(255,255,255,0.85);
+        color: var(--ru-light, rgba(255,255,255,0.85));
     }
 
     .bracket-empty .big {
         font-size: 3rem;
         font-weight: 700;
-        color: #ff6b00;
+        color: var(--ru-primary, #ff6b00);
         margin-bottom: 1rem;
     }
 
     .bracket-empty .small {
         font-size: 1.5rem;
-        color: rgba(255,255,255,0.6);
+        color: var(--ru-muted, rgba(255,255,255,0.6));
     }
     
     /* Live indicator */
@@ -307,7 +345,7 @@
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        color: white;
+        color: var(--ru-light, white);
     }
     
     .team.winner .team-name {
@@ -315,7 +353,7 @@
     }
     
     .team-name.tbd {
-        color: rgba(255,255,255,0.3);
+        color: var(--ru-muted, rgba(255,255,255,0.3));
         font-style: italic;
     }
     
@@ -327,9 +365,21 @@
     .team-score {
         font-size: 1.2rem;
         font-weight: bold;
-        min-width: 30px;
+        min-width: 1.9rem;
         text-align: right;
-        color: rgba(255,255,255,0.8);
+        color: var(--ru-text, rgba(255,255,255,0.8));
+    }
+
+    /* Won by forfeit (a team withdrew): not a played result */
+    .forfeit-note {
+        text-align: center;
+        font-size: 0.7rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 1px;
+        padding: 0.15rem;
+        color: var(--ru-muted, rgba(255,255,255,0.6));
+        border-top: 1px dashed var(--ru-border, #3a3a50);
     }
     
     .team.winner .team-score {
@@ -351,6 +401,20 @@
         color: #ffd700;
     }
     
+    /* Light theme (princess): the green/gold meant for dark cards is
+       unreadable on light ones, so darker shades */
+    .theme-light .team.winner .team-name,
+    .theme-light .team.winner .team-score {
+        color: #1b6b30;
+        text-shadow: none;
+    }
+
+    .theme-light .match.champion .team.winner .team-name,
+    .theme-light .standings-panel tr.leader td,
+    .theme-light .trophy-icon {
+        color: #7a5600;
+    }
+
     /* Responsive scaling */
     @media (max-width: 1400px) {
         .round { min-width: 180px; }
@@ -368,14 +432,17 @@
         .connector { width: 20px; }
     }
 </style>
+{# The TV's theme (after the page's own styles, so its background wins) #}
+<style id="bracket-theme">{{ theme_css|safe }}</style>
 {% endblock %}
 
 {% block content %}
-<div class="bracket-screen">
+<div class="bracket-screen{% if theme_light %} theme-light{% endif %}" style="--on-primary: {{ text_on_primary or '#fff' }}">
     <div class="bracket-header">
         <div class="tournament-title">
             <i class="bi bi-trophy-fill"></i>
             <span>{{ tournament.name }}</span>
+            {% if focus_note %}<span class="focus-note">{{ focus_note }}</span>{% endif %}
         </div>
         <div class="tournament-stats">
             {# Byes are not matches: count what is (or will be) really played #}
@@ -408,10 +475,12 @@
                         <tr><th>#</th><th class="team-cell">Team</th><th>P</th><th>W</th><th>L</th><th>+/-</th></tr>
                     </thead>
                     <tbody>
+                        {% set first_tied = standings and standings[0].played and standings[0].tied %}
                         {% for row in standings %}
-                        <tr class="{% if loop.first and row.played %}leader{% endif %} {% if tournament.format == 'round_robin_playoffs' and loop.index <= 4 %}playoff-spot{% endif %}">
+                        {% set tied_first = first_tied and row.tied and row.rank == standings[0].rank %}
+                        <tr class="{% if loop.first and row.played and not first_tied %}leader{% endif %} {% if tied_first %}tied-first{% endif %} {% if row.withdrawn %}withdrawn{% endif %} {% if tournament.format == 'round_robin_playoffs' and loop.index <= 4 %}playoff-spot{% endif %}">
                             <td class="rank-cell">{{ row.rank }}</td>
-                            <td class="team-cell">{{ row.team.name }}</td>
+                            <td class="team-cell">{{ row.team.name }}{% if tied_first %}<span class="tag">tied 1st</span>{% endif %}{% if row.withdrawn %}<span class="tag">withdrawn</span>{% endif %}</td>
                             <td>{{ row.played }}</td>
                             <td>{{ row.wins }}</td>
                             <td>{{ row.losses }}</td>
@@ -477,6 +546,9 @@
                             <span class="team-score">{% if not is_bye %}{{ match.team1_score if slot == 1 else match.team2_score }}{% endif %}</span>
                         </div>
                         {% endfor %}
+                        {% if match.id in forfeit_ids %}
+                        <div class="forfeit-note">Forfeit</div>
+                        {% endif %}
                         {% endif %}
                     </div>
                     {% endfor %}
@@ -497,6 +569,7 @@
 <script>
     const socket = io();
     const tournamentId = {{ tournament.id }};
+    const isElimination = {{ ((tournament.format or 'single_elimination') in ('single_elimination', 'double_elimination'))|tojson }};
     
     // Auto-scale bracket to fit screen
     function scaleBracket() {
@@ -504,6 +577,19 @@
         const grid = document.getElementById('bracketGrid');
         
         if (!area || !grid) return;
+
+        // A small screen (720p/768p TV, projector): a big bracket's columns
+        // must be shorter to stay readable, so ask the server for at most 4
+        // matches per column (once; reloads keep the setting)
+        const params = new URLSearchParams(location.search);
+        const tallest = Math.max(0, ...[...grid.querySelectorAll('.round')]
+            .map(r => r.querySelectorAll('.match').length));
+        if (isElimination && window.innerHeight > 0 && window.innerHeight < 900 && !params.has('rows')
+                && tallest > 4) {
+            params.set('rows', '4');
+            location.replace(location.pathname + '?' + params.toString());
+            return;
+        }
 
         // Measure the grid's natural size (offsetWidth/Height ignore transforms)
         grid.style.transform = 'none';
@@ -559,6 +645,17 @@
     
     socket.on('bracket_update', function(data) {
         if (isMine(data)) scheduleReload(500);
+    });
+
+    // The operator picked another theme for this tournament's screens
+    const pageTheme = {{ (theme_id or '')|tojson }};
+    socket.on('theme_change', function(data) {
+        if (isMine(data) && data && data.theme !== pageTheme) scheduleReload();
+    });
+    socket.on('display_update', function(data) {
+        if (data && Number(data.tournament_id) === tournamentId && data.theme && data.theme !== pageTheme) {
+            scheduleReload();
+        }
     });
     
     // Refresh periodically as backup
