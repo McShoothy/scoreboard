@@ -313,6 +313,33 @@ class TestTapAfterRestart:
                         callback=True)
         assert yes['ok'] is True and yes['team1_score'] == 1 and 'duplicate' not in yes
 
+    @pytest.mark.parametrize('restart', [False, True])
+    def test_reused_match_id_is_a_new_match_for_taps(self, app, authenticated_client, restart):
+        """A robot reusing tap id "1" in every match: after the newest
+        tournament is deleted, SQLite hands its match ids out again. A tap on
+        the new match is a new tap (in memory and after a restart)."""
+        with app.app_context():
+            tid, _ = make(name='Robot A')
+            mid = current(tid).id
+        r = authenticated_client.post(f'/api/match/{mid}/score',
+                                      json={'team1_delta': 1, 'tap_id': '1'})
+        assert r.status_code == 200 and r.get_json()['team1_score'] == 1
+        authenticated_client.post(f'/admin/tournaments/{tid}/delete',
+                                  data={'confirm_name': 'Robot A'})
+        if restart:
+            scoring.forget_taps()
+        with app.app_context():
+            tid2, _ = make(name='Robot B')
+            assert tid2 != tid
+            mid2 = current(tid2).id
+        assert mid2 == mid  # the match id was handed out again
+        r = authenticated_client.post(f'/api/match/{mid2}/score',
+                                      json={'team1_delta': 1, 'tap_id': '1'})
+        assert r.status_code == 200
+        assert r.get_json()['team1_score'] == 1 and 'duplicate' not in r.get_json()
+        with app.app_context():
+            assert db.session.get(Match, mid2).team1_score == 1
+
 
 # ------------------------------------------------------------ f0.2 undo while the next match is live
 
