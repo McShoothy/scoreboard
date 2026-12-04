@@ -167,6 +167,17 @@ class TestDatabaseOutage:
             assert 'may not have been saved' in html
             assert 'http-equiv="refresh"' not in html  # never re-sent by itself
 
+    def test_the_token_api_answers_json_during_the_outage(self, file_app):
+        # A script or overlay (Accept: */*, no fetch headers) needs JSON, not a page
+        r = file_app.test_client().get('/ext/v1/tournament/1', headers={
+            'Authorization': 'Bearer some-token', 'Accept': '*/*'})
+        assert r.status_code == 401  # database up: the bogus token is refused
+        with database_down(file_app):
+            r = file_app.test_client().get('/ext/v1/tournament/1', headers={
+                'Authorization': 'Bearer some-token', 'Accept': '*/*'})
+            assert r.status_code == 503
+            assert r.get_json()['code'] == 'db_unavailable'
+
     def test_an_admin_socket_survives_the_outage(self, file_app):
         _add_admin(file_app, 'ipad')
         client = _login(file_app, 'ipad')

@@ -277,7 +277,8 @@ def _register_server_error_handlers(app, db_errors):
             db.session.rollback()
         except Exception:  # noqa: BLE001 - the connection may be gone
             pass
-        if wants_json():
+        # /ext/v1 is the token API for scripts and overlays: always JSON
+        if wants_json() or request.path.startswith('/ext/'):
             response = jsonify({'error': error, 'code': code})
         else:
             response = app.response_class(_error_page(title, text, retry, extra),
