@@ -378,6 +378,13 @@
         const button = document.getElementById('register-submit');
         if (!form || !button) return;
         const label = button.innerHTML;
+        let retryTimer = null;
+        function reset(text) {
+            clearTimeout(retryTimer);
+            delete form.dataset.sent;
+            button.disabled = false;
+            button.innerHTML = text || label;
+        }
         form.addEventListener('submit', function (e) {
             if (form.dataset.sent) {
                 e.preventDefault();
@@ -386,14 +393,16 @@
             form.dataset.sent = '1';
             button.disabled = true;
             button.textContent = 'Registering…';
+            // No answer after 15 s (Wi-Fi dropped): allow another try. The
+            // server recognises the same form sent again and shows the
+            // team's status page instead of "name taken".
+            retryTimer = setTimeout(function () {
+                reset('<i class="bi bi-arrow-repeat me-2"></i>No answer yet – tap to try again');
+            }, 15000);
         });
         // Coming back with the Back button shows the page from the cache:
         // make the button usable again
-        window.addEventListener('pageshow', function () {
-            delete form.dataset.sent;
-            button.disabled = false;
-            button.innerHTML = label;
-        });
+        window.addEventListener('pageshow', function () { reset(); });
     })();
 
     function updateCharCount(input, max) {

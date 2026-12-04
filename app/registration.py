@@ -25,18 +25,18 @@ EMAIL_PATTERN = r'[^@\s]+@[^@\s]+\.[^@\s]+'
 
 # Bidirectional-text controls (LRE/RLE/PDF/LRO/RLO, isolates, LRM/RLM/ALM)
 # flip the text around a name on every page and in the audit log.
-_BIDI_RE = re.compile('[‪-‮⁦-⁩‎‏؜]')
+_BIDI_RE = re.compile('[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]')
 
 # Characters that show nothing (zero-width space, word joiner, BOM, soft
 # hyphen, Hangul and Braille fillers...): a name made only of them is blank
 # on every screen, and 'Robo One' plus one of them looked like a new name.
 # ZWJ/ZWNJ (U+200D/U+200C) and the emoji/text selectors U+FE0E/U+FE0F are
 # kept: emoji sequences and some scripts need them.
-_INVISIBLE_RE = re.compile('[­͏ᅟᅠ឴឵᠋-᠏​'
-                           '⁠-⁯ㅤ﻿ﾠ⠀]')
+_INVISIBLE_RE = re.compile('[\xad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b'
+                           '\u2060-\u206f\u3164\ufeff\uffa0\u2800]')
 # Allowed inside a name, but they neither make two names different nor count
 # as something visible
-_JOINERS = '‌‍︎️'
+_JOINERS = '\u200c\u200d\ufe0e\ufe0f'
 
 # Registration codes go into URLs (/register/tournament/<code>): a '/' or a
 # dot-only code would make the page unreachable.
@@ -80,9 +80,12 @@ def has_visible(value):
 def name_key(value):
     """What makes two team names 'the same': case, width variants (NFKC),
     invisible characters, joiners and extra spaces are ignored."""
-    value = _INVISIBLE_RE.sub('', _BIDI_RE.sub('', value or ''))
-    value = ''.join(c for c in value if c not in _JOINERS)
-    value = unicodedata.normalize('NFKC', value)
+    value = unicodedata.normalize('NFKC', value or '')
+    value = _INVISIBLE_RE.sub('', _BIDI_RE.sub('', value))
+    # Every format character (tags, other zero-width marks) and variation
+    # selector, not only the ones clean_name removes
+    value = ''.join(c for c in value if c not in _JOINERS and unicodedata.category(c) != 'Cf'
+                    and not ('\ufe00' <= c <= '\ufe0f' or '\U000e0100' <= c <= '\U000e01ef'))
     return re.sub(r'\s+', ' ', value).strip().casefold()
 
 

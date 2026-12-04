@@ -202,7 +202,7 @@ class TestEmailKept:
 # ------------------------------------------------------------ R4.1
 
 class TestInvisibleNames:
-    INVISIBLE = ['​', '⁠', '﻿', 'ㅤ', '​ ​', '‍', '­', '⠀']
+    INVISIBLE = ['\u200b', '\u2060', '\ufeff', '\u3164', '\u200b \u200b', '\u200d', '\xad', '\u2800']
 
     def test_invisible_names_are_refused(self, app, client):
         with app.app_context():
@@ -215,21 +215,21 @@ class TestInvisibleNames:
             assert Team.query.count() == 0
 
     def test_invisible_player_names_count_as_empty(self, app):
-        fields, error = validate_team('Bots', '​', 'Bob', require_players=True)
+        fields, error = validate_team('Bots', '\u200b', 'Bob', require_players=True)
         assert error == 'Player 1 name is required'
-        fields, error = validate_team('Bots', '​', '⁠', require_players=False)
+        fields, error = validate_team('Bots', '\u200b', '\u2060', require_players=False)
         assert error is None and fields['player1'] == '' and fields['player2'] == ''
 
     def test_invisible_characters_are_removed_and_ignored_for_duplicates(self, app):
-        assert clean_name('Robo One​') == 'Robo One'
-        assert clean_name('Robo⁠One') == 'RoboOne'
-        assert name_key('Robo One') == name_key('ROBO ONE​') == name_key('Ｒｏｂｏ Ｏｎｅ')
+        assert clean_name('Robo One\u200b') == 'Robo One'
+        assert clean_name('Robo\u2060One') == 'RoboOne'
+        assert name_key('Robo One') == name_key('ROBO ONE\u200b') == name_key('Ｒｏｂｏ Ｏｎｅ')
         with app.app_context():
             tid, _ = _make()
             db.session.add(Team(name='Robo One', player1='', player2='', tournament_id=tid))
             db.session.commit()
-            assert name_taken('robo one﻿', tid)
-            assert name_taken('Robo‍ One', tid)
+            assert name_taken('robo one\ufeff', tid)
+            assert name_taken('Robo\u200d One', tid)
             assert not name_taken('Robo Two', tid)
 
     def test_admin_paths_refuse_lookalikes_too(self, app, authenticated_client):
@@ -237,16 +237,16 @@ class TestInvisibleNames:
             tid, ids = _make(n_teams=2)
             first = db.session.get(Team, ids[0]).name
         r = authenticated_client.post(f'/admin/tournament/{tid}/team/add',
-                                      json={'name': first + '​'})
+                                      json={'name': first + '\u200b'})
         assert r.status_code == 400 and 'already exists' in r.get_json()['error']
         r = authenticated_client.post(f'/admin/tournament/{tid}/team/{ids[1]}/edit',
-                                      json={'name': 'ㅤ'})
+                                      json={'name': '\u3164'})
         assert r.status_code == 400
 
     def test_real_names_are_kept_unchanged(self, app, client):
         with app.app_context():
             _make()
-        for name in ('\U0001F468‍\U0001F469‍\U0001F467 Bots', 'Ünïcødé', 'R&D', '❤️ Bots'):
+        for name in ('\U0001F468\u200d\U0001F469\u200d\U0001F467 Bots', 'Ünïcødé', 'R&D', '❤\ufe0f Bots'):
             r = client.post('/api/register/team', json={'code': 'CUP001', 'team_name': name})
             assert r.status_code == 200, (name, r.get_json())
             assert r.get_json()['team']['name'] == name
@@ -473,3 +473,49 @@ def test_register_page_has_a_phone_layout(client):
     html = _text(client.get('/register/'))
     assert '@media (max-width: 576px)' in html
     assert 'overflow-wrap: anywhere' in html
+
+
+# ------------------------------------------------------------ review follow-ups
+
+class TestReviewFollowUps:
+    def test_source_has_no_literal_invisible_characters(self):
+        # Escapes, not the characters themselves: invisible and bidi
+        # characters in source can't be reviewed and are easily lost
+        import unicodedata
+        from pathlib import Path
+        src = Path(__file__).resolve().parents[1].joinpath('app', 'registration.py').read_text('utf-8')
+        assert not [hex(ord(c)) for c in src if unicodedata.category(c) in ('Cf', 'Mn', 'Zs') and c != ' ']
+
+    def test_other_invisible_marks_do_not_make_a_new_name(self, app):
+        base = name_key('Robo One')
+        # tag character, variation selector, no-break space
+        for lookalike in ('Robo One\U000e0020', 'Robo One\ufe00', 'Robo\u00a0One'):
+            assert name_key(lookalike) == base, ascii(lookalike)
+        assert name_key('\U0001F468\u200d\U0001F469 Bots') != name_key('Bots')
+
+    def test_stuck_submit_can_be_retried(self, app, client):
+        with app.app_context():
+            _make()
+        html = _text(client.get('/register/tournament/CUP001'))
+        assert 'setTimeout' in html and 'try again' in html
+
+    def test_status_page_with_a_tie_for_first(self, app, client):
+        with app.app_context():
+            _make(max_teams=4, fmt='round_robin')
+        urls = [client.post('/register/team', data={'tournament_code': 'CUP001', 'team_name': n}).headers['Location']
+                for n in ('Ann Bots', 'Bob Bots', 'Cat Bots')]
+        with app.app_context():
+            t = Tournament.query.one()
+            ids = [x.id for x in Team.query.order_by(Team.id)]
+            _start(t.id, ids)
+            # Each team beats one other 3-1: all three tied
+            beats = {ids[0]: ids[1], ids[1]: ids[2], ids[2]: ids[0]}
+            for m in Match.query.filter_by(tournament_id=t.id).all():
+                winner = m.team1_id if beats[m.team1_id] == m.team2_id else m.team2_id
+                m.team1_score, m.team2_score = (3, 1) if winner == m.team1_id else (1, 3)
+                complete_match_with_winner(m, winner)
+                db.session.commit()
+        html = _text(client.get(urls[0]))
+        assert 'Tournament finished' in html
+        assert 'Tied for first' in html and 'Cat Bots' in html
+        assert 'Champion:' not in html
