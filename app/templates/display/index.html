@@ -4,6 +4,9 @@
 
 {% block navbar %}{% endblock %}
 
+{# A screen for the audience: the admin's messages wait for the admin pages #}
+{% block flashes %}{% endblock %}
+
 {% block extra_css %}
 <style>
     body {
@@ -15,46 +18,70 @@
         overflow: hidden;
     }
 
+    /* The whole screen (base.html wraps pages in a padded container) */
+    main.container {
+        max-width: 100% !important;
+        width: 100% !important;
+        padding: 0 !important;
+        margin: 0 !important;
+    }
+
+    /* Sizes scale with the screen height: the card fits a 720p TV and is
+       readable across the room on a 4K TV (1080p and below as before) */
+    @media (min-height: 1081px) {
+        html {
+            font-size: calc(100vh / 67.5);
+        }
+    }
+
     .display-container {
         min-height: 100vh;
         display: flex;
         flex-direction: column;
         justify-content: center;
         align-items: center;
-        padding: 2rem;
+        padding: 1rem;
     }
 
     .pairing-card {
         background: rgba(37, 37, 56, 0.95);
         border: 2px solid var(--ru-primary);
         border-radius: 20px;
-        padding: 3rem;
+        padding: clamp(1rem, 3.5vh, 3rem) 3rem;
         text-align: center;
-        max-width: 500px;
+        max-width: max(500px, 50vh);
         box-shadow: 0 0 60px rgba(255, 107, 0, 0.2);
+    }
+
+    .logo-small img {
+        height: clamp(40px, 7vh, 160px);
+        width: auto;
     }
 
     .tv-code {
         font-family: 'Courier New', monospace;
-        font-size: 4rem;
+        font-size: clamp(2.5rem, 7vh, 10rem);
         font-weight: bold;
         letter-spacing: 0.5rem;
         color: var(--ru-primary);
         text-shadow: 0 0 20px rgba(255, 107, 0, 0.5);
-        margin: 1.5rem 0;
+        margin: 1.5vh 0;
+        line-height: 1.1;
     }
 
+    /* The QR is dark on white (scanners need dark on light): a white frame */
     .qr-container {
-        background: #14141f;
-        padding: 1rem;
+        background: #fff;
+        padding: 0.5rem;
         border-radius: 12px;
         display: inline-block;
-        margin: 1.5rem 0;
+        margin: 1.5vh 0;
+        line-height: 0;
     }
 
     .qr-container img {
-        width: 200px;
-        height: 200px;
+        width: clamp(140px, 30vh, 640px);
+        height: clamp(140px, 30vh, 640px);
     }
 
     .instruction {
@@ -74,7 +101,7 @@
         align-items: center;
         justify-content: center;
         gap: 0.5rem;
-        margin-top: 1.5rem;
+        margin-top: 2vh;
         padding: 0.75rem 1.5rem;
         background: rgba(255, 212, 59, 0.1);
         border-radius: 30px;
@@ -104,7 +131,7 @@
     }
 
     .logo-small {
-        margin-bottom: 2rem;
+        margin-bottom: 2vh;
     }
 
     /* Connected state */

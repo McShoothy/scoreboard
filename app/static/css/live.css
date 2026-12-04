@@ -204,6 +204,17 @@
         overflow-wrap: anywhere;
     }
 
+    /* A very long tournament name: at most two lines, cut off with '…', so
+       it never pushes the logo or the match off a 720p screen */
+    .scoreboard-view .tournament-title h1,
+    .waiting-title {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        line-clamp: 2;
+        overflow: hidden;
+    }
+
     /* Playing Next Indicator */
     .playing-next-indicator {
         position: fixed;
@@ -314,11 +325,14 @@
         overflow-wrap: anywhere;
     }
 
+    /* Height-based on a TV; on a narrow window (a phone, a small browser)
+       also limited by the width, so 2-3 digit scores never run together */
     .score-display {
-        font-size: clamp(6rem, 18vh, 12rem);
+        font-size: clamp(2.5rem, min(18vh, 13vw), 12rem);
         font-weight: bold;
         line-height: 1;
         transition: all 0.3s;
+        white-space: nowrap;
     }
 
     .score-display.score-changed {
@@ -641,10 +655,12 @@
         font-size: 0.8rem;
     }
 
+    /* Dark on white (scanners need dark on light), quiet zone included */
     .tv-pairing-badge .qr-mini {
-        width: 50px;
-        height: 50px;
+        width: 80px;
+        height: 80px;
         border-radius: 4px;
+        background: #fff;
     }
 
     .tv-pairing-badge .status {
@@ -1164,8 +1180,8 @@
         }
 
         .tv-pairing-badge .qr-mini {
-            width: 40px;
-            height: 40px;
+            width: 60px;
+            height: 60px;
         }
 
         .tv-pairing-badge .code {
@@ -1187,8 +1203,12 @@
     body.theme-light .winner-view .winner-name,
     body.theme-light .winner-view .trophy,
     body.theme-light .match-winner-view .match-winner-name {
-        color: #a0700b;
-        text-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+        color: #6b4700;  /* dark gold: readable from a distance on pink */
+        text-shadow: 0 1px 3px rgba(255, 255, 255, 0.6);
+    }
+
+    body.theme-light .match-winner-view .up-next-label {
+        color: #1b6b30;
     }
 
     body.theme-light .winner-view .winner-label,
@@ -1228,7 +1248,13 @@
         .scoreboard-view .match-display .row > .col-5 {
             flex: 1 1 0;
             width: auto;
+            min-width: 0;
             padding: 0 0.25rem;
+        }
+
+        /* Scores sized by the width: '123' and '45' stay apart from VS */
+        .scoreboard-view .score-display {
+            font-size: clamp(2.5rem, 15vw, 6rem);
         }
 
         .vs-badge {
@@ -1296,5 +1322,14 @@
 
         .tv-standings td.team-cell {
             max-width: 55vw;
+        }
+    }
+
+    /* Phones turned sideways: no room for the 'Playing next' box over the
+       logo and title (the scoreboard needs the whole height) */
+    @media (max-height: 500px) and (orientation: landscape) {
+        .playing-next-indicator,
+        .playing-next-indicator.visible {
+            display: none;
         }
     }

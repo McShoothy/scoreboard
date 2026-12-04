@@ -14,6 +14,19 @@ from app.utils import generate_theme_css, get_theme
 display = Blueprint('display', __name__)
 
 
+def pair_qr_png_base64(url):
+    """The TV's pairing QR code as a base64 PNG: dark modules on white with
+    the standard 4-module quiet zone. Scanners (and the iPad's live camera
+    scanner, which does not try inverted codes) need dark on light."""
+    qr = qrcode.QRCode(box_size=10, border=4)
+    qr.add_data(url)
+    qr.make(fit=True)
+    image = qr.make_image(fill_color='#14141f', back_color='white')
+    buffer = io.BytesIO()
+    image.save(buffer, format='PNG')
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
 @display.route('/')
 def display_index():
     """TV display landing page - shows QR code for pairing."""
@@ -45,18 +58,9 @@ def display_index():
     # Generate QR code
     pair_url = request.url_root.rstrip('/') + url_for('auth.pair_tv', code=tv_session.code)
     
-    qr = qrcode.QRCode(version=1, box_size=10, border=2)
-    qr.add_data(pair_url)
-    qr.make(fit=True)
-    qr_img = qr.make_image(fill_color="#ff6b00", back_color="#14141f")
-    
-    buffer = io.BytesIO()
-    qr_img.save(buffer, format='PNG')
-    qr_base64 = base64.b64encode(buffer.getvalue()).decode()
-    
-    return render_template('display/index.html', 
+    return render_template('display/index.html',
                           tv_session=tv_session,
-                          qr_code=qr_base64,
+                          qr_code=pair_qr_png_base64(pair_url),
                           pair_url=pair_url)
 
 
@@ -284,19 +288,10 @@ def display_live(tournament_id):
     
     # Generate QR code
     pair_url = url_for('auth.pair_tv', code=tv_session.code, _external=True)
-    qr = qrcode.QRCode(version=1, box_size=10, border=2)
-    qr.add_data(pair_url)
-    qr.make(fit=True)
-    qr_img = qr.make_image(fill_color="#ff6b00", back_color="#14141f")
-    
-    buffered = io.BytesIO()
-    qr_img.save(buffered, format="PNG")
-    qr_base64 = base64.b64encode(buffered.getvalue()).decode()
-    
-    return render_template('display/live.html', 
-                         tournament=tournament, 
+    return render_template('display/live.html',
+                         tournament=tournament,
                          tv_session=tv_session,
-                         qr_code=qr_base64,
+                         qr_code=pair_qr_png_base64(pair_url),
                          pair_url=pair_url)
 
 
