@@ -39,7 +39,9 @@ WAITING_PHASES = {'between_rounds': 'Next round?', 'between_phases': 'Seed playo
 # (live.js: with no match left to play they look the outcome up and crown it)
 CHAMPION_MODES = ('waiting', 'winner', 'scoreboard', 'countdown', 'champion')
 
-GUNICORN_COMMAND = 'gunicorn -k geventwebsocket.gunicorn.workers.GeventWebSocketWorker -w 1 run:app'
+# The Procfile's web command
+GUNICORN_COMMAND = ('gunicorn -k geventwebsocket.gunicorn.workers.GeventWebSocketWorker -w 1 '
+                    '--graceful-timeout 5 run:app')
 # The same on a laptop: without -b gunicorn only listens on 127.0.0.1:8000
 GUNICORN_LAPTOP_COMMAND = ('gunicorn -k geventwebsocket.gunicorn.workers.GeventWebSocketWorker '
                            '-w 1 -b 0.0.0.0:5001 run:app')
@@ -231,6 +233,12 @@ def local_address_note():
     hostname, port = _request_hostname()
     if not is_local_only_host(hostname):
         return None
+    if _dev_server() and _listens_on_loopback():
+        # A LAN address would not work: nothing listens there
+        return ('This server only listens on this computer: phones, iPads and TVs cannot reach '
+                'it. Stop it and start it again with --host 0.0.0.0 (flask run) or the gunicorn '
+                f'command from the README ({GUNICORN_LAPTOP_COMMAND}), then open the admin pages '
+                "at this laptop's network address")
     lan = lan_address()
     there = f'http://{lan}:{port}' if lan and port else (f'http://{lan}' if lan
                                                           else "this laptop's network address")
@@ -239,6 +247,21 @@ def local_address_note():
             f'from the address you use: open the admin pages at {there} instead, so phones, '
             'iPads and TVs on the same Wi-Fi can reach them (the server must be started with '
             '--host 0.0.0.0 or -b 0.0.0.0:PORT, see the README)')
+
+
+def _listens_on_loopback():
+    """True when the development server is bound to a loopback address
+    (`flask run` without --host): Werkzeug puts its bound address in
+    SERVER_NAME. Only meaningful for the development server."""
+    if not has_request_context():
+        return False
+    bound = str(request.environ.get('SERVER_NAME', '')).strip('[]').lower()
+    if bound == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(bound).is_loopback
+    except ValueError:
+        return False
 
 
 def _dev_server():
@@ -336,6 +359,12 @@ def build_health():
     }
     if not db_ok:
         warnings.append('Database check failed')
+        page_notes.insert(0,  # first: it matters more than any other note
+            "The server can't reach its database. Wait: the iPads keep their taps and send them "
+            'again, and TVs and iPads come back by themselves when it is back. '
+            + ('Check heroku pg:info and status.heroku.com. ' if on_heroku else
+               'Check that the database is running (DATABASE_URL). ')
+            + 'Do NOT restore a backup. Afterwards, check the scores here.')
     if db_ephemeral:
         warnings.append('The database is a temporary SQLite file on the Heroku dyno: ALL DATA IS LOST '
                         'at the next restart or deploy. Add Heroku Postgres now '
@@ -548,7 +577,10 @@ def build_health():
                 })
                 warnings += red + amber
 
-            rows = AuditLog.query.order_by(AuditLog.id.desc()).limit(RECENT_AUDIT_ROWS).all()
+            # Without the score taps (as the Audit log hides them by default):
+            # a match's taps would push every result and display change out
+            rows = (AuditLog.query.filter(AuditLog.action != 'match.score')
+                    .order_by(AuditLog.id.desc()).limit(RECENT_AUDIT_ROWS).all())
             # Names for the log rows and for screens following a tournament
             # not on the page, in one query
             missing = {r.tournament_id for r in rows
@@ -586,10 +618,14 @@ def build_health():
     tournaments_out.sort(key=lambda t: (t['phase'] != 'running' and t['phase'] not in WAITING_PHASES,
                                         t['id']))
     unassigned = [_tv_entry(tv) for tv in live_tvs if tv.get('tournament_id') is None]
+    # Without the database nothing is known about the tournaments: not "none
+    # running", and a TV's tournament is not "deleted" (the page says so)
+    unavailable = not db_ok or load_failed
     other = [{**_tv_entry(tv), 'tournament_id': tv['tournament_id'],
               'tournament_name': names.get(tv['tournament_id'])}
              for tv in live_tvs
-             if tv.get('tournament_id') is not None and tv['tournament_id'] not in shown_ids]
+             if tv.get('tournament_id') is not None and tv['tournament_id'] not in shown_ids
+             ] if not unavailable else []
 
     if not db_ok or db_ephemeral or load_failed or not realtime_ok or any(t['status'] == 'red' for t in tournaments_out):
         status = 'red'
@@ -603,6 +639,7 @@ def build_health():
         'generated_at': now.isoformat(timespec='seconds'),
         'server': server,
         'tournaments': tournaments_out,
+        'tournaments_unavailable': unavailable,
         'unassigned_tvs': sorted(unassigned, key=lambda e: e.get('tv_code') or ''),
         'other_tvs': sorted(other, key=lambda e: e.get('tv_code') or ''),
         'recent_audit': recent_audit,

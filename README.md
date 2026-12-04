@@ -107,6 +107,8 @@ ipconfig getifaddr en0          # e.g. 192.168.1.20
 - Every TV, iPad and phone must be on the same Wi-Fi as the laptop. Venue or guest Wi-Fi
   often blocks devices from reaching each other ("client isolation"). Test with a phone
   before the event, or bring your own router.
+- No internet connection is needed: every page loads its scripts, styles and icons from
+  the laptop (`app/static/vendor/`), so a router with no internet works.
 - macOS asks once whether Python may accept incoming connections: allow it (or check
   System Settings → Network → Firewall).
 - Set a fixed `SECRET_KEY`, or keep the `.secret_key` file next to `config.py`. Otherwise
@@ -116,8 +118,9 @@ ipconfig getifaddr en0          # e.g. 192.168.1.20
 ### First login
 - On the first start, if there is no admin yet, the user `admin` is created with the
   password from `ADMIN_PASSWORD`.
-- Started without `ADMIN_PASSWORD`? Then `admin` gets a **random password**, printed
-  **once** in the server log inside a WARNING box. Copy it from there.
+- Started without `ADMIN_PASSWORD` (or with one shorter than 8 characters, which is
+  ignored)? Then `admin` gets a **random password**, printed **once** in the server log
+  inside a WARNING box. Copy it from there.
 - An older install whose `admin` still has the old built-in default password: set
   `ADMIN_PASSWORD` and restart; `admin` then gets that password (logged at startup).
 - Locked out (password lost)? Set a new one from the command line. It works while the
@@ -132,9 +135,12 @@ ipconfig getifaddr en0          # e.g. 192.168.1.20
   option ("the Heroku app named run") and the command fails. To name your Heroku app, put
   `-a your-app-name` before the quotes.
 - `ADMIN_PASSWORD` never changes a password someone already chose. To change one, use
-  **Admin → Users** or `set-admin-password`.
+  your user menu (top right) → **Manage Users**, or `set-admin-password`.
+  Restarting with the same `ADMIN_PASSWORD` as before is fine (no warning).
+- `set-admin-password` prints which database it changed. Run on the laptop without
+  `heroku run`, it changes the laptop's own database, not the one on Heroku.
 
-Change passwords later under **Admin → Users**.
+Change passwords later in your user menu (top right) → **Manage Users**.
 
 ---
 
@@ -181,7 +187,7 @@ Access at `/admin` after logging in.
 
 ### Tournament Management
 - Create tournaments with different formats
-- Configure registration settings (codes, deadlines, team limits)
+- Configure registration settings (codes, team limits)
 - Start tournaments and generate brackets
 - View live standings and match progress
 
@@ -349,6 +355,7 @@ Open the tournament in **Admin → Tournaments**. Its page has the two buttons y
 | Health lists a TV "(phone, not a TV?)" | Someone opened the TV page on a phone. It does not count as a TV; ignore it. Send spectators to **Display** (watch-only pages) instead of the TV address. |
 | A Swiss tournament stays amber on Health after its last round | Press **Finish tournament** on its admin page. |
 | Health shows the database as TEMPORARY | The app runs on SQLite on the Heroku dyno and loses everything at the next restart. Add Heroku Postgres right away (see [Deployment](#deployment)). |
+| Health shows Database **FAILED**, or TVs and iPads say "The server can't reach its database" | Wait: the iPads keep their taps and send them again, and TVs and iPads come back by themselves. Check `heroku pg:info` and [status.heroku.com](https://status.heroku.com) (on a laptop: is the database running?). Do **not** restore a backup. When it is back, check the scores on **Admin → Health**. A database query that hangs is cancelled after about 10 seconds, so the rest of the app keeps answering. |
 | Nobody can log in | `flask --app run set-admin-password admin` (on Heroku, with the quotes: `heroku run "flask --app run set-admin-password admin"`), see [First login](#first-login). |
 | "Too many failed logins. Wait …" | Logins are locked for a minute (longer if it goes on) after 5 wrong passwords from one network address. At the venue every device usually shares one address, so wait, then type the password carefully. Devices already logged in keep working. |
 
@@ -436,7 +443,8 @@ heroku config:get SECRET_KEY               # must print 64 characters, never an 
 #    ADMIN_PASSWORD is only used for a new database (it creates "admin") or for an
 #    admin still on the old built-in default password. An admin who already has a
 #    password keeps it, and the old password still works. To change it, use
-#    Admin -> Users or: heroku run "flask --app run set-admin-password admin"
+#    your user menu (top right) -> Manage Users, or:
+#    heroku run "flask --app run set-admin-password admin"
 
 # 3. Back up the database (only possible once step 1 has a database)
 heroku pg:backups:capture
@@ -506,12 +514,16 @@ Before that first deploy:
 |----------|-------------|----------|
 | `SECRET_KEY` | Flask secret key. Without it, a key file on disk is used, which Heroku wipes on restart (everyone is logged out); a warning is logged, and on Heroku Health shows it | Yes |
 | `DATABASE_URL` | Database connection string (`postgres://` is accepted). Defaults to SQLite locally; on Heroku the app refuses to start without it | Yes on Heroku |
-| `ADMIN_PASSWORD` | Password for the `admin` account created on first start (without it a random password is printed once in the log), and for an `admin` still on the old built-in default password. It never changes a password someone chose: use Admin → Users or `set-admin-password` for that | Yes (first start) |
+| `ADMIN_PASSWORD` | Password for the `admin` account created on first start (without it a random password is printed once in the log), and for an `admin` still on the old built-in default password. At least 8 characters (a shorter one is ignored). It never changes a password someone chose: use your user menu (top right) → Manage Users, or `set-admin-password`, for that | Yes (first start) |
 | `ALLOW_EPHEMERAL_SQLITE` | `1` lets the app start on Heroku without Postgres. All data is lost at every restart: demos only | No |
 | `SOCKETIO_ASYNC_MODE` | Force `gevent` / `eventlet` / `threading`; detected automatically | No |
 | `FLASK_DEBUG` | Enable debug mode | No |
 
 Run with one gunicorn worker (as in the `Procfile`): live updates are broadcast from memory.
+The `Procfile`'s `--graceful-timeout 5` makes a restart or deploy close the old process's
+connections within 5 seconds, so every TV and iPad reconnects to the new one at once.
+On PostgreSQL the app limits every database wait (connect 5 s, query 10 s, lock wait 3 s;
+see `config.py`): with one worker a hanging query would otherwise freeze every screen.
 On your own machine use the same command, see
 [Running from a laptop at the venue](#running-from-a-laptop-at-the-venue).
 

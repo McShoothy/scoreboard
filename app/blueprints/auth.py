@@ -87,6 +87,10 @@ def refresh_admin_session(admin_user):
             _rebound_logins[login_id] = (fingerprint, time.monotonic())
             while len(_rebound_logins) > _REVOKED_MAX:
                 _rebound_logins.pop(next(iter(_rebound_logins)))
+        # Health's check of the open sockets (end_stale_controllers) reads
+        # their fingerprint from presence: re-bind those too
+        from app import presence
+        presence.rebind(login_id, fingerprint)
 
 
 def _rebound_fingerprint(login_id, socket_since):
