@@ -539,7 +539,7 @@ class TestDocs:
         deploy = self.readme.split('### Heroku', 1)[1].split('### Environment Variables', 1)[0]
         steps = ['heroku addons:create heroku-postgresql', 'ADMIN_PASSWORD=',
                  'heroku pg:backups:capture', 'git push heroku', 'heroku releases:output',
-                 'heroku run flask --app run db current', 'heroku ps:restart']
+                 'heroku run "flask --app run db current"', 'heroku ps:restart']
         positions = [deploy.index(s) for s in steps]
         assert positions == sorted(positions), 'checklist steps out of order'
         assert 'ALLOW_EPHEMERAL_SQLITE' in deploy and 'non-fast-forward' in deploy

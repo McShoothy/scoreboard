@@ -15,6 +15,14 @@ A TV page opened on a phone (a spectator who was sent or typed the
 /display/live URL) is still a 'tv', but its entry says device='phone', so the
 health page can tell it is not a real screen.
 
+A controller's entry keeps the login it connected with (admin_id, the
+session's password fingerprint and login id). Flask-SocketIO gives each
+socket its own copy of the session, taken at connect, so when that login
+ends (logout in another tab, password changed, user deleted) the open socket
+is dead for scoring but still connected: end_live_sockets() turns it into a
+viewer and tells its page (auth_required), so the iPad shows "Logged out"
+at once and Health stops counting it as a controller.
+
 plus, per tournament, when something last happened on it (score, result,
 display change, countdown).
 
@@ -63,16 +71,22 @@ def device_of(user_agent):
     return 'phone' if _PHONE_UA.search(user_agent) else None
 
 
+_LOGIN_KEYS = ('admin_id', 'admin_fp', 'login_id')
+
+
 def _browser():
-    """(device, tv_session_id) of the browser behind the socket handshake
-    being handled; (None, None) outside a request. Never raises."""
+    """(device, tv_session_id, login) of the browser behind the socket
+    handshake being handled, where login is {admin_id, admin_fp, login_id}
+    from its session; (None, None, {}) outside a request. Never raises."""
     try:
         from flask import has_request_context, request, session
         if not has_request_context():
-            return None, None
-        return device_of(request.headers.get('User-Agent', '')), session.get('tv_session_id')
+            return None, None, {}
+        login = {key: session.get(key) for key in _LOGIN_KEYS} if 'admin_id' in session else {}
+        return (device_of(request.headers.get('User-Agent', '')), session.get('tv_session_id'),
+                login)
     except Exception:  # noqa: BLE001 - presence never breaks a connection
-        return None, None
+        return None, None, {}
 
 
 def reset():
@@ -94,7 +108,9 @@ def connected(sid, kind, tv_code=None, admin=None):
         return
     kind = kind if kind in KINDS else 'viewer'
     now = _now()
-    device, tv_session_id = _browser()
+    device, tv_session_id, login = _browser()
+    if kind != 'controller':
+        login = {}
     with _lock:
         _connections[sid] = {
             'sid': sid,
@@ -106,6 +122,9 @@ def connected(sid, kind, tv_code=None, admin=None):
             'admin': admin,
             'device': device,
             'tv_session_id': tv_session_id,
+            'admin_id': login.get('admin_id'),
+            'admin_fp': login.get('admin_fp'),
+            'login_id': login.get('login_id'),
             'connected_at': now,
             'last_seen': now,
         }
@@ -150,6 +169,57 @@ def left_tv(sid, code):
             if entry['kind'] != 'tv':
                 entry['tv_code'] = None
             entry['last_seen'] = _now()
+
+
+def revoke(admin_id=None, login_id=None, keep_login_id=None, sids=None):
+    """Controllers whose login has ended become viewers. Matches the
+    controller sockets of `admin_id` (every login of that user), of the
+    login `login_id` (one browser), or the given `sids`; a socket of
+    `keep_login_id` is kept (the admin who changed their own password stays
+    logged in on that browser). Returns the sids changed."""
+    if admin_id is None and not login_id and not sids:
+        return []
+    sids = set(sids or ())
+    changed = []
+    with _lock:
+        for sid, entry in _connections.items():
+            if entry['kind'] != 'controller' and entry['base_kind'] != 'controller':
+                continue
+            if keep_login_id and entry.get('login_id') == keep_login_id:
+                continue
+            if not (sid in sids
+                    or (admin_id is not None and entry.get('admin_id') == admin_id)
+                    or (login_id and entry.get('login_id') == login_id)):
+                continue
+            entry['base_kind'] = 'viewer'
+            if entry['kind'] == 'controller':
+                entry['kind'] = 'viewer'
+            entry.update(admin=None, admin_id=None, admin_fp=None, login_id=None)
+            changed.append(sid)
+    return changed
+
+
+def end_live_sockets(admin_id=None, login_id=None, keep_login_id=None, sids=None):
+    """A login ended (logout, password changed, user deleted or deactivated):
+    its open sockets stop counting as controllers (revoke(), same arguments)
+    and each is sent `auth_required`, so the iPad shows "Logged out" now
+    instead of at its next tap. Call it after the change is committed.
+    Returns the sids told. Never raises."""
+    try:
+        changed = revoke(admin_id=admin_id, login_id=login_id, keep_login_id=keep_login_id,
+                         sids=sids)
+    except Exception:  # noqa: BLE001 - presence never breaks the caller
+        logger.exception('Could not end live sockets')
+        return []
+    if changed:
+        try:
+            from app import socketio
+            from app.blueprints.auth import AUTH_ERROR
+            for sid in changed:
+                socketio.emit('auth_required', {'error': AUTH_ERROR}, to=sid)
+        except Exception:  # noqa: BLE001
+            logger.exception('Could not send auth_required to ended sockets')
+    return changed
 
 
 def disconnected(sid):
