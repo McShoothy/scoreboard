@@ -97,6 +97,33 @@
         margin-bottom: 0.5rem;
         text-transform: uppercase;
         letter-spacing: 3px;
+        overflow-wrap: anywhere;
+    }
+
+    /* Phones: the card fills the width and the heading fits inside it */
+    @media (max-width: 576px) {
+        .register-container {
+            padding: 1rem 0.75rem;
+        }
+
+        .register-card {
+            padding: 1.75rem 1.25rem;
+        }
+
+        .title {
+            font-size: 1.5rem;
+            letter-spacing: 1px;
+        }
+
+        .code-input {
+            font-size: 1.8rem;
+            letter-spacing: 0.25rem;
+            padding: 0.75rem;
+        }
+
+        .btn-register {
+            padding: 0.9rem 1rem;
+        }
     }
 </style>
 {% endblock %}

@@ -1,13 +1,14 @@
 """
 Register blueprint - public team registration routes.
 """
-from flask import Blueprint, render_template, request, redirect, url_for, flash
+from flask import Blueprint, render_template, request, redirect, url_for, flash, session
 
 from app import db, socketio
 from app.models import Tournament, Team
 from app.registration import (
     register_team as register_team_for, normalize_code, registration_throttled, THROTTLED_MESSAGE,
-    status_token, read_status_token,
+    status_token, read_status_token, note_registration, resubmitted_team, client_address,
+    EMAIL_MAX, EMAIL_PATTERN,
 )
 
 register = Blueprint('register', __name__)
@@ -24,6 +25,22 @@ REMOVED_MESSAGE = ('This registration is no longer active - it may have been dec
 def _carry(source):
     """The team's typed fields (from a form or query string), non-empty only."""
     return {k: source.get(k, '').strip()[:100] for k in _CARRY_FIELDS if source.get(k, '').strip()}
+
+
+def _keep_email(form):
+    """The typed email survives an error too, but in the session (not in the
+    redirect URL, which ends up in access logs)."""
+    email = form.get('email', '').strip()[:EMAIL_MAX]
+    if email:
+        session['reg_email'] = email
+
+
+def _prefill(args):
+    prefill = _carry(args)
+    email = session.pop('reg_email', None)
+    if email:
+        prefill['email'] = email
+    return prefill
 
 
 def _confirmed_teams(tournament_id):
@@ -56,7 +73,8 @@ def register_tournament(code):
                            total_count=total,
                            can_register=can_register,
                            register_message=message,
-                           prefill=_carry(request.args))
+                           email_pattern=EMAIL_PATTERN,
+                           prefill=_prefill(request.args))
 
 
 @register.route('/join', methods=['POST'])
@@ -84,21 +102,34 @@ def register_team():
     if not tournament:
         # Usually the admin generated a new code while this form was open:
         # say so, and keep what the team typed for the next attempt.
+        _keep_email(request.form)
         flash(CODE_CHANGED_MESSAGE if code else 'Invalid tournament code', 'error')
         return redirect(url_for('register.register_index', **_carry(request.form)))
 
+    ip = client_address()
+    earlier = resubmitted_team(tournament, request.form, ip)
+    if earlier is not None:
+        # The same form sent twice (double tap, or a retry on slow Wi-Fi):
+        # the first submit registered the team, so show its status page
+        flash(f'Team "{earlier.name}" is registered: this is its status page.', 'success')
+        return redirect(url_for('register.team_status', token=status_token(earlier)))
+
     if registration_throttled():
+        _keep_email(request.form)
         flash(THROTTLED_MESSAGE, 'error')
         return redirect(url_for('register.register_tournament', code=code, **_carry(request.form)))
 
-    team, error = register_team_for(tournament, request.form, ip=request.remote_addr, commit=False)
+    team, error = register_team_for(tournament, request.form, ip=ip, commit=False)
     if error:
+        note_registration(False)
+        _keep_email(request.form)
         flash(error, 'error')
         return redirect(url_for('register.register_tournament', code=code, **_carry(request.form)))
 
     from app import audit
     audit.record_team_registered(team, tournament)
     db.session.commit()  # the team and its audit entry together
+    note_registration(True)
     socketio.emit('team_registered', {'tournament_id': tournament.id, 'team': team.to_dict()})
 
     if tournament.require_confirmation:
@@ -112,11 +143,16 @@ def register_team():
 def _render_status(tournament, team):
     teams = _confirmed_teams(tournament.id)
     position = next((i + 1 for i, t in enumerate(teams) if t.id == team.id), None)
+    outcome = None
+    if tournament.status in ('in_progress', 'completed'):
+        from app import tournament_state
+        outcome = tournament_state.outcome(tournament)
     return render_template('register/success.html',
                            tournament=tournament,
                            team=team,
                            teams=teams,
                            position=position,
+                           outcome=outcome,
                            status_url=url_for('register.team_status', token=status_token(team),
                                               _external=True))
 

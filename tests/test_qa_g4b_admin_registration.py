@@ -472,19 +472,22 @@ class TestPublicPage:
 
 class TestPublicRegistrationAbuse:
     def test_registration_is_throttled_per_address(self, app, client):
+        # Limits changed in QA round 2 (see test_qa2_h4b.py): successes and
+        # failures are counted separately, 60 sign-ups per address per minute
+        from app.registration import REGISTRATIONS_PER_MINUTE
         with app.app_context():
-            _make(max_teams=50)
+            _make(max_teams=128)
         codes = [client.post('/api/register/team', json={'code': 'CUP001', 'team_name': f'spam{i}'}).status_code
-                 for i in range(22)]
-        assert codes[:20] == [200] * 20
-        assert codes[20] == 429
+                 for i in range(REGISTRATIONS_PER_MINUTE + 2)]
+        assert codes[:REGISTRATIONS_PER_MINUTE] == [200] * REGISTRATIONS_PER_MINUTE
+        assert codes[REGISTRATIONS_PER_MINUTE] == 429
         # The form says so and keeps what the team typed
         r = client.post('/register/team', data={'tournament_code': 'CUP001', 'team_name': 'Real Team'})
         assert 'team_name=Real+Team' in r.headers['Location']
         assert 'Too many registrations' in _text(client.get(r.headers['Location']))
-        # Another phone (behind a proxy: last X-Forwarded-For entry) is not blocked
+        # Another phone (another address) is not blocked
         r = client.post('/api/register/team', json={'code': 'CUP001', 'team_name': 'Other Phone'},
-                        headers={'X-Forwarded-For': '1.2.3.4, 10.0.0.9'})
+                        environ_base={'REMOTE_ADDR': '1.2.3.4'})
         assert r.status_code == 200
 
     def test_bulk_reject_removes_only_pending(self, app, authenticated_client):

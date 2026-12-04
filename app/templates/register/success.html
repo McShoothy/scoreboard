@@ -231,6 +231,7 @@
 
 {% block content %}
 {% set started = tournament.status in ('in_progress', 'completed') %}
+{% set finished = tournament.status == 'completed' or (outcome and outcome.finished) %}
 {% set players = [team.player1, team.player2]|select|join(' & ') %}
 <div class="success-container">
     <div class="success-card {{ '' if team.is_confirmed else 'pending' }}">
@@ -253,7 +254,7 @@
 
         {% if team.is_confirmed %}
             <div class="registration-number">
-                <i class="bi bi-check2 me-1"></i>Confirmed{% if position %} · Team #{{ position }} of {{ tournament.max_teams }}{% endif %}
+                <i class="bi bi-check2 me-1"></i>Confirmed{% if position %} · Team #{{ position }}{% if started %} of {{ teams|length }}{% elif tournament.max_teams %} of up to {{ tournament.max_teams }}{% endif %}{% endif %}
             </div>
         {% else %}
             <div class="pending-badge">
@@ -263,10 +264,24 @@
 
         {% if started %}
         <div class="next-steps">
-            <h5><i class="bi bi-play-fill me-1"></i>Tournament {{ 'finished' if tournament.status == 'completed' else 'in progress' }}</h5>
+            {% if finished %}
+            <h5><i class="bi bi-flag-fill me-1"></i>Tournament finished</h5>
+            {% if outcome and outcome.champion %}
+            <p class="mb-2"><i class="bi bi-trophy-fill me-1" style="color: var(--ru-primary);"></i>Champion:
+                <strong>{{ outcome.champion.name }}</strong>{% if outcome.champion.id == team.id %} - that's you,
+                congratulations!{% endif %}</p>
+            {% elif outcome and outcome.tied %}
+            <p class="mb-2">Tied for first: <strong>{{ outcome.tied|map(attribute='name')|join(' and ') }}</strong>.
+                The organisers announce the winner.</p>
+            {% endif %}
+            <p class="mb-2">See the final results in the bracket.</p>
+            {% else %}
+            <h5><i class="bi bi-play-fill me-1"></i>Tournament in progress</h5>
             {% if team.is_confirmed %}
             <p class="mb-2">Watch for your matches on the venue screens or in the live bracket.</p>
-            {% else %}
+            {% endif %}
+            {% endif %}
+            {% if not team.is_confirmed %}
             <p class="mb-2">Your team was not confirmed before the start, so it is not in the bracket. Please talk to
                 the organisers.</p>
             {% endif %}

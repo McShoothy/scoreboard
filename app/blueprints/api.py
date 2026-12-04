@@ -884,9 +884,10 @@ def api_validate_code():
 def api_register_team():
     """API endpoint to register a team."""
     from app.registration import (normalize_code, non_text_error, registration_throttled,
-                                  THROTTLED_MESSAGE, status_token)
+                                  THROTTLED_MESSAGE, status_token, client_address,
+                                  note_registration, resubmitted_team)
     data = json_body()
-    
+
     code = normalize_code(data.get('code'))
     tournament = Tournament.query.filter_by(registration_code=code).first() if code else None
     if not tournament:
@@ -894,15 +895,30 @@ def api_register_team():
     error = non_text_error(data)
     if error:
         return jsonify({'success': False, 'error': error}), 400
+
+    ip = client_address()
+    earlier = resubmitted_team(tournament, data, ip)
+    if earlier is not None:
+        # A retry of a request that already registered this team
+        return jsonify({
+            'success': True,
+            'duplicate': True,
+            'team': earlier.to_dict(),
+            'confirmed': earlier.is_confirmed,
+            'status_url': url_for('register.team_status', token=status_token(earlier), _external=True),
+            'message': 'Already registered',
+        })
     if registration_throttled():
         return jsonify({'success': False, 'error': THROTTLED_MESSAGE}), 429
-    
-    team, error = register_team(tournament, data, ip=request.remote_addr, commit=False)
+
+    team, error = register_team(tournament, data, ip=ip, commit=False)
     if error:
+        note_registration(False)
         return jsonify({'success': False, 'error': error}), 400
     audit.record_team_registered(team, tournament)
     db.session.commit()  # the team and its audit entry together
-    
+    note_registration(True)
+
     socketio.emit('team_registered', {
         'tournament_id': tournament.id,
         'team': team.to_dict()

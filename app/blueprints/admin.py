@@ -46,6 +46,18 @@ def _team_in_matches(team_id):
     ).first() is not None
 
 
+def _team_ids_in_matches(tournament_id=None):
+    """Ids of teams that appear in a match (of this tournament, or of any):
+    they can't be removed, only renamed or withdrawn."""
+    q = Match.query
+    if tournament_id is not None:
+        q = q.filter(Match.tournament_id == tournament_id)
+    ids = set()
+    for row in q.with_entities(Match.team1_id, Match.team2_id, Match.winner_id):
+        ids.update(t for t in row if t)
+    return ids
+
+
 def _clear_display_refs(team_id):
     """Displays showing this team as winner must let go before it is deleted."""
     DisplayState.query.filter_by(winner_team_id=team_id).update({'winner_team_id': None})
@@ -176,16 +188,28 @@ def admin_index():
 def manage_teams():
     """Manage global teams."""
     if request.method == 'POST':
+        target_id = _int_or(request.form.get('tournament_id'), None)
+        if target_id is not None:
+            # Straight into a tournament, as on its Registrations page
+            tournament = db.get_or_404(Tournament, target_id)
+            team, error = _add_team_to_tournament(tournament, request.form)
+            if error:
+                flash(error, 'error')
+            else:
+                flash(f'Team "{team.name}" added to {tournament.name}', 'success')
+            return redirect(url_for('admin.manage_teams'))
+
+        # The team pool: picked when creating a tournament with registration closed
         fields, error = validate_team(request.form.get('name'), request.form.get('player1'),
-                                      request.form.get('player2'))
+                                      request.form.get('player2'), require_players=False)
         if error:
             flash(error, 'error')
             return redirect(url_for('admin.manage_teams'))
-        
+
         if name_taken(fields['name'], None):
             flash(f'Team name "{fields["name"]}" already exists. Please choose a unique name.', 'error')
             return redirect(url_for('admin.manage_teams'))
-        
+
         team = Team(name=fields['name'], player1=fields['player1'], player2=fields['player2'])
         db.session.add(team)
         db.session.flush()
@@ -193,10 +217,16 @@ def manage_teams():
                      details={'team_id': team.id, 'name': team.name,
                               'player1': team.player1, 'player2': team.player2})
         db.session.commit()
+        flash(f'Team "{team.name}" added to the team pool. Pick it when you create a tournament '
+              'with registration closed.', 'success')
         return redirect(url_for('admin.manage_teams'))
-    
+
     teams = Team.query.all()
-    return render_template('admin/teams.html', teams=teams)
+    with_bracket = {tid for (tid,) in db.session.query(Match.tournament_id).distinct()}
+    open_tournaments = [t for t in Tournament.query.order_by(Tournament.id.desc())
+                        if t.id not in with_bracket and t.status in ('registration', 'ready')]
+    return render_template('admin/teams.html', teams=teams, open_tournaments=open_tournaments,
+                           in_bracket=_team_ids_in_matches())
 
 
 @admin.route('/teams/<int:team_id>/delete', methods=['POST'])
@@ -313,6 +343,22 @@ def manage_tournaments():
                            format_min_teams={f: _min_teams_for(f) for f in FORMATS})
 
 
+_RESULT_ACTIONS = ('match.forfeit', 'match.complete', 'match.reset', 'match.undo')
+
+
+def _forfeited_match_ids(tournament_id):
+    """Matches whose result is a forfeit (a team withdrew), i.e. the last
+    result-changing entry in the audit log for the match is the forfeit."""
+    rows = (db.session.query(AuditLog.match_id, AuditLog.action)
+            .filter(AuditLog.tournament_id == tournament_id, AuditLog.match_id.isnot(None),
+                    AuditLog.action.in_(_RESULT_ACTIONS))
+            .order_by(AuditLog.id))
+    last = {}
+    for match_id, action in rows:
+        last[match_id] = action
+    return {match_id for match_id, action in last.items() if action == 'match.forfeit'}
+
+
 @admin.route('/tournaments/<int:tournament_id>')
 @login_required
 def view_tournament(tournament_id):
@@ -335,6 +381,8 @@ def view_tournament(tournament_id):
     confirmed = Team.query.filter_by(tournament_id=tournament_id, is_confirmed=True).count()
     return render_template('admin/tournament_view.html', tournament=tournament, matches=matches,
                            standings=standings, all_teams=all_teams,
+                           withdrawn=withdrawn_team_ids(tournament_id),
+                           forfeited=_forfeited_match_ids(tournament_id),
                            registered_count=registered, confirmed_count=confirmed,
                            teams_needed=_teams_needed(tournament),
                            is_live=_tournament_live(tournament))
@@ -1081,6 +1129,8 @@ def admin_tournament_registrations(tournament_id):
 
     return render_template('admin/registrations.html', tournament=tournament, teams=teams,
                            started=started,
+                           withdrawn=withdrawn_team_ids(tournament_id),
+                           in_bracket=_team_ids_in_matches(),
                            teams_needed=_teams_needed(tournament),
                            confirmed_count=sum(1 for t in teams if t.is_confirmed),
                            pending_names=[t.name for t in teams if not t.is_confirmed],
@@ -1179,36 +1229,41 @@ def admin_confirm_team(tournament_id, team_id):
 def admin_add_team_to_tournament(tournament_id):
     """Manually add a team to a tournament (works even with registration closed)."""
     tournament = db.get_or_404(Tournament, tournament_id)
-    data = json_body()
+    team, error = _add_team_to_tournament(tournament, json_body())
+    if error:
+        return jsonify({'success': False, 'error': error}), 400
+    return jsonify({'success': True, 'team': team.to_dict()})
 
-    if Match.query.filter_by(tournament_id=tournament_id).first():
-        return jsonify({'success': False, 'error': 'The bracket has already been generated'}), 400
+
+def _add_team_to_tournament(tournament, data):
+    """An admin adds a confirmed team to a tournament that has not started.
+    Returns (team, error)."""
+    if Match.query.filter_by(tournament_id=tournament.id).first():
+        return None, 'The bracket has already been generated'
 
     fields, error = validate_team(data.get('name'), data.get('player1'), data.get('player2'),
                                   require_players=bool(tournament.require_player_names))
     if error:
-        return jsonify({'success': False, 'error': error}), 400
-    if name_taken(fields['name'], tournament_id):
-        return jsonify({'success': False, 'error': f'Team name "{fields["name"]}" already exists in this tournament'}), 400
+        return None, error
+    if name_taken(fields['name'], tournament.id):
+        return None, f'Team name "{fields["name"]}" already exists in this tournament'
     if tournament.max_teams and tournament.get_registered_team_count() >= tournament.max_teams:
-        return jsonify({'success': False,
-                        'error': f'Tournament is full ({tournament.max_teams} teams). '
-                                 'Raise Max teams under Settings to add more.'}), 400
+        return None, (f'Tournament is full ({tournament.max_teams} teams). '
+                      'Raise Max teams under Settings to add more.')
 
-    team = Team(tournament_id=tournament_id, is_confirmed=True, **fields)
+    team = Team(tournament_id=tournament.id, is_confirmed=True, **fields)
     db.session.add(team)
     db.session.flush()
-    audit.record('team.add', f'Team "{team.name}" added', tournament_id=tournament_id,
+    audit.record('team.add', f'Team "{team.name}" added', tournament_id=tournament.id,
                  details={'team_id': team.id, 'name': team.name,
                           'player1': team.player1, 'player2': team.player2})
     db.session.commit()
 
     socketio.emit('team_registered', {
-        'tournament_id': tournament_id,
+        'tournament_id': tournament.id,
         'team': team.to_dict()
     })
-
-    return jsonify({'success': True, 'team': team.to_dict()})
+    return team, None
 
 
 def _rename_team(team, data, require_players):

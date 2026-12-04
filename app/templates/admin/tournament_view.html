@@ -240,6 +240,9 @@
                                 {{ round_title(tournament, round_num, rounds) }}
                             </h6>
                                     {% for match in matches if match.round_number == round_num %}
+                                    {# A bye: completed without being played (one team, or none) #}
+                                    {% set card_bye = match.is_completed and not (match.team1_id and match.team2_id) %}
+                                    {% set card_forfeit = match.is_completed and not card_bye and match.id in forfeited %}
                                     <div
                                         class="match-card card mb-3 {% if match.is_current %}border-warning{% endif %}">
                                         <div class="card-body p-2">
@@ -251,6 +254,10 @@
                                                 <div>
                                                     {% if match.is_current %}
                                                     <span class="badge bg-warning text-dark me-1">LIVE</span>
+                                                    {% elif card_bye %}
+                                                    <span class="badge bg-secondary me-1" title="Not played: {{ 'the team goes through without a match' if match.team1_id or match.team2_id else 'no teams' }}">{{ 'Bye' if match.team1_id or match.team2_id else 'Not played' }}</span>
+                                                    {% elif card_forfeit %}
+                                                    <span class="badge bg-secondary me-1" title="A team withdrew: the result is a forfeit, not a played match">{{ 'Forfeit' if match.winner_id else 'Not played' }}</span>
                                                     {% elif match.is_completed %}
                                                     <span class="badge bg-success me-1">Done</span>
                                                     {% endif %}
@@ -270,17 +277,16 @@
                                                 </div>
                                             </div>
 
+                                            {% for slot in (1, 2) %}
+                                            {% set slot_team = match.team1 if slot == 1 else match.team2 %}
+                                            {% set slot_name = slot_team.name if slot_team else ('BYE' if card_bye else 'TBD') %}
+                                            {% if slot == 2 %}<hr class="my-1">{% endif %}
                                             <div
-                                                class="team-row d-flex justify-content-between align-items-center py-1 {% if match.winner_id and match.winner_id == match.team1_id %}text-success{% endif %}">
-                                                <span class="text-truncate me-2" style="min-width: 0;" title="{{ match.team1.name if match.team1 else 'TBD' }}">{{ match.team1.name if match.team1 else 'TBD' }}</span>
-                                                <strong class="flex-shrink-0">{{ match.team1_score }}</strong>
+                                                class="team-row d-flex justify-content-between align-items-center py-1 {% if slot_team and match.winner_id == slot_team.id %}text-success{% elif not slot_team %}text-muted{% endif %}">
+                                                <span class="text-truncate me-2" style="min-width: 0;" title="{{ slot_name }}">{{ slot_name }}{% if slot_team and slot_team.id in withdrawn %} <span class="badge bg-secondary">Withdrawn</span>{% endif %}</span>
+                                                <strong class="flex-shrink-0">{% if not card_bye %}{{ match.team1_score if slot == 1 else match.team2_score }}{% endif %}</strong>
                                             </div>
-                                            <hr class="my-1">
-                                            <div
-                                                class="team-row d-flex justify-content-between align-items-center py-1 {% if match.winner_id and match.winner_id == match.team2_id %}text-success{% endif %}">
-                                                <span class="text-truncate me-2" style="min-width: 0;" title="{{ match.team2.name if match.team2 else 'TBD' }}">{{ match.team2.name if match.team2 else 'TBD' }}</span>
-                                                <strong class="flex-shrink-0">{{ match.team2_score }}</strong>
-                                            </div>
+                                            {% endfor %}
                                         </div>
                                     </div>
 
