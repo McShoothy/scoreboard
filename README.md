@@ -355,7 +355,7 @@ Open the tournament in **Admin → Tournaments**. Its page has the two buttons y
 | Health lists a TV "(phone, not a TV?)" | Someone opened the TV page on a phone. It does not count as a TV; ignore it. Send spectators to **Display** (watch-only pages) instead of the TV address. |
 | A Swiss tournament stays amber on Health after its last round | Press **Finish tournament** on its admin page. |
 | Health shows the database as TEMPORARY | The app runs on SQLite on the Heroku dyno and loses everything at the next restart. Add Heroku Postgres right away (see [Deployment](#deployment)). |
-| Health shows Database **FAILED**, or TVs and iPads say "The server can't reach its database" | Wait: the iPads keep their taps and send them again, and TVs and iPads come back by themselves. Check `heroku pg:info` and [status.heroku.com](https://status.heroku.com) (on a laptop: is the database running?). Do **not** restore a backup. When it is back, check the scores on **Admin → Health**. A database query that hangs is cancelled after about 10 seconds, so the rest of the app keeps answering. |
+| Health shows Database **FAILED**, or TVs and iPads say "The server can't reach its database" | Wait: the iPads keep their taps and send them again, and TVs and iPads come back by themselves. Check `heroku pg:info` and [status.heroku.com](https://status.heroku.com) (on a laptop: is the database running?). Do **not** restore a backup. When it is back, check the scores on **Admin → Health**. While the server waits for the database every screen pauses with it, but only briefly: a slow query is cancelled after 10 seconds, a wait for a lock after 3. |
 | Nobody can log in | `flask --app run set-admin-password admin` (on Heroku, with the quotes: `heroku run "flask --app run set-admin-password admin"`), see [First login](#first-login). |
 | "Too many failed logins. Wait …" | Logins are locked for a minute (longer if it goes on) after 5 wrong passwords from one network address. At the venue every device usually shares one address, so wait, then type the password carefully. Devices already logged in keep working. |
 
@@ -523,7 +523,8 @@ Run with one gunicorn worker (as in the `Procfile`): live updates are broadcast 
 The `Procfile`'s `--graceful-timeout 5` makes a restart or deploy close the old process's
 connections within 5 seconds, so every TV and iPad reconnects to the new one at once.
 On PostgreSQL the app limits every database wait (connect 5 s, query 10 s, lock wait 3 s;
-see `config.py`): with one worker a hanging query would otherwise freeze every screen.
+see `config.py`): with one worker every screen waits while a query waits, so without
+these limits one stuck query would freeze them all until gunicorn restarts the worker.
 On your own machine use the same command, see
 [Running from a laptop at the venue](#running-from-a-laptop-at-the-venue).
 
