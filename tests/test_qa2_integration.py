@@ -76,3 +76,19 @@ def test_ipad_confirm_winner_requires_the_live_match():
     js = (ROOT / 'app/static/js/ipad.js').read_text()
     call = re.search(r"/complete',\s*\{.*?body:\s*\{([^}]*)\}", js, re.S)
     assert call and 'require_current: true' in call.group(1)
+
+
+def test_score_answers_name_the_teams(app, authenticated_client, test_match):
+    """An iPad that missed a Switch Sides elsewhere can tell from the answer."""
+    from app import socketio
+    from app.models import Match
+    with app.app_context():
+        m = db.session.get(Match, test_match)
+        m.is_current = True
+        db.session.commit()
+        t1, t2 = m.team1_id, m.team2_id
+    sock = socketio.test_client(app, flask_test_client=authenticated_client)
+    answer = sock.emit('update_score', {'match_id': test_match, 'team_id': t2, 'delta': 1,
+                                        'tap_id': 'ids-1'}, callback=True)
+    assert answer['ok'] and (answer['team1_id'], answer['team2_id']) == (t1, t2)
+    assert answer['team2_score'] == 1

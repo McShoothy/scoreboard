@@ -267,7 +267,7 @@ class TestTapAfterRestart:
         scoring.forget_taps()  # the server restarted: memory is empty
         again = sock.emit('update_score', {'match_id': mid, 'team1_delta': 1, 'tap_id': 'r-1'},
                           callback=True)
-        assert again == {'ok': True, 'duplicate': True, 'match_id': mid,
+        assert _no_ids(again) == {'ok': True, 'duplicate': True, 'match_id': mid,
                          'team1_score': 1, 'team2_score': 0}
         other = sock.emit('update_score', {'match_id': mid, 'team1_delta': 1, 'tap_id': 'r-2'},
                           callback=True)
@@ -431,3 +431,8 @@ class TestLeftOutMatchInEditor:
             assert not db.session.get(Match, left_id).is_completed
         assert any('left out when the playoffs were seeded' in f
                    for f in flashes(authenticated_client))
+
+
+def _no_ids(answer):
+    """A score answer without the team ids it also carries."""
+    return {k: v for k, v in answer.items() if k not in ('team1_id', 'team2_id')}

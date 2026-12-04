@@ -87,7 +87,7 @@ class TestScoreDeltas:
             mid = m.id
         ack = ipad(app, authenticated_client).emit(
             'update_score', {'match_id': mid, 'team1_delta': 1}, callback=True)
-        assert ack == {'ok': True, 'match_id': mid, 'team1_score': 1, 'team2_score': 5}
+        assert _no_ids(ack) == {'ok': True, 'match_id': mid, 'team1_score': 1, 'team2_score': 5}
 
     def test_combined_delta_and_clamp_at_zero(self, app, authenticated_client):
         with app.app_context():
@@ -172,7 +172,7 @@ class TestCountdownAck:
         ack = ipad(app, authenticated_client).emit('start_countdown',
                                                    {'tournament_id': tid, 'timer_duration': 30},
                                                    callback=True)
-        assert ack == {'ok': True, 'tournament_id': tid, 'match_id': mid, 'timer_duration': 30}
+        assert _no_ids(ack) == {'ok': True, 'tournament_id': tid, 'match_id': mid, 'timer_duration': 30}
         with app.app_context():
             assert DisplayState.for_tournament(tid).match_id == mid
 
@@ -837,3 +837,8 @@ class TestTvMoves:
         sessions = authenticated_client.get('/api/tv/sessions').get_json()
         assert sessions[0]['online'] is True
         tv.disconnect()
+
+
+def _no_ids(answer):
+    """A score answer without the team ids it also carries."""
+    return {k: v for k, v in answer.items() if k not in ('team1_id', 'team2_id')}

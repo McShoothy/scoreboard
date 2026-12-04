@@ -87,10 +87,10 @@ class TestTapIdempotency:
         sock = ipad(app, authenticated_client)
         first = sock.emit('update_score', {'match_id': mid, 'team1_delta': 2, 'tap_id': 'a1'},
                           callback=True)
-        assert first == {'ok': True, 'match_id': mid, 'team1_score': 2, 'team2_score': 0}
+        assert _no_ids(first) == {'ok': True, 'match_id': mid, 'team1_score': 2, 'team2_score': 0}
         again = sock.emit('update_score', {'match_id': mid, 'team1_delta': 2, 'tap_id': 'a1'},
                           callback=True)
-        assert again == {'ok': True, 'duplicate': True, 'match_id': mid,
+        assert _no_ids(again) == {'ok': True, 'duplicate': True, 'match_id': mid,
                          'team1_score': 2, 'team2_score': 0}
         other = sock.emit('update_score', {'match_id': mid, 'team1_delta': 1, 'tap_id': 'a2'},
                           callback=True)
@@ -672,3 +672,8 @@ class TestPlayoffSeeding:
         r = authenticated_client.post(f'/admin/tournaments/{tid}/advance-to-playoffs',
                                       follow_redirects=True)
         assert f'{place} place are tied' in r.get_data(as_text=True)
+
+
+def _no_ids(answer):
+    """A score answer without the team ids it also carries."""
+    return {k: v for k, v in answer.items() if k not in ('team1_id', 'team2_id')}

@@ -254,5 +254,8 @@ def _apply(match_id, values, team_tap, mode, retry=True, tap_id=None):
 
 def ack(match):
     """Success acknowledgement for a scored match."""
+    # team ids say which team each score belongs to, so an iPad that missed a
+    # Switch Sides on another device never shows a score under the wrong name
     return {'ok': True, 'match_id': match.id,
+            'team1_id': match.team1_id, 'team2_id': match.team2_id,
             'team1_score': match.team1_score or 0, 'team2_score': match.team2_score or 0}
