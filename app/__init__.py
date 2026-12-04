@@ -123,6 +123,32 @@ def _warn_missing_secret_key(app):
                     '(a new key logs out every admin and iPad), or set SECRET_KEY.')
 
 
+def _limit_postgres_waits(app):
+    """PostgreSQL: every new connection gets the server-side time limits of
+    config.POSTGRES_SESSION_SQL (the client-side ones are connect_args, see
+    config.engine_options_for). Not psycogreen: making psycopg2 yield to
+    other greenlets while it waits would let requests interleave in the
+    middle of database work (SQLite never does), and libpq's connect_timeout
+    is not applied then."""
+    if not str(app.config.get('SQLALCHEMY_DATABASE_URI') or '').startswith('postgresql'):
+        return
+    from sqlalchemy import event
+    from config import POSTGRES_SESSION_SQL
+    with app.app_context():
+        engine = db.engine
+
+    @event.listens_for(engine, 'connect')
+    def _set_time_limits(dbapi_connection, connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute(POSTGRES_SESSION_SQL)
+        finally:
+            cursor.close()
+        # Committed: a SET inside a transaction that is rolled back (the
+        # pool does that when a connection is returned) would be undone
+        dbapi_connection.commit()
+
+
 def _detect_async_mode():
     """Pick the Socket.IO async mode matching the server we're running under.
 
@@ -181,6 +207,32 @@ def _short_error(exc):
     return (text.splitlines() or [type(exc).__name__])[0][:300]
 
 
+# On Heroku a dyno that crashes at boot is restarted only after a growing
+# cool-off (up to 20 min), so a database blip during a restart would become a
+# long outage: keep trying this long first (well inside Heroku's 60 s boot
+# limit and gunicorn's 30 s worker timeout, with connect_timeout 5 s).
+BOOT_DB_RETRY_S = 18
+BOOT_DB_RETRY_PAUSE_S = 2
+
+
+def _connect_with_retry(check):
+    """check() (open one connection); on Heroku retried for BOOT_DB_RETRY_S
+    before the last error is raised. Elsewhere one try: the operator is
+    watching the terminal."""
+    deadline = time.monotonic() + (BOOT_DB_RETRY_S if os.environ.get('DYNO') else 0)
+    attempt = 1
+    while True:
+        try:
+            return check()
+        except Exception as exc:
+            if time.monotonic() + BOOT_DB_RETRY_PAUSE_S >= deadline:
+                raise
+            log.warning('Cannot connect to the database yet (attempt %d: %s). Trying again in %d s.',
+                        attempt, _short_error(exc), BOOT_DB_RETRY_PAUSE_S)
+        time.sleep(BOOT_DB_RETRY_PAUSE_S)
+        attempt += 1
+
+
 def _prepare_schema(app):
     """Bring the database schema up to date before anything queries it.
 
@@ -198,7 +250,7 @@ def _prepare_schema(app):
     # but say which problem it is: an unreachable database is not a failed
     # migration, and restoring a backup would only lose data.
     try:
-        check_connection()
+        _connect_with_retry(check_connection)
     except Exception as exc:
         log.critical(
             'Cannot connect to the database, so the app will not start: %s. '
@@ -335,6 +387,9 @@ def _register_server_error_handlers(app, db_errors):
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
+    from config import engine_options_for
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'] = engine_options_for(
+        app.config.get('SQLALCHEMY_DATABASE_URI'), app.config.get('SQLALCHEMY_ENGINE_OPTIONS'))
     _check_persistent_database(app)
     _warn_missing_secret_key(app)
 
@@ -342,6 +397,7 @@ def create_app(config_class=Config):
     app.config['WTF_CSRF_CHECK_DEFAULT'] = True
     
     db.init_app(app)
+    _limit_postgres_waits(app)
     from app.db_upgrade import MIGRATIONS_DIR
     migrate.init_app(app, db, directory=MIGRATIONS_DIR, render_as_batch=True, compare_type=True)
     
@@ -447,6 +503,13 @@ def _ensure_admin():
     from app.models import Admin
     from app import audit
     initial_password = os.environ.get('ADMIN_PASSWORD')
+    too_short = bool(initial_password) and len(initial_password) < MIN_PASSWORD_LENGTH
+    if too_short:
+        # The same rule as Admin > Users and set-admin-password
+        log.warning('ADMIN_PASSWORD is too short (at least %d characters), so it is NOT used. '
+                    'Set a longer one and restart, or run: %s', MIN_PASSWORD_LENGTH,
+                    set_password_command('admin'))
+        initial_password = None
     if not Admin.query.first():
         default_admin = Admin(username='admin')
         generated = None
@@ -460,14 +523,17 @@ def _ensure_admin():
                      details={'username': 'admin', 'from_env': bool(initial_password)})
         db.session.commit()
         if generated:
+            why = ('ADMIN_PASSWORD was too short' if too_short
+                   else 'no ADMIN_PASSWORD was set')
             log.warning(_password_box([
-                'FIRST LOGIN: no ADMIN_PASSWORD was set, so a random password was made.',
+                f'FIRST LOGIN: {why}, so a random password was made.',
                 '',
                 '    username: admin',
                 f'    password: {generated}',
                 '',
-                'It is shown only this once. Log in at /login and change it under',
-                'Admin > Users. Lost it? Run: flask --app run set-admin-password admin',
+                'It is shown only this once. Log in at /login and change it in the',
+                'user menu (top right) > Manage Users. Lost it? Run:',
+                f'    {set_password_command("admin")}',
             ]))
         else:
             log.warning("Created admin 'admin' with the password from ADMIN_PASSWORD")
@@ -476,7 +542,7 @@ def _ensure_admin():
     if not Admin.query.filter(Admin.password_hash.isnot(None), Admin.password_hash != '').first():
         if not initial_password:
             log.warning('No admin account has a password, so nobody can log in: set '
-                        'ADMIN_PASSWORD and restart, or run: flask --app run set-admin-password')
+                        'ADMIN_PASSWORD and restart, or run: %s', set_password_command())
             return
         admin = (Admin.query.filter_by(username='admin').first()
                  or Admin.query.order_by(Admin.id).first())
@@ -500,18 +566,46 @@ def _ensure_admin():
                     ', '.join(repr(a.username) for a in on_default))
     elif on_default:
         log.warning('Admin %s still has the old built-in default password. Set ADMIN_PASSWORD and '
-                    'restart, or run: flask --app run set-admin-password %s',
-                    ', '.join(repr(a.username) for a in on_default), on_default[0].username)
+                    'restart, or run: %s',
+                    ', '.join(repr(a.username) for a in on_default),
+                    set_password_command(on_default[0].username))
     elif initial_password:
+        admin = (Admin.query.filter_by(username='admin').first()
+                 or Admin.query.order_by(Admin.id).first())
+        if admin.check_password(initial_password):
+            # The usual restart with the README's command: nothing to warn about
+            log.info('ADMIN_PASSWORD is the current password of %r', admin.username)
+            return
         # A warning, so it reaches the log (heroku logs): an operator who just
         # set ADMIN_PASSWORD expects it to work
         log.warning('ADMIN_PASSWORD is set but NOT used: every admin already has their own '
                     'password, and that password still works. ADMIN_PASSWORD only applies to a new '
                     'database (or an admin still on the old built-in default). To change a '
-                    'password, use Admin > Users or run: '
-                    'flask --app run set-admin-password %s',
-                    (Admin.query.filter_by(username='admin').first()
-                     or Admin.query.order_by(Admin.id).first()).username)
+                    'password, use the user menu (top right) > Manage Users, or run: %s',
+                    set_password_command(admin.username))
+
+
+# The shortest password accepted (Admin > Users, set-admin-password, ADMIN_PASSWORD)
+MIN_PASSWORD_LENGTH = 8
+
+
+def set_password_command(username=''):
+    """The set-admin-password command to suggest in a log line: on Heroku
+    the `heroku run` form (the bare command run on a laptop would quietly
+    change the laptop's own database instead)."""
+    command = 'flask --app run set-admin-password' + (f' {username}' if username else '')
+    return f'heroku run "{command}"' if os.environ.get('DYNO') else command
+
+
+def _database_label(engine):
+    """Which database this is, for a message (never the password):
+    'postgresql ec2-1-2-3.compute.amazonaws.com:5432/d8abc' or 'sqlite /path/app.db'."""
+    url = engine.url
+    backend = url.get_backend_name()
+    if backend == 'sqlite':
+        return f'sqlite {url.database or "(in memory)"}'
+    where = f'{url.host or "localhost"}' + (f':{url.port}' if url.port else '')
+    return f'{backend} {where}/{url.database or ""}'
 
 
 def _register_cli(app):
@@ -533,11 +627,22 @@ def _register_cli(app):
         username = (username or '').strip()
         if not username or len(username) > 80:
             raise click.UsageError('USERNAME must be 1-80 characters.')
+        too_short = f'The password must be at least {MIN_PASSWORD_LENGTH} characters.'
+
+        def checked(value):
+            # Checked before the confirmation prompt: click shows the
+            # error and asks again instead of after typing it twice
+            if len(value) < MIN_PASSWORD_LENGTH:
+                # click hides the reason for a hidden input: say it here
+                click.echo(too_short, err=True)
+                raise click.UsageError(too_short)
+            return value
+
         if password is None:
             password = click.prompt(f'New password for {username}', hide_input=True,
-                                    confirmation_prompt=True)
-        if len(password) < 8:
-            raise click.UsageError('The password must be at least 8 characters.')
+                                    confirmation_prompt=True, value_proc=checked)
+        if len(password) < MIN_PASSWORD_LENGTH:
+            raise click.UsageError(too_short)
         admin = Admin.query.filter_by(username=username).first()
         created = admin is None
         if created:
@@ -553,5 +658,8 @@ def _register_cli(app):
             audit.record('user.password', f'Password of "{username}" set with set-admin-password',
                          details={'user_id': admin.id, 'username': username})
         db.session.commit()
-        click.echo(f'{"Created admin" if created else "Password set for"} {username!r}. '
-                   'Log in at /login.')
+        click.echo(f'{"Created admin" if created else "Password set for"} {username!r} in the '
+                   f'database {_database_label(db.engine)}. Log in at /login.')
+        if not os.environ.get('DYNO') and not os.environ.get('DATABASE_URL'):
+            click.echo('That is the database on this computer. If the app runs on Heroku, use: '
+                       f'heroku run "flask --app run set-admin-password {username}"')

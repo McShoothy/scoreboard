@@ -305,7 +305,7 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+<script src="{{ asset_url('vendor/jsqr/jsQR.min.js') }}"></script>
 <script>
     let videoStream = null;
     let scannerInterval = null;

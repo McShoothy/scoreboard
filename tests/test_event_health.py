@@ -345,7 +345,7 @@ class TestHealthApi:
         with app.app_context():
             tid = _tournament('Audited')
             for i in range(12):
-                db.session.add(AuditLog(actor='testadmin', source='admin', action='match.score',
+                db.session.add(AuditLog(actor='testadmin', source='admin', action='match.complete',
                                         tournament_id=tid, summary=f'entry {i}'))
             db.session.add(AuditLog(actor='api:robot', source='external_api', action='match.complete',
                                     tournament_id=987654, summary='<b>gone</b>'))
@@ -509,7 +509,7 @@ class TestHealthScript:
         evil = '<img src=x onerror=alert(1)>'
         with app.app_context():
             tid = _tournament(evil[:20])
-            db.session.add(AuditLog(actor='<b>me</b>', action='match.score', tournament_id=tid,
+            db.session.add(AuditLog(actor='<b>me</b>', action='match.complete', tournament_id=tid,
                                     summary='<script>x</script>'))
             db.session.commit()
         Screen(app, tid)

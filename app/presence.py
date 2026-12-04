@@ -199,6 +199,22 @@ def revoke(admin_id=None, login_id=None, keep_login_id=None, sids=None):
     return changed
 
 
+def rebind(login_id, admin_fp):
+    """This browser's login changed its own password and stays logged in
+    (auth.refresh_admin_session): its controller sockets open right now
+    carry the new password fingerprint, so Health's end_stale_controllers
+    doesn't take them for a stale login. Returns the sids changed."""
+    if not login_id or not admin_fp:
+        return []
+    changed = []
+    with _lock:
+        for sid, entry in _connections.items():
+            if entry['base_kind'] == 'controller' and entry.get('login_id') == login_id:
+                entry['admin_fp'] = admin_fp
+                changed.append(sid)
+    return changed
+
+
 def end_live_sockets(admin_id=None, login_id=None, keep_login_id=None, sids=None):
     """A login ended (logout, password changed, user deleted or deactivated):
     its open sockets stop counting as controllers (revoke(), same arguments)

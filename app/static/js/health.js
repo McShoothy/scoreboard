@@ -149,8 +149,10 @@ function matchText(m) {
     return t1 + '  ' + m.team1_score + ' – ' + m.team2_score + '  ' + t2;
 }
 
-function clockText(clock) {
-    if (!clock) return 'Not started';
+function clockText(clock, match) {
+    // No clock but points scored: it was stopped (an undo, a reopened match),
+    // as the iPad says
+    if (!clock) return match && (match.team1_score || match.team2_score) ? 'Stopped' : 'Not started';
     if (clock.state === 'starting') return 'Starting (' + fmtClock(clock.duration_s) + ')';
     if (clock.state === 'running') return fmtClock(clock.remaining_s) + ' left';
     return 'Ended';
@@ -173,7 +175,7 @@ function tournamentCard(t) {
     const shows = display.shows || display.mode;
     card.appendChild(row('Screens show', (MODE_LABELS[shows] || shows || '?')
         + ' · ' + (display.theme || '')));
-    card.appendChild(row('Clock', clockText(t.clock)));
+    card.appendChild(row('Clock', clockText(t.clock, t.current_match)));
     const monitors = t.monitors || [];
     // A finished / not started tournament needs no screens: no red there
     const quiet = t.status === 'done' || t.status === 'idle';
@@ -204,9 +206,16 @@ function tournamentCard(t) {
     return card;
 }
 
-function renderTournaments(list) {
+// Shown instead of "none" while the database can't be read: nothing is known
+const UNAVAILABLE_TEXT = 'Unavailable: the database is unreachable.';
+
+function renderTournaments(list, unavailable) {
     const box = $('tournament-cards');
     clear(box);
+    if (unavailable && (!list || !list.length)) {
+        box.appendChild(el('p', 'text-bad', 'Tournament status unavailable: the database is unreachable.'));
+        return;
+    }
     if (!list || !list.length) {
         box.appendChild(el('p', 'text-muted', 'No tournament is running.'));
         return;
@@ -230,12 +239,12 @@ function renderTvList(id, tvs, emptyText) {
     });
 }
 
-function renderAudit(rows) {
+function renderAudit(rows, unavailable) {
     const body = $('audit-rows');
     clear(body);
     if (!rows || !rows.length) {
         const tr = el('tr');
-        const td = el('td', 'text-muted', 'Nothing recorded yet.');
+        const td = el('td', 'text-muted', unavailable ? UNAVAILABLE_TEXT : 'Nothing recorded yet.');
         td.colSpan = 5;
         tr.appendChild(td);
         body.appendChild(tr);
@@ -263,10 +272,11 @@ function renderAudit(rows) {
 function render(data) {
     renderBanner(data);
     renderServer(data.server);
-    renderTournaments(data.tournaments);
+    const unavailable = !!data.tournaments_unavailable;
+    renderTournaments(data.tournaments, unavailable);
     renderTvList('unassigned-tvs', data.unassigned_tvs, 'None');
-    renderTvList('other-tvs', data.other_tvs, 'None');
-    renderAudit(data.recent_audit);
+    renderTvList('other-tvs', data.other_tvs, unavailable ? UNAVAILABLE_TEXT : 'None');
+    renderAudit(data.recent_audit, unavailable);
 }
 
 // ---------------------------------------------------------------- polling

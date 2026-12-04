@@ -339,6 +339,8 @@ def _run_health_js(tmp_path, response):
 class TestHealthScript:
     def test_champion_dev_server_and_notes(self, app, tmp_path, monkeypatch):
         monkeypatch.setattr(health, 'lan_address', lambda: '192.168.1.20')
+        # flask run --host 0.0.0.0 (one bound to 127.0.0.1 gets another note)
+        monkeypatch.setattr(health, '_listens_on_loopback', lambda: False)
         with app.app_context():
             tid = _tournament('Sumo Open')
             _play_out(tid)
