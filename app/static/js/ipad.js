@@ -584,11 +584,18 @@
     // them (null when it doesn't say)
     function serverTeamIds(match) {
         if (!match || typeof match !== 'object') return null;
-        const id = (team, key) => (team && team.id != null ? Number(team.id)
-                                   : match[key] != null ? Number(match[key]) : null);
-        if ('team1' in match || 'team2' in match) return [id(match.team1, 'team1_id'), id(match.team2, 'team2_id')];
-        if ('team1_id' in match || 'team2_id' in match) return [id(null, 'team1_id'), id(null, 'team2_id')];
-        return null;
+        // team<n> is a team object (null: no team yet), or team<n>_id its id;
+        // undefined when the payload doesn't say
+        const one = n => {
+            const team = match['team' + n];
+            const key = 'team' + n + '_id';
+            if (team && typeof team === 'object' && team.id != null) return Number(team.id);
+            if (match[key] !== undefined) return match[key] === null ? null : Number(match[key]);
+            if (team === null) return null;
+            return undefined;
+        };
+        const ids = [one(1), one(2)];
+        return ids.some(v => v === undefined || Number.isNaN(v)) ? null : ids;
     }
 
     // True when the server's match lists other teams, or the same teams on
@@ -812,6 +819,9 @@
         if (data.tournament_id != null && Number(data.tournament_id) !== tournamentId) return;
         if (!currentMatchId || Number(data.match_id) !== currentMatchId) return;
         if (confirmBusy || resultRecordedElsewhere) return;
+        // Sides switched elsewhere: its scores are in the server's order, not
+        // under this page's names. The reloaded page says who to confirm.
+        if (sidesSwitched) return;
         if (isOverlayOpen() && pendingWinner && pendingWinner.source === 'manual') return;
         let winnerId = data.winner_id == null ? null : Number(data.winner_id);
         const s1 = Number(data.team1_score), s2 = Number(data.team2_score);
@@ -1393,6 +1403,10 @@
             return;
         }
         if (blockedAfterResult()) return;
+        if (sidesSwitched) {
+            showToast('The teams were switched on another device. This page is reloading – pick the winner after it has.');
+            return;
+        }
         if (inflight > 0) {
             showToast(unconfirmedCount() ? 'Wait: a score tap has no answer from the server yet. ' +
                       'Pick the winner once the score has updated.'
@@ -1911,6 +1925,20 @@
         return winner + ' beat ' + loser + ' ' + match.winner_score + '–' + match.loser_score;
     }
 
+    // The server's "A vs B is already being played (…). Undo anyway? That
+    // match goes back to waiting[ and its score (2–3) is cleared, …]." as a
+    // warning shown before Undo is tapped. Every consequence the server names
+    // is kept: Undo then goes ahead without asking again (confirmUndoLast).
+    function undoWarningText(warning, live) {
+        const score = live ? ', score ' + (live.team1_score || 0) + '–' + (live.team2_score || 0) : '';
+        const parts = String(warning).split(/\s*Undo anyway\?\s*/);
+        const situation = parts[0].trim().replace(/\.+$/, '');
+        const consequence = parts.slice(1).join(' ').trim().replace(/^That /, 'that ').replace(/\.*$/, '.');
+        return 'Warning: ' + situation + score + '. ' +
+            (consequence !== '.' ? 'If you tap Undo, ' + consequence + ' ' : '') +
+            'The undone match reopens with its scores so you can correct it.';
+    }
+
     function openUndoLast() {
         undoMatchId = null;
         undoConfirmed = null;
@@ -1946,11 +1974,7 @@
                 let message = 'The match reopens with its scores so you can correct it.';
                 if (data.warning) {
                     undoWarned = data.warning;
-                    const live = data.live_match;
-                    const score = live ? ', score ' + (live.team1_score || 0) + '–' + (live.team2_score || 0) : '';
-                    message = 'Warning: ' + data.warning.replace(/\s*Undo anyway\?.*$/, '').replace(/\.+$/, '') +
-                        score + '. Undo takes it off the screens: it goes back to waiting. The undone match reopens ' +
-                        'with its scores so you can correct it.';
+                    message = undoWarningText(data.warning, data.live_match);
                 }
                 setUndoDialog({ title: 'Undo the last result?', result: describeResult(data.match), round: round,
                                 message: message, refused: !!data.warning, canUndo: true });

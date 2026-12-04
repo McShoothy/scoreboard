@@ -444,3 +444,48 @@ def test_small_buttons_get_44px_tap_targets():
     assert re.search(r'\.confirm-panel \.btn,[^{]*\.ipad-quick-actions \.btn,[^{]*\{[^}]*min-height:\s*44px', IPAD_CSS)
     assert 'min-height: 44px' in css_rule('.tv-chip .remove-tv')
     assert 'ipad-quick-actions' in IPAD_HTML
+
+
+# ---------------------------------------------------------------- review follow-ups
+
+@needs_node
+class TestReviewFollowUps:
+    SWAPPED = current(t1=ZETA, t2=DELTA, s1=181, s2=35)
+
+    def test_undo_warning_keeps_every_consequence_the_server_names(self, tmp_path):
+        """The server may add that the live match's score is cleared: the
+        dialog must say so, since Undo then goes ahead without a second ask."""
+        warning = ('Q5 vs Q1 is already being played (clock running or points scored). Undo anyway? '
+                   'That match goes back to waiting and its score (2–3) is cleared, because a team in it '
+                   'goes back to the reopened match.')
+        last = dict(LAST, warning=warning, live_match={'id': 9, 'team1_score': 2, 'team2_score': 3})
+        out = run(tmp_path, cfg(), [
+            ['call', 'openUndoLast', []],
+            ['eval', "document.getElementById('undo-message').textContent"],
+        ], responses={'/api/tournament/1/last-result': last})
+        message = out['evals'][0]
+        assert message.startswith('Warning: Q5 vs Q1 is already being played')
+        assert 'If you tap Undo, that match goes back to waiting and its score (2–3) is cleared' in message
+        assert 'Undo anyway?' not in message
+        assert message.endswith('The undone match reopens with its scores so you can correct it.')
+
+    def test_time_up_prompt_is_not_shown_under_switched_names(self, tmp_path):
+        """After a switch elsewhere the TV's prompt has the server's order:
+        the page reloads instead of showing it under this page's names."""
+        out = run(tmp_path, cfg(team1Score=35, team2Score=181), [
+            ['call', 'updateScore', [1, 1]],
+            ['call', 'loadDisplayState', [{'resync': True}]],
+            ['event', 'winner_pending', {'match_id': 10, 'tournament_id': 1, 'winner_id': 102,
+                                         'team1_score': 181, 'team2_score': 36}],
+            ['call', 'declareWinner', [1]],
+        ], responses={'/api/display/state': seq(state(current=current(s1=35, s2=181)), state(current=self.SWAPPED))})
+        assert 'active' not in el(out, 'confirm-overlay')['classes']
+        assert 'switched' in el(out, 'ipad-toast-text')['text']
+
+    def test_team_names_instead_of_objects_are_not_a_switch(self, tmp_path):
+        out = run(tmp_path, cfg(), [
+            ['event', 'display_update', dict(state(current=dict(current(), team1='Delta Force', team2='Zeta')))],
+            ['event', 'display_update', dict(state(current=dict(current(), team2={'name': 'Zeta'})))],
+            ['timers'],
+        ])
+        assert not out['reloaded']
